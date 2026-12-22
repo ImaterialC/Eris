@@ -1,81 +1,70 @@
-# Project Eris — Adoption Architecture & Implementation Roadmap
+# Project Eris — Clean-Sheet Implementation Roadmap
 
-- **Status:** Draft Proposal (Pending Owner Decisions)
-- **Baseline:** [Archive Baseline Audit](../research/archive-baseline-audit.md) (`ImaterialC/Eris` @ `2c7b2500c81605effb7c713ab72f8ffd67b3ba56`)
-- **Owner:** `ImaterialC` (Lead of `ImaterialC/PriconneRe-TL`)
-
----
-
-## 1. Strategic Objective
-
-Adopt, rebrand, harden, and own the full **Princess Connect! Re:Dive JP -> English** Android localization stack under **Project Eris** (`ImaterialC/Eris`), fed directly by `ImaterialC/PriconneRe-TL`, with **zero dependency on third-party forks, repos, or branding** (`HachiFridge`, `DaringTact`, `HachiDroid`, `Hachimi`, `UmaPatcher`).
+- **Status:** Active Architectural Plan (Aligned with [ADR-001](adr-001-core-decisions.md))
+- **Baseline Reference:** [Archive Baseline Audit](../research/archive-baseline-audit.md)
+- **Target Platform:** Android (`arm64-v8a` primary, `x86_64` emulator support)
+- **Android Application ID:** `dev.imaterial.cornelia.eris`
 
 ---
 
-## 2. Proposed Clean Monorepo Layout (`ImaterialC/Eris`)
+## 1. Clean-Sheet Monorepo Structure
 
-Keep `Archive/` intact until Phase 3 parity is verified, then retire or archive it cleanly:
+`Archive/` and `Apk/` remain untouched as frozen reference directories while Eris is built cleanly from scratch:
 
 ```text
 Eris/
-├── docs/                  # Canonical English project documentation, research, ADRs, guides
-├── runtime/               # C++ native IL2CPP localization engine (liberis.so; optional PC proxy)
-├── patcher/               # Priconne-only Android Kotlin/Compose patcher + translation pack manager
-├── compiler/              # Python offline PriconneRe-TL -> Eris native translation pack compiler
-├── .github/workflows/     # Automated CI/CD: NDK lib build, Patcher APK build, Translation Pack build
-└── Archive/               # Frozen read-only reference snapshots (remove after migration sign-off)
+├── docs/                  # Canonical English docs, ADRs, pack spec, user/translator guides
+├── runtime/               # Clean-sheet Android C++17 IL2CPP runtime -> liberis.so (CMake + NDK)
+├── compiler/              # Clean-sheet Python PriconneRe-TL -> Eris Pack compiler (zero credit-stripping)
+├── patcher/               # Clean-sheet Priconne-only Android Kotlin/Compose app (dev.imaterial.cornelia.eris)
+├── zygisk/                # Optional lightweight Magisk/KernelSU/APatch Zygisk wrapper sharing liberis.so
+├── .github/workflows/     # CI/CD: NDK liberis.so, Eris Pack build, Android Patcher APK build
+├── Archive/               # Frozen read-only reference snapshots
+└── Apk/                   # Official stock game APK reference (private repo)
 ```
 
-> **Note on `Apk/`:** Recommend removing `Apk/jp.co.cygames.princessconnectredive-*.apk` from Git tracking (and `.gitignore`-ing `*.apk` / `*.xapk` / `*.so` game dumps) to eliminate copyright/DMCA risk and repo bloat.
+---
+
+## 2. Clean-Sheet Architectural Improvements Over `Archive/`
+
+### A. `runtime/` — Lightweight, Resilient Android Native Engine (`liberis.so`)
+- **Pure Android C++17 + CMake:** Zero Windows DX11/ImGui/MinHook/Win32-shim clutter (`platform.h` Win32 emulation removed; native POSIX/`std::filesystem` used directly).
+- **Dynamic IL2CPP Metadata Resolution First:** Resolve class fields (`UILabel`, `CustomUILabel`, `StoryManager`, `UIAtlas`, `UISpriteData`) via `il2cpp_class_get_field_from_name` / `il2cpp_field_get_offset` at startup, keeping numeric offsets strictly as logged fallbacks to survive game updates gracefully.
+- **Thread-Safe Fault Hygiene:** Eliminate `platform.h` no-op `__try`/`__except` illusions and remove the unsafe process-wide `SIGSEGV` / shared `sigjmp_buf` pattern from font loading; enforce strict pointer/object validity checks instead.
+- **Verified Engine Invariants Preserved from Reference:**
+  - Dobby inline hooking on `arm64-v8a` / `x86_64` with verified **16 KB ELF page alignment** (`-Wl,-z,max-page-size=16384`).
+  - ARM64 AAPCS64 HFA `Vector3` register-return calling convention.
+  - Native battle framerate preservation (never inline-hook `Application::set_targetFrameRate` on Android; detect `ViewManager::ChangeView -> VIEW_BATTLE`).
+  - Support all 6 localization layers (`master`, `const_text`, `stories`, `ui_paths`, `textures` [Atlas + Texture2D], `bundles/movies/audio`) + custom Unity AssetBundle fonts + `text_settings.json`.
+- **No Unimplemented Ghost Features:** Ship only verified capabilities (do not promise movie subtitle JSON overlay or `.so` plugin discovery unless intentionally implemented and tested).
+
+### B. `compiler/` — Open, Owner-Controlled Translation Pack Compiler
+- **Zero Credit Stripping:** Preserves all `ImaterialC/PriconneRe-TL` attributions and translation entries intact.
+- **Standardized Open Pack Format (`eris-pack.json`):**
+  - Produces a single compact versioned archive (e.g., `eris-pack-en.zip`) + `eris-pack.json` manifest (language code, pack name, author/team, `retl_commit`, SHA-256 checksum, asset counts, minimum `liberis` version) so **any fan-translation team in any language** can publish Eris-compatible packs from their own GitHub repository.
+- **CI-Safe & Offline-Resilient:** No hardcoded local paths, no unauthorized SSH push targets, optional movie CDN fetching (`--with-movies`), and clean support for bundling `PriconneRe-TL`'s custom font AssetBundles (`src/BepInEx/Translation/en/Font/*.unity3d`).
+
+### C. `patcher/` — Clean-Sheet Priconne-Only Android App (`dev.imaterial.cornelia.eris`)
+- **Zero Umamusume/Tracen/UPE Deadweight:** Clean Material 3 Jetpack Compose UI built solely for *Princess Connect! Re:Dive JP*.
+- **Two Integrated Workflows in One App:**
+  1. **Game Patching (Non-Root):** Select stock APK/XAPK splits -> unpack encrypted `libil2cpp.so` & `libnative.so` on-device (via Senbei JNI bridge if approved) -> inject minimal `ErisApplication` (`System.loadLibrary("eris")`) + `liberis.so` -> 16 KB align & v2/v3 sign -> install via Shizuku or System Installer (or export XAPK).
+  2. **Translation Pack Manager (Multi-Language Ready):** Configure any GitHub repository URL (`owner/repo`, default: official `ImaterialC` English pack) -> check `eris-pack.json` updates -> download, verify SHA-256, and extract directly into `/sdcard/Android/media/jp.co.cygames.princessconnectredive/Eris/translations/` (plus optional SAF/DocumentsProvider support for Android 13–17).
+
+### D. `zygisk/` (Optional Phase 1B) — Root Zero-Patch Track
+- Lightweight Magisk/KernelSU/APatch Zygisk module bundling the exact same `liberis.so` binary.
+- Injects directly into untouched Play Store `jp.co.cygames.princessconnectredive` at startup — no APK re-signing, no Senbei unpacking needed on rooted devices, and seamless Play Store updates.
 
 ---
 
-## 3. Target Subsystems & Decoupling Plan
+## 3. Execution Phases
 
-### Phase 1 — Eris Native Runtime (`runtime/`, MIT)
-- **Full Rebrand:** `DaringTact` -> `Eris`, `libdaringtact.so` -> `liberis.so`, logcat tag `Eris`, log file `eris.log` (unified across platforms), Android storage directory `/sdcard/Android/media/jp.co.cygames.princessconnectredive/Eris/` (with existing fallbacks).
-- **Immediate Bug & Safety Fixes:**
-  1. Fix `CMakeLists.txt` to include `src/hooks/graphics_hook.cpp` and unify build scripts.
-  2. Replace unsafe process-wide `SIGSEGV` / `sigjmp_buf` handling in `font_mgr.cpp` and audit `__try`/`__except` no-op sites on Android (`platform.h`) so invalid pointers fail safely via bounds/null validation instead of crashing.
-  3. Add **GitHub Actions Android NDK workflow** (`arm64-v8a` + `x86_64`) that builds `liberis.so` and verifies 16 KB ELF `PT_LOAD` alignment via `llvm-readelf`.
-- **Hardening (Post-MVP):**
-  - Replace fragile raw struct offsets with runtime `il2cpp_class_get_field_from_name` / `il2cpp_field_get_offset` lookups where metadata exposes field names, keeping offsets only as documented fallbacks.
-  - Decide whether to implement native movie subtitle JSON overlay or remove the unimplemented claim from docs.
-
-### Phase 2 — Eris Translation Compiler (`compiler/`, MIT)
-- **Full Ownership & Decoupling:**
-  - Remove all credit-stripping filters (`"Priconne TL Team"`, `"Cornelia"`, `"Shinkirou"`, `"Nonstopmop"`, `"Re:TL"`).
-  - Remove hardcoded `/home/kitfox/...` paths, `HachiFridge/DaringTact-tl` SSH push targets, and `HachiFridge/DaringTact-Tools` links.
-  - Consume `ImaterialC/PriconneRe-TL` directly as the authoritative source.
-  - Make movie CDN fetching optional (`--with-movies`) so offline / CI builds never fail on external CDN assertions (`>= 400`).
-  - Document and decouple `master_jp.db` sourcing (allow explicit `--db-path` / cached artifact rather than silently relying on `Expugn/priconne-database`).
-- **CI/CD Pack Publishing:** GitHub Actions workflow triggered manually or on `PriconneRe-TL` updates to compile and publish versioned `eris-tl-pack.zip` + `version.json` + `SHA256SUMS.txt` directly as **GitHub Releases** under `ImaterialC` (eliminating any separate third-party `DaringTact-tl` repo).
-
-### Phase 3 — Eris Android Patcher & Manager (`patcher/`, GPL-3.0 [+ optional AGPL-3.0 Senbei])
-- **Priconne-Only Strip & Rebrand:**
-  - Strip all Tracen/Umamusume, Hachimi, and UmaPatcher-Edge migration code (`client/tracen/`, `patcher/tracen/`, `UpeMigration.kt`, `GlbApplication.java`, Umamusume package queries, old deep links).
-  - Rebrand package/namespace/applicationId to `ImaterialC`-owned identity (e.g., `io.github.imaterialc.eris` or `dev.imaterialc.eris`), app name **Eris**, theme/icons, `ErisApplication.java` (loads `liberis.so`), and APK signing identity (`CN=Eris`).
-  - Point self-updater and runtime downloads strictly to `ImaterialC/Eris` GitHub Releases.
-  - Update JNI exported symbols in `senbei-jni` (if retained) to match the new package name.
-- **Critical UX & Android 13–17 Upgrades:**
-  - **Built-in Translation Pack Manager (New):** Add one-tap download, SHA-256 verification, version check, and extraction of `eris-tl-pack.zip` directly into `/sdcard/Android/media/jp.co.cygames.princessconnectredive/Eris/translations/` (or app-accessible storage), solving the biggest missing UX piece in HachiDroid's Astraea mode.
-  - **Storage / `DocumentsProvider` Support:** Evaluate enabling `InternalDataDocumentsProvider` (rebranded) or SAF media-directory management for Priconne on Android 13–17 so users never struggle with scoped storage.
-- **GitHub Actions Release Workflow:** Automated Gradle + JDK 21 + Android SDK 37 + optional Rust/NDK build producing signed Eris Patcher APKs + `SHA256SUMS.txt` with zero local toolchain requirement.
-
----
-
-## 4. Open Owner Decisions Required Before Coding
-
-Before any implementation begins, the Project Owner must confirm five architectural decisions:
-
-1. **On-Device Unpacker (`Senbei` / AGPL-3.0) Strategy:**
-   - *Option A (Recommended for UX):* Keep `senbei-jni` (referencing or vendoring/forking `Senbei` under `ImaterialC` if needed to avoid upstream disappearance) so users can unpack Priconne's encrypted `libil2cpp.so` & `libnative.so` on-device with one tap. Requires keeping Eris Patcher open-source under **GPL-3.0 + AGPL-3.0 compliance notices**.
-   - *Option B (Zero AGPL / Zero Senbei):* Drop `senbei-jni` completely; users must supply already-unpacked `libil2cpp.so` and `libnative.so` externally (worse UX, avoids AGPL-3.0).
-2. **Target Scope (Android-Only vs. Android + PC):**
-   - Should `runtime/` in Eris be **Android-only** (keeping `PriconneRe-TL` BepInEx/XUAT for PC as-is), or should `runtime/` retain dual **Android + Windows PC** support as a future replacement for BepInEx?
-3. **Android Application ID & Branding:**
-   - Confirm exact Android `applicationId` / Kotlin package name (e.g., `dev.imaterialc.eris` or `io.github.imaterialc.eris`) and whether Eris Patcher should include **built-in translation pack download/sync** from `ImaterialC/Eris` Releases.
-4. **Translation Pack Hosting:**
-   - Publish compiled Eris Android translation packs as **GitHub Releases in `ImaterialC/Eris`** (single repo, cleanest) or a dedicated repo under `ImaterialC`?
-5. **Handling of `Apk/` & Build Environment:**
-   - Approve removing the 42 MB copyrighted stock base APK from Git tracking (`.gitignore` all game APKs), and confirm whether we should prioritize **GitHub Actions CI/CD** as the primary compiler (since local JDK 21 / Android SDK / NDK / Rust are not currently installed).
+1. **Phase 1 — Foundation, Runtime (`runtime/`) & NDK CI:**
+   - Scaffold clean-sheet Android C++17 `runtime/` (`liberis.so`), port verified hook logic cleanly with dynamic field-offset resolution, add GitHub Actions NDK build + 16 KB ELF verification.
+   - *(Optional parallel)* Package `zygisk/` module artifact from the same CI build for immediate rooted-device real-program smoke testing.
+2. **Phase 2 — Open Pack Spec & Compiler (`compiler/`) + Pack CI:**
+   - Define `docs/specs/translation-pack-format.md` (`eris-pack.json`).
+   - Build clean-sheet Python compiler targeting `ImaterialC/PriconneRe-TL` (including font `.unity3d` packaging) and verify real output against `PriconneRe-TL`.
+3. **Phase 3 — Clean-Sheet Android App (`patcher/`) + Release CI:**
+   - Build `dev.imaterial.cornelia.eris` (Patcher + Multi-Repo Translation Pack Manager + Self-Updater) and automated GitHub Actions release pipeline.
+4. **Phase 4 — Real-Device Verification & Public Release Prep:**
+   - Smoke test on real Android `arm64-v8a` device (menus, MasterDB, stories, textures, fonts, 4x battle speed safety, Android 13–17 storage) before deciding when to publish Eris publicly.

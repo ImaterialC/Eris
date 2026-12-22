@@ -1,7 +1,8 @@
 # Archive Baseline Audit — Project Eris
 
 - **Baseline Commit:** `ImaterialC/Eris` @ `main` (`2c7b2500c81605effb7c713ab72f8ffd67b3ba56`)
-- **Upstream Translation Source:** `ImaterialC/PriconneRe-TL` (PC/DMM BepInEx + XUnity.AutoTranslator)
+- **Repository Visibility:** Private (`ImaterialC/Eris`)
+- **Upstream Translation Source:** `ImaterialC/PriconneRe-TL` (PC/DMM BepInEx + XUnity.AutoTranslator, public, MIT)
 - **Audit Date:** 2026-12-22
 - **Verification Scope:** Static inspection of source, build configs, manifests, binary APK ZIP structure, and read-only workstation toolchain probes. **No native, Gradle, Rust, or Python builds or device runtime executions were run** (`UNVERIFIED` where noted).
 
@@ -16,7 +17,7 @@ The initial commit (`2c7b2500c81605effb7c713ab72f8ffd67b3ba56`) contains one APK
 | `Archive/DaringTact-main/` | Native C++ IL2CPP hook & localization runtime (`libdaringtact.so`, `dxgi.dll`) | MIT | Android (`arm64-v8a`, `x86_64`), Windows x64 |
 | `Archive/DaringTact-Tools-main/` | Python asset/DB dumper and offline `PriconneRe-TL` translation pack compiler | MIT | Desktop / CI (Python 3.10+) |
 | `Archive/HachiDroid-main/` | Kotlin/Compose Android APK patcher & mod manager + Rust `senbei-jni` bridge | GPL-3.0 + AGPL-3.0-only (`senbei-jni`) | Android API 24–37 |
-| `Apk/` | Stock game base APK (`12.9.7`, versionCode `327`, 42.19 MB) | Proprietary (Cygames) | Android (base split only) |
+| `Apk/` | Official stock game base APK (`12.9.7`, versionCode `327`, 42.19 MB) | Proprietary (Cygames) | Android (base split only; retained as private reference) |
 
 ---
 
@@ -70,10 +71,10 @@ These assumptions are not validated against runtime IL2CPP metadata and represen
   - Reads `Text/**/*.txt` (excluding version/font/resizer files), `_01.resizer.txt` / `_02.resizer.txt`, `Other/atlases`, `Texture/**/*.{png,jpg,jpeg}`, and `RedirectedResources/storydata_*.unity3d`.
 - **Native Pack Outputs (`retl_matcher.py:3008-3045,3748-3775`):**
   - `master.json`, `const_text.json`, `story.json`, `stories/<Group>/<Chapter>/storytimeline_<id>.json`, `movies/movie_<id>.json`, `ui_paths.json`, `text_settings.json`, `textures/Atlas/`, `textures/Texture2D/`, and `version.json` (`patch_version`, `retl_commit`, UTC `generated_at`, `counts`).
-  - Note: Font `.unity3d` AssetBundles are **not** copied or emitted by the matcher; only typography rules are emitted into `text_settings.json`.
+  - Note: Font `.unity3d` AssetBundles (`src/BepInEx/Translation/en/Font/*.unity3d` in `PriconneRe-TL`) are **not** copied or emitted by the archived matcher; only typography rules are emitted into `text_settings.json`.
 
 ### 3.2 Critical Ownership & Decoupling Findings
-1. **Credit / Watermark Stripping Against Owner:** Both `Archive/DaringTact-Tools-main/translators/retl_matcher.py:82-87,1669-1716` and `Archive/DaringTact-main/tools/convert_bepinex.py:128,314-316` explicitly strip translation entries containing `"Priconne TL Team"`, `"Cornelia"`, `"Shinkirou"`, `"Nonstopmop"`, `"Re:TL"`, flower emoji, or version-prefixed patterns. This silently mutates the upstream `PriconneRe-TL` corpus and must be removed under Eris.
+1. **Credit / Watermark Stripping Against Owner:** Both `Archive/DaringTact-Tools-main/translators/retl_matcher.py:82-87,1669-1716` and `Archive/DaringTact-main/tools/convert_bepinex.py:128,314-316` explicitly strip translation entries containing `"Priconne TL Team"`, `"Cornelia"`, `"Shinkirou"`, `"Nonstopmop"`, `"Re:TL"`, flower emoji, or version-prefixed patterns. This silently mutates the upstream `PriconneRe-TL` corpus and will not be carried into Eris.
 2. **External URLs & Hardcoded Remotes:**
    - `https://github.com/ImaterialC/PriconneRe-TL.git` (`retl_matcher.py:20`) — owner's repo (keep).
    - `https://github.com/Expugn/priconne-database/raw/master/master_jp.db` (`extractors/master_extractor.py:10`) — third-party DB source.
@@ -89,25 +90,21 @@ These assumptions are not validated against runtime IL2CPP metadata and represen
 
 ### 4.1 Architecture & Priconne (`Astraea`) Boundary
 - **Multi-Game Split:** `Client.kt:35-59` supports `TRACEN` (Umamusume / Hachimi-Edge) and `ASTRAEA` (Priconne JP `jp.co.cygames.princessconnectredive` / DaringTact).
-- **Why Priconne Requires Split-APK Patching:** Stock Priconne JP ships behind a native packer (`lib__<hash>__.so`) that owns `Application` and encrypts `libil2cpp.so` and `libnative.so`.
+- **Why Priconne Requires Split-APK Patching (Non-Root):** Stock Priconne JP ships behind a native packer (`lib__<hash>__.so`) that owns `Application` and encrypts `libil2cpp.so` and `libnative.so`.
   - **Base split (`AstraeaApkPatcher.kt` + `ApplicationRedirect.kt`):** Replaces `android:name` with `dev.hachifridge.PriconneApplication` (compiled into `extensions.dex`), adds Android storage/media permissions to the manifest, removes `lib__*.so`. `PriconneApplication` reflects `EntryApplication.mContext` and loads `libdaringtact.so`.
   - **Config split (`arm64-v8a`):** Removes `lib__*.so`, writes restored `libil2cpp.so`, `libnative.so`, and `libdaringtact.so` stored uncompressed with 16 KB ZIP alignment, then re-signs (APK Signature Scheme v2/v3) and installs via Shizuku, PackageInstaller, or exports split APKs / XAPK.
-- **No Translation Pack Manager:** Astraea **only** downloads/imports the `.so` runtime (`ModSource.kt`) and patches the APK. It has **zero** translation-pack download, update, version-check, or extraction UI. Users currently must deploy `translations/` manually to `/sdcard/Android/media/jp.co.cygames.princessconnectredive/...`.
+- **No Translation Pack Manager:** Astraea **only** downloads/imports the `.so` runtime (`ModSource.kt`) and patches the APK. It has **zero** translation-pack download, update, version-check, or extraction UI.
 - **DocumentsProvider Gated Out for Priconne:** `ClientPatcher.kt:744-746` restricts `InternalDataDocumentsProvider` injection strictly to `Client.TRACEN`. Android 13–17 storage access for Priconne beyond manifest permission declarations is `UNVERIFIED`.
 
 ### 4.2 Third-Party Branding, Endpoints & Signing Surface
 - **App Identity:** `namespace` / `applicationId` = `dev.hachifridge.hachidroid` (`app/build.gradle.kts:13,17`), `REPO_PATH` = `HachiFridge/HachiDroid` (`:25`), `DARINGTACT_REPO` default = `HachiFridge/DaringTact` (`core/DataStore.kt:99`), `HACHIMI_REPO` default = `Tenshou170/Hachimi-Edge` (`:86`).
-- **JNI Symbol Coupling:** `app/src/main/rust/senbei-jni/src/lib.rs:77,93,109` hardcodes `Java_dev_hachifridge_hachidroid_core_senbei_SenbeiNative_*`. Renaming the Kotlin package requires updating these exported Rust symbol names.
+- **JNI Symbol Coupling:** `app/src/main/rust/senbei-jni/src/lib.rs:77,93,109` hardcodes `Java_dev_hachifridge_hachidroid_core_senbei_SenbeiNative_*`.
 - **APK Signing Defaults:** `patcher/ApkSigner.kt:28-31,49` uses `CN=HachiDroid`, alias `hachidroid`, password `H@ch1m13697`.
-- **Removable Tracen / UPE Code:** `client/tracen/TracenLibrarySafeguard.kt`, `patcher/tracen/{GlbApkPatcher,HachimiExtensionsPatcher,TracenUninstallPatcher}.kt`, `core/UpeMigration.kt`, Umamusume package `<queries>`, `hachidroid://` & `umapatcher-edge://` deep links, `GlbApplication.java`, and Tracen UI/strings/mascots.
-- **External Links:** `https://discord.gg/YjBgmuqqYr`, `https://hachimi.noccu.art/docs/hachimi/installing-android`, `https://codeberg.org/api/v1/repos`, `https://shizuku.rikka.app/download`.
 
-### 4.3 Licensing Boundary (Critical)
-- `HachiDroid-main` is licensed **GPL-3.0** (`LICENSE`, `NOTICE:1-5`, incorporating Apache-2.0 code from `LeadRDRK/UmaPatcher` and `kairusds/UmaPatcher-Edge`, plus `ReVanced` DocumentsProvider).
-- `app/src/main/rust/senbei-jni` is licensed **AGPL-3.0-only** (`Cargo.toml:8-11`) and pins `senbei-engine` and `senbei-io` from `https://github.com/Tenshou170/Senbei` @ `899badab75fd35a1d88602650bcf3c6ef4ba3460`.
-- **Implication:**
-  - Any derivative of `HachiDroid-main` remains **GPL-3.0** (must preserve copyright/notice attributions and provide full corresponding source code).
-  - If `libsenbei_jni.so` is bundled for on-device unpacking, that component carries **AGPL-3.0-only** obligations (full corresponding source offer + prohibition on redistributing restored game binaries). Removing `senbei-jni` removes the AGPL dependency and on-device unpacking (requiring user-supplied unpacked libraries instead).
+### 4.3 Licensing Boundary
+- `HachiDroid-main` is licensed **GPL-3.0** (`LICENSE`, `NOTICE:1-5`).
+- `app/src/main/rust/senbei-jni` is licensed **AGPL-3.0-only** (`Cargo.toml:8-11`) and pins `senbei-engine` and `senbei-io` from `https://github.com/Tenshou170/Senbei` @ `899badab75fd35a1d88602650bcf3c6ef4ba3460` (verified public and accessible on GitHub).
+- **Implication:** Building Eris clean-sheet avoids inheriting HachiDroid's GPL-3.0 codebase, while any integration of `Tenshou170/Senbei` for on-device unpacking still triggers AGPL-3.0-only obligations when distributed publicly.
 
 ---
 
@@ -115,19 +112,19 @@ These assumptions are not validated against runtime IL2CPP metadata and represen
 
 - **File:** `Apk/jp.co.cygames.princessconnectredive-327-42191036-1795783569.apk` (42,191,036 bytes, 704 ZIP entries).
 - **Manifest:** `package="jp.co.cygames.princessconnectredive"`, `versionName="12.9.7"`, `versionCode="327"`, no `split` attribute (this is the **base APK**), `requiredSplitTypes="base__abi"`.
-- **Contents:** `classes.dex`–`classes4.dex`, `assets/bin/Data/data.unity3d`. **Contains NO `lib/` directory** (`lib__*.so`, `libil2cpp.so`, `libnative.so` are absent—those live in the separate `config.arm64_v8a` split) and **NO `assets/bin/Data/Managed/Metadata`**.
-- **Repository Hygiene Risk:** Storing a copyrighted 42 MB game APK inside a public GitHub repository carries DMCA takedown risk and bloats git history.
+- **Contents:** `classes.dex`–`classes4.dex`, `assets/bin/Data/data.unity3d`. **Contains NO `lib/` directory** (`lib__*.so`, `libil2cpp.so`, `libnative.so` reside in the separate `config.arm64_v8a` split) and **NO `assets/bin/Data/Managed/Metadata`**.
+- **Retention Decision:** `ImaterialC/Eris` is a **private** repository; per owner decision, this official APK is retained in `Apk/` as a private reference artifact.
 
 ---
 
 ## 6. Workstation Toolchain Readiness (Read-Only Probes)
 
-| Tool / Requirement | Observed Local State | Required for Archive Builds |
+| Tool / Requirement | Observed Local State | Required for Android Builds |
 | :--- | :--- | :--- |
-| Java / JDK | `1.8.0_251` (Oracle 64-bit) | **JDK 21** (pinned in Gradle daemon) |
-| Android SDK / NDK | `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_ROOT` all unset; `AppData\Local\Android\Sdk` absent | SDK Platform `android-37`, Build-Tools `37.0.0`, NDK r27+ (r29+ recommended) |
-| Native C/C++ Build Tools | `ndk-build.cmd`, `cmake`, `ninja`, `cl.exe` not found on PATH | Android NDK + CMake/ndk-build (and MSVC x64 if PC target kept) |
-| Rust Toolchain | `rustc`, `cargo`, `rustup` not found on PATH | Rust 1.85+ with `aarch64-linux-android` target (only if building `senbei-jni`) |
-| Python | `py -3` = Python 3.15.1; `Pillow 12.3.0` installed; `UnityPy` **not installed**; `python3` resolves to Windows Store alias | Python 3.10+, `UnityPy`, `Pillow`, `tqdm`, `colorama` |
+| Java / JDK | `1.8.0_251` (Oracle 64-bit) | **JDK 21** |
+| Android SDK / NDK | `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_ROOT` all unset; `AppData\Local\Android\Sdk` absent | SDK Platform `android-37` (or target API), Build-Tools, NDK r27+ |
+| Native C/C++ Build Tools | `ndk-build.cmd`, `cmake`, `ninja`, `cl.exe` not found on PATH | Android NDK + CMake |
+| Rust Toolchain | `rustc`, `cargo`, `rustup` not found on PATH | Rust 1.85+ with `aarch64-linux-android` (only if building `senbei-jni`) |
+| Python | `py -3` = Python 3.15.1; `Pillow 12.3.0` installed; `UnityPy` **not installed** | Python 3.10+, `UnityPy`, `Pillow`, `tqdm`, `colorama` |
 
-**Conclusion:** Local native/Android compilation is currently blocked unless toolchains are installed locally or builds are executed via **GitHub Actions CI/CD** (recommended primary build path for Eris).
+**Conclusion:** GitHub Actions CI/CD is the cleanest primary build pipeline unless toolchains are installed locally.
