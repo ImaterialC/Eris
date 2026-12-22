@@ -1,23 +1,23 @@
 # Archive Baseline Audit — Project Eris
 
-- **Baseline Commit:** `ImaterialC/Eris` @ `main` (`2c7b2500c81605effb7c713ab72f8ffd67b3ba56`)
+- **Baseline Commit:** `ImaterialC/Eris` @ `main` (`2c7b2500c81605effb7c713ab72f8ffd67b3ba56`; `Apk/` updated at `dc67732b7e1678af51c7659ffdfc56b1ba0b88b4`)
 - **Repository Visibility:** Private (`ImaterialC/Eris`)
 - **Upstream Translation Source:** `ImaterialC/PriconneRe-TL` (PC/DMM BepInEx + XUnity.AutoTranslator, public, MIT)
 - **Audit Date:** 2026-12-22
-- **Verification Scope:** Static inspection of source, build configs, manifests, binary APK ZIP structure, and read-only workstation toolchain probes. **No native, Gradle, Rust, or Python builds or device runtime executions were run** (`UNVERIFIED` where noted).
+- **Verification Scope:** Static inspection of source, build configs, manifests, binary base APK ZIP structure, and read-only workstation toolchain probes. **No native, Gradle, Rust, or Python builds or device runtime executions were run** (`UNVERIFIED` where noted).
 
 ---
 
 ## 1. Repository Snapshot Overview
 
-The initial commit (`2c7b2500c81605effb7c713ab72f8ffd67b3ba56`) contains one APK file and three archived reference codebases forming an Android (and PC) localization ecosystem for **Princess Connect! Re:Dive JP** (`jp.co.cygames.princessconnectredive`):
+The repository contains official stock game reference files in `Apk/` and three archived reference codebases in `Archive/` forming an Android (and PC) localization ecosystem for **Princess Connect! Re:Dive JP** (`jp.co.cygames.princessconnectredive`):
 
 | Directory | Component Role | License | Target Platform |
 | :--- | :--- | :--- | :--- |
 | `Archive/DaringTact-main/` | Native C++ IL2CPP hook & localization runtime (`libdaringtact.so`, `dxgi.dll`) | MIT | Android (`arm64-v8a`, `x86_64`), Windows x64 |
 | `Archive/DaringTact-Tools-main/` | Python asset/DB dumper and offline `PriconneRe-TL` translation pack compiler | MIT | Desktop / CI (Python 3.10+) |
 | `Archive/HachiDroid-main/` | Kotlin/Compose Android APK patcher & mod manager + Rust `senbei-jni` bridge | GPL-3.0 + AGPL-3.0-only (`senbei-jni`) | Android API 24–37 |
-| `Apk/` | Official stock game base APK (`12.9.7`, versionCode `327`, 42.19 MB) | Proprietary (Cygames) | Android (base split only; retained as private reference) |
+| `Apk/` | Official stock game reference (`12.9.7`, versionCode `327`): base APK + split `config.arm64_v8a` (`.zip/.z01/.z02`) + full XAPK (`.zip/.z01/.z02`) | Proprietary (Cygames) | Android (private reference) |
 
 ---
 
@@ -104,16 +104,17 @@ These assumptions are not validated against runtime IL2CPP metadata and represen
 ### 4.3 Licensing Boundary
 - `HachiDroid-main` is licensed **GPL-3.0** (`LICENSE`, `NOTICE:1-5`).
 - `app/src/main/rust/senbei-jni` is licensed **AGPL-3.0-only** (`Cargo.toml:8-11`) and pins `senbei-engine` and `senbei-io` from `https://github.com/Tenshou170/Senbei` @ `899badab75fd35a1d88602650bcf3c6ef4ba3460` (verified public and accessible on GitHub).
-- **Implication:** Building Eris clean-sheet avoids inheriting HachiDroid's GPL-3.0 codebase, while any integration of `Tenshou170/Senbei` for on-device unpacking still triggers AGPL-3.0-only obligations when distributed publicly.
 
 ---
 
-## 5. APK Artifact Inspection (`Apk/`)
+## 5. APK Reference Inventory (`Apk/`)
 
-- **File:** `Apk/jp.co.cygames.princessconnectredive-327-42191036-1795783569.apk` (42,191,036 bytes, 704 ZIP entries).
-- **Manifest:** `package="jp.co.cygames.princessconnectredive"`, `versionName="12.9.7"`, `versionCode="327"`, no `split` attribute (this is the **base APK**), `requiredSplitTypes="base__abi"`.
-- **Contents:** `classes.dex`–`classes4.dex`, `assets/bin/Data/data.unity3d`. **Contains NO `lib/` directory** (`lib__*.so`, `libil2cpp.so`, `libnative.so` reside in the separate `config.arm64_v8a` split) and **NO `assets/bin/Data/Managed/Metadata`**.
-- **Retention Decision:** `ImaterialC/Eris` is a **private** repository; per owner decision, this official APK is retained in `Apk/` as a private reference artifact.
+Official stock `jp.co.cygames.princessconnectredive` (`12.9.7`, versionCode `327`) reference artifacts tracked in this private repo:
+
+- `Apk/jp.co.cygames.princessconnectredive-327-42191036-1795783569.apk` (42,191,036 bytes, 704 entries): Base APK split (`classes.dex`–`classes4.dex`, `assets/bin/Data/data.unity3d`, `requiredSplitTypes=base__abi`; no `lib/`).
+- `Apk/jp.co.cygames.princessconnectredive-327-config.arm64_v8a-121603163-1795783569.{zip,z01,z02}`: Multi-part split archive of the `arm64-v8a` config split (added at `1f539209`; inner `.so` listing `UNVERIFIED` until extracted/inspected).
+- `Apk/jp.co.cygames.princessconnectredive-327.{zip,z01,z02}`: Multi-part split archive of the full `.xapk` (added at `1f539209`; inner contents `UNVERIFIED` until extracted/inspected).
+- `.gitignore` excludes unpacked large `Apk/*.xapk` and `Apk/*config.arm64_v8a*.apk` files from Git tracking.
 
 ---
 

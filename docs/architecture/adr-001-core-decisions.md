@@ -1,50 +1,51 @@
 # ADR-001: Project Eris Core Architecture & Ownership Decisions
 
-- **Status:** Accepted (2 Pending Sub-Decisions Noted in Section 4)
+- **Status:** Accepted
 - **Date:** 2026-12-22
 - **Owner:** `ImaterialC` (Lead of `ImaterialC/PriconneRe-TL`)
-- **Repository Visibility:** `ImaterialC/Eris` is currently **private**; `ImaterialC/PriconneRe-TL` is **public** (`MIT`).
+- **Repository Visibility:** `ImaterialC/Eris` is **private**; `ImaterialC/PriconneRe-TL` is **public** (`MIT`).
 
 ---
 
 ## 1. Context
 
-`Archive/` contains clean reference clones of three external/colleague repositories (`DaringTact-main`, `DaringTact-Tools-main`, `HachiDroid-main`) that prove end-to-end Android localization for **Princess Connect! Re:Dive JP** (`jp.co.cygames.princessconnectredive`) works. However, those archives carry substantial cross-game baggage (Umamusume/Tracen/Hachimi/UPE migration), Windows DX11/ImGui coupling, brittle hardcoded IL2CPP offsets, credit-stripping filters against `PriconneRe-TL`, and missing Android UX (no translation pack manager).
+`Archive/` contains clean reference clones of three repositories (`DaringTact-main`, `DaringTact-Tools-main`, `HachiDroid-main`) proving end-to-end Android localization for **Princess Connect! Re:Dive JP** (`jp.co.cygames.princessconnectredive`). Rather than inheriting cross-game Umamusume/Tracen/Hachimi/UPE bloat, Windows DX11/ImGui coupling, brittle raw IL2CPP offsets, credit-stripping filters, or missing translation-pack UX, Eris will be engineered cleanly from scratch using `Archive/` strictly as technical reference documentation.
 
 ---
 
 ## 2. Locked Owner Decisions
 
-1. **Clean-Sheet Implementation (Reference-Only `Archive/`):**
-   - Eris will be engineered **from scratch** for a lighter, cleaner, more stable, and 100% owner-controlled architecture.
-   - `Archive/` remains frozen as technical reference documentation (hook targets, AAPCS64 ABI notes, battle FPS rules, table/ID maps) rather than code to blindly fork/copy.
+1. **Clean-Sheet Architecture (`Archive/` as Reference Only):**
+   - Eris is built **from scratch** for a lighter, cleaner, more stable, 100% owner-controlled design.
+   - `Archive/` remains frozen as technical reference documentation (hook targets, AAPCS64 ABI notes, battle FPS rules, table/ID maps).
 2. **Android-First Scope:**
-   - Eris targets **Android only** (`arm64-v8a` primary, `x86_64` for Android emulators) until a stable Android release ships. Windows/Linux desktop support is deferred to post-release evaluation.
-3. **Android Application Identity:**
+   - Eris targets **Android only** (`arm64-v8a` primary, `x86_64` Android emulator secondary) until a stable Android release ships. Windows/Linux desktop targets are deferred until post-release.
+3. **Android Identity:**
    - Package name / `applicationId`: **`dev.imaterial.cornelia.eris`**
    - Native runtime library: **`liberis.so`**
    - Runtime data directory: `/sdcard/Android/media/jp.co.cygames.princessconnectredive/Eris/` (with app-storage fallbacks).
-4. **Language-Agnostic Translation Pack Ecosystem (Custom GitHub Repo URL):**
-   - Eris Patcher / Manager will expose a configurable **Translation Repository URL** (defaulting to the official `ImaterialC` English pack) so other fan-translation communities (other languages) can adopt Eris with their own GitHub translation repositories using one standardized pack manifest (`eris-pack.json`).
-   - Because `ImaterialC/PriconneRe-TL` (~2.5 GB PC BepInEx/XUnity regex + Unity bundle corpus) is too heavy to parse directly on-device, an automated offline **Eris Compiler** converts `PriconneRe-TL` into a compact, zero-regex native pack published via GitHub Releases. Translators keep working strictly inside `PriconneRe-TL`.
-5. **Retain `Apk/` Official Reference Binary:**
-   - `Apk/jp.co.cygames.princessconnectredive-327-42191036-1795783569.apk` (base APK split `12.9.7`, versionCode `327`) is **retained** inside this private repository as an official game reference. (Note: native `lib/arm64-v8a/` binaries reside in the separate `config.arm64_v8a` split, not in this base APK.)
+4. **Language-Agnostic Multi-Repo Translation Packs:**
+   - Eris exposes a configurable **GitHub Translation Repository URL** (defaulting to the official `ImaterialC` English pack) so other language fan-translation branches can adopt Eris using one standardized manifest (`eris-pack.json`).
+   - An automated offline **Eris Compiler** converts `ImaterialC/PriconneRe-TL` (PC BepInEx/XUnity corpus) into a compact, zero-regex native pack so translators continue working solely in `PriconneRe-TL`.
+5. **Reference Game Assets Retained in `Apk/`:**
+   - Official stock game reference artifacts for `jp.co.cygames.princessconnectredive` (`12.9.7`, versionCode `327`) are retained in `Apk/` inside this private repository:
+     - Base split APK: `Apk/jp.co.cygames.princessconnectredive-327-42191036-1795783569.apk`
+     - ARM64 config split (multi-part ZIP): `Apk/jp.co.cygames.princessconnectredive-327-config.arm64_v8a-121603163-1795783569.{zip,z01,z02}`
+     - Full XAPK (multi-part ZIP): `Apk/jp.co.cygames.princessconnectredive-327.{zip,z01,z02}`
+     - Unpacked >100 MB `.apk`/`.xapk` files are `.gitignore`d locally.
 
 ---
 
-## 3. Technical Analysis of the Three Android Delivery Paths
+## 3. Android Delivery Paths (Owner-Approved Priority)
 
-| Path | Technical Feasibility on Priconne JP | Legal / Sustainability Verdict | Eris Role |
-| :--- | :--- | :--- | :--- |
-| **1. Download pre-modified game APK** | Technically works, but breaks on every game update and requires hosting hundreds of MBs of game binaries. | **Rejected.** Redistributing Cygames' game APK / decrypted `libil2cpp.so` carries severe DMCA/legal risk and violates Senbei's redistribution prohibition. | Not supported. |
-| **2. Self-patch APK on-device (Non-Root / Shizuku / System Installer)** | **Proven.** Unpacks `libil2cpp.so` + `libnative.so` on-device, strips `lib__<hash>__.so` packer stubs, injects `ErisApplication` + `liberis.so`, re-signs locally, and installs via Shizuku or PackageInstaller (or exports XAPK). | **Primary official path.** Zero copyrighted game binaries ever hosted; works on stock unrooted Android phones. | **Core Eris Android App (`patcher/`)** |
-| **3. Root Injection (Magisk / KernelSU / APatch via Zygisk)** | **Feasible via Zygisk** (note: plain `/data/app` `libmain.so` replacement does *not* work because Priconne is packer-protected). Zygisk injects `liberis.so` into the untouched Play Store app after the stock packer runs, so Play Store updates keep working without re-patching. | **Strong secondary path.** Zero APK modification, zero Senbei/unpacking dependency on rooted devices, shares the exact same `liberis.so` binary and translation pack. | **Optional Zygisk Module (`zygisk/`)** |
+| Path | Description | Status in Eris |
+| :--- | :--- | :--- |
+| **Path 1 — Pre-Patched APK / XAPK Export (Private Distribution)** | Reproducible build/export pipeline that takes stock game splits/XAPK + `liberis.so` (+ unpacked `libil2cpp.so` & `libnative.so`), removes packer stubs, injects `ErisApplication` + `liberis.so`, 16 KB aligns, and signs a ready-to-install APK/XAPK for **private distribution outside this repository**. | **Priority 1 (Required).** Directly testable on owner's non-rooted Android devices. |
+| **Path 2 — On-Device Non-Root Self-Patcher & Translation Manager App** | Clean-sheet Android app (`dev.imaterial.cornelia.eris`) that patches user-supplied APK/XAPK on-device (Shizuku / System PackageInstaller / Export) and manages downloading/updating translation packs from any configured GitHub repository URL. | **Priority 1 (Required).** Shares the exact same patching core, `ErisApplication`, `liberis.so`, and pack format as Path 1. |
+| **Path 3 — Root Injection (Magisk / KernelSU / APatch via Zygisk)** | Injects `liberis.so` into untouched Play Store game process on rooted devices. | **Deferred (Post-MVP).** No rooted test device is available; Eris will not ship untested theoretical root code. `liberis.so` remains cleanly decoupled so a Zygisk loader can be added later when verifiable on hardware. |
 
 ---
 
-## 4. Remaining Owner Confirmations Before Phase 1 Coding
+## 4. Open Engineering Note (Before Phase 3 / Patcher Unpacker Integration)
 
-1. **Non-Root Unpacker (`Senbei` — AGPL-3.0-only) Strategy:**
-   - Confirm whether Eris Non-Root Patcher will integrate `Tenshou170/Senbei` (via a clean JNI bridge, enabling 1-tap on-device unpacking; requires open-source AGPL-3.0/GPL-3.0 compliance when publicly released) or require external unpacked libraries.
-2. **Root (Zygisk) Module Priority & CI/CD Build Path:**
-   - Confirm whether to include a lightweight **Zygisk module** package (`liberis.so` + `module.prop`) alongside the Non-Root Patcher, and confirm **GitHub Actions CI/CD** as the primary build pipeline (given local NDK/JDK 21/Rust are not installed).
+- **Packer Unpacking for Paths 1 & 2:** Stock Priconne JP (`config.arm64_v8a`) ships encrypted `libil2cpp.so` & `libnative.so` behind `lib__<hash>__.so`. Phase 1 (`runtime/` `liberis.so`) has **zero** unpacker dependency and can be designed/built immediately. For Path 1 (build-time CLI/CI) and Path 2 (on-device app), we will confirm the unpacker integration strategy (e.g., `Tenshou170/Senbei` CLI/JNI vs custom/external unpacker) prior to Phase 3 implementation.
