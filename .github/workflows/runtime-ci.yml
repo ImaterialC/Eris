@@ -63,7 +63,7 @@ jobs:
             -DANDROID_PLATFORM=android-24 \
             -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build "build-${{ matrix.abi }}" --parallel
+          cmake --build "build-${{ matrix.abi }}" --target eris --parallel
 
       - name: Strip & verify 16 KB ELF alignment (${{ matrix.abi }})
         env:
