@@ -1,0 +1,1035 @@
+#include "data/translation_store.h"
+
+#include "core/logger.h"
+#include "core/text_utils.h"
+#include "core/utf.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#include "yyjson.h"
+
+namespace eris::data {
+
+namespace {
+
+std::string ReadWholeFile(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) return "";
+    std::ostringstream ss;
+    ss << file.rdbuf();
+    return ss.str();
+}
+
+yyjson_doc* ReadJson(std::string_view text, std::string* outError) {
+    yyjson_read_err err{};
+    yyjson_doc* doc = yyjson_read_opts(
+        const_cast<char*>(text.data()),
+        text.size(),
+        YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS,
+        nullptr,
+        &err);
+    if (!doc && outError) {
+        *outError = err.msg ? err.msg : "Invalid JSON";
+    }
+    return doc;
+}
+
+std::string GetStr(yyjson_val* obj, const char* key) {
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    if (v && yyjson_is_str(v)) {
+        const char* s = yyjson_get_str(v);
+        if (s) return std::string(s, yyjson_get_len(v));
+    }
+    return "";
+}
+
+int32_t ParseStoryIdFromFilename(std::string_view filename) {
+    const size_t pos = filename.rfind("storytimeline_");
+    if (pos == std::string_view::npos) return 0;
+    size_t start = pos + 14;
+    int32_t id = 0;
+    bool hasDigit = false;
+    while (start < filename.size() && filename[start] >= '0' && filename[start] <= '9') {
+        id = id * 10 + (filename[start] - '0');
+        hasDigit = true;
+        ++start;
+    }
+    return hasDigit ? id : 0;
+}
+
+bool WriteTextFile(const std::string& path, const std::string& content) {
+    std::error_code ec;
+    std::filesystem::path p(path);
+    if (p.has_parent_path()) {
+        std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file.is_open()) return false;
+    file.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return file.good();
+}
+
+std::string FinishMutDoc(yyjson_mut_doc* doc) {
+    size_t len = 0;
+    char* raw = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY_TWO_SPACES | YYJSON_WRITE_NEWLINE_AT_END, &len);
+    std::string out = raw ? std::string(raw, len) : "{}";
+    if (raw) std::free(raw);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+}  // namespace
+
+TranslationStore& TranslationStore::Instance() {
+    static TranslationStore instance;
+    return instance;
+}
+
+TranslationStore::~TranslationStore() {
+    if (loadThreadRunning_ && loadThread_.joinable()) {
+        loadThread_.join();
+        loadThreadRunning_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(dumpMutex_);
+        dumpStop_ = true;
+    }
+    dumpCv_.notify_all();
+    if (dumpThreadRunning_ && dumpThread_.joinable()) {
+        dumpThread_.join();
+        dumpThreadRunning_ = false;
+    }
+}
+
+void TranslationStore::Reset() {
+    WaitForLoad();
+    {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        modDir_.clear();
+        dumpsDir_.clear();
+        packManifest_ = PackManifest{};
+        master_.clear();
+        masterTableOverlays_.clear();
+        masterEntryCount_ = 0;
+        constText_.clear();
+        uiPaths_.clear();
+        uiPathEntryCount_ = 0;
+        storyFallback_.clear();
+        storyPathIndex_.clear();
+        activeStory_ = StoryTimeline{};
+        textSettings_.Clear();
+        bundleIndex_.Clear();
+    }
+    {
+        std::unique_lock<std::shared_mutex> pLock(provenanceMutex_);
+        provenanceSet_.clear();
+        provenanceRing_.clear();
+        provenanceCursor_ = 0;
+    }
+    {
+        std::lock_guard<std::mutex> dLock(dumpMutex_);
+        dumpedMaster_.clear();
+        dumpedConstText_.clear();
+        dumpedUIPaths_.clear();
+        dumpedStories_.clear();
+        dumpDirty_ = false;
+    }
+    loaded_.store(false, std::memory_order_release);
+}
+
+bool TranslationStore::IsCollationTextId(int32_t textId) {
+    switch (textId) {
+        case 1264528800:  // CHARACTER_KANA_A
+        case 1396196809:  // CHARACTER_KANA_N
+        case 1494424835:  // CHARACTER_KANA_SO
+        case 1422318528:  // CHARACTER_KANA_TA
+        case 1626577707:  // CHARACTER_KANA_HO
+        case 1857597950:  // CHARACTER_KANA_MA
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool TranslationStore::LoadMasterTablesOverlayJson(std::string_view jsonText, std::string* outError) {
+    yyjson_doc* doc = ReadJson(jsonText, outError);
+    if (!doc) return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (outError) *outError = "master_tables.json root must be an object";
+        return false;
+    }
+
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    yyjson_obj_iter it = yyjson_obj_iter_with(root);
+    yyjson_val* key = nullptr;
+    while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
+        yyjson_val* val = yyjson_obj_iter_get_val(key);
+        std::string hashKey(yyjson_get_str(key), yyjson_get_len(key));
+        if (hashKey.empty() || !val) continue;
+
+        MasterTableEntry entry;
+        if (yyjson_is_str(val)) {
+            entry.table_name.assign(yyjson_get_str(val), yyjson_get_len(val));
+        } else if (yyjson_is_obj(val)) {
+            entry.table_name = GetStr(val, "table_name");
+            if (entry.table_name.empty()) entry.table_name = GetStr(val, "name");
+            yyjson_val* comp = yyjson_obj_get(val, "is_composite_pk");
+            if (!comp) comp = yyjson_obj_get(val, "is_composite");
+            if (comp && yyjson_is_bool(comp)) entry.is_composite_pk = yyjson_get_bool(comp);
+        }
+
+        if (!entry.table_name.empty()) {
+            masterTableOverlays_[std::move(hashKey)] = std::move(entry);
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return true;
+}
+
+bool TranslationStore::LoadMasterJson(std::string_view jsonText, std::string* outError) {
+    yyjson_doc* doc = ReadJson(jsonText, outError);
+    if (!doc) return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (outError) *outError = "master.json root must be an object";
+        return false;
+    }
+
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    yyjson_obj_iter tblIt = yyjson_obj_iter_with(root);
+    yyjson_val* tblKey = nullptr;
+    while ((tblKey = yyjson_obj_iter_next(&tblIt)) != nullptr) {
+        yyjson_val* tblObj = yyjson_obj_iter_get_val(tblKey);
+        if (!tblObj || !yyjson_is_obj(tblObj)) continue;
+
+        std::string tableName(yyjson_get_str(tblKey), yyjson_get_len(tblKey));
+        auto& tableMap = master_[tableName];
+
+        yyjson_obj_iter rowIt = yyjson_obj_iter_with(tblObj);
+        yyjson_val* rowKeyVal = nullptr;
+        while ((rowKeyVal = yyjson_obj_iter_next(&rowIt)) != nullptr) {
+            yyjson_val* rowObj = yyjson_obj_iter_get_val(rowKeyVal);
+            if (!rowObj || !yyjson_is_obj(rowObj)) continue;
+
+            std::string rowKey(yyjson_get_str(rowKeyVal), yyjson_get_len(rowKeyVal));
+            auto& rowMap = tableMap[rowKey];
+
+            yyjson_obj_iter colIt = yyjson_obj_iter_with(rowObj);
+            yyjson_val* colKeyVal = nullptr;
+            while ((colKeyVal = yyjson_obj_iter_next(&colIt)) != nullptr) {
+                yyjson_val* textVal = yyjson_obj_iter_get_val(colKeyVal);
+                if (!textVal || !yyjson_is_str(textVal)) continue;
+
+                std::string colStr(yyjson_get_str(colKeyVal), yyjson_get_len(colKeyVal));
+                char* endPtr = nullptr;
+                long colIdx = std::strtol(colStr.c_str(), &endPtr, 10);
+                if (endPtr == colStr.c_str()) continue;
+
+                std::string text = text::FixLiteralEscapes(
+                    std::string_view(yyjson_get_str(textVal), yyjson_get_len(textVal)));
+                if (text.empty()) continue;
+
+                auto [insIt, inserted] = rowMap.insert_or_assign(static_cast<int32_t>(colIdx), std::move(text));
+                if (inserted) ++masterEntryCount_;
+            }
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return true;
+}
+
+bool TranslationStore::LoadConstTextJson(std::string_view jsonText, std::string* outError) {
+    yyjson_doc* doc = ReadJson(jsonText, outError);
+    if (!doc) return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (outError) *outError = "const_text.json root must be an object";
+        return false;
+    }
+
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    yyjson_obj_iter it = yyjson_obj_iter_with(root);
+    yyjson_val* key = nullptr;
+    while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
+        yyjson_val* val = yyjson_obj_iter_get_val(key);
+        if (!val || !yyjson_is_str(val)) continue;
+
+        std::string keyStr(yyjson_get_str(key), yyjson_get_len(key));
+        char* endPtr = nullptr;
+        long idLong = std::strtol(keyStr.c_str(), &endPtr, 10);
+        if (endPtr == keyStr.c_str()) continue;
+
+        const int32_t textId = static_cast<int32_t>(idLong);
+        if (IsCollationTextId(textId)) continue;
+
+        std::string text = text::FixLiteralEscapes(
+            std::string_view(yyjson_get_str(val), yyjson_get_len(val)));
+        if (!text.empty()) {
+            constText_[textId] = std::move(text);
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return true;
+}
+
+bool TranslationStore::LoadUIPathsJson(std::string_view jsonText, std::string* outError) {
+    yyjson_doc* doc = ReadJson(jsonText, outError);
+    if (!doc) return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (outError) *outError = "ui_paths.json root must be an object";
+        return false;
+    }
+
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    yyjson_obj_iter pathIt = yyjson_obj_iter_with(root);
+    yyjson_val* pathKey = nullptr;
+    while ((pathKey = yyjson_obj_iter_next(&pathIt)) != nullptr) {
+        yyjson_val* val = yyjson_obj_iter_get_val(pathKey);
+        if (!val) continue;
+
+        std::string uiPath(yyjson_get_str(pathKey), yyjson_get_len(pathKey));
+        auto& pathMap = uiPaths_[uiPath];
+
+        if (yyjson_is_str(val)) {
+            std::string tr = text::FixLiteralEscapes(
+                std::string_view(yyjson_get_str(val), yyjson_get_len(val)));
+            if (!tr.empty()) {
+                auto [_, inserted] = pathMap.insert_or_assign("", std::move(tr));
+                if (inserted) ++uiPathEntryCount_;
+            }
+        } else if (yyjson_is_obj(val)) {
+            yyjson_obj_iter jpIt = yyjson_obj_iter_with(val);
+            yyjson_val* jpKey = nullptr;
+            while ((jpKey = yyjson_obj_iter_next(&jpIt)) != nullptr) {
+                yyjson_val* trVal = yyjson_obj_iter_get_val(jpKey);
+                if (!trVal || !yyjson_is_str(trVal)) continue;
+
+                std::string origJp(yyjson_get_str(jpKey), yyjson_get_len(jpKey));
+                std::string tr = text::FixLiteralEscapes(
+                    std::string_view(yyjson_get_str(trVal), yyjson_get_len(trVal)));
+                if (origJp.empty() || tr.empty()) continue;
+
+                auto [_, inserted] = pathMap.insert_or_assign(std::move(origJp), std::move(tr));
+                if (inserted) ++uiPathEntryCount_;
+            }
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return true;
+}
+
+bool TranslationStore::LoadStoryDictJson(std::string_view jsonText, std::string* outError) {
+    yyjson_doc* doc = ReadJson(jsonText, outError);
+    if (!doc) return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (outError) *outError = "story.json root must be an object";
+        return false;
+    }
+
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    yyjson_obj_iter it = yyjson_obj_iter_with(root);
+    yyjson_val* key = nullptr;
+    while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
+        yyjson_val* val = yyjson_obj_iter_get_val(key);
+        if (!val || !yyjson_is_str(val)) continue;
+
+        std::string origJp = text::FixLiteralEscapes(
+            std::string_view(yyjson_get_str(key), yyjson_get_len(key)));
+        std::string tr = text::FixLiteralEscapes(
+            std::string_view(yyjson_get_str(val), yyjson_get_len(val)));
+        if (origJp.empty() || tr.empty()) continue;
+
+        storyFallback_[origJp] = tr;
+        std::string stripped = text::StripRubyAndTags(origJp);
+        if (!stripped.empty() && stripped != origJp) {
+            storyFallback_[std::move(stripped)] = std::move(tr);
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return true;
+}
+
+bool TranslationStore::LoadStoryIndexJson(std::string_view jsonText,
+                                          const std::string& storiesDir,
+                                          std::string* outError) {
+    yyjson_doc* doc = ReadJson(jsonText, outError);
+    if (!doc) return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (outError) *outError = "stories/index.json root must be an object";
+        return false;
+    }
+
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    yyjson_obj_iter it = yyjson_obj_iter_with(root);
+    yyjson_val* key = nullptr;
+    while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
+        yyjson_val* val = yyjson_obj_iter_get_val(key);
+        if (!val || !yyjson_is_str(val)) continue;
+
+        std::string keyStr(yyjson_get_str(key), yyjson_get_len(key));
+        char* endPtr = nullptr;
+        long idLong = std::strtol(keyStr.c_str(), &endPtr, 10);
+        if (endPtr == keyStr.c_str() || idLong <= 0) continue;
+
+        std::string relPath(yyjson_get_str(val), yyjson_get_len(val));
+        if (relPath.empty()) continue;
+
+        std::filesystem::path p(relPath);
+        if (p.is_relative() && !storiesDir.empty()) {
+            storyPathIndex_[static_cast<int32_t>(idLong)] = storiesDir + "/" + relPath;
+        } else {
+            storyPathIndex_[static_cast<int32_t>(idLong)] = std::move(relPath);
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return true;
+}
+
+bool TranslationStore::ParseStoryTimelineJson(std::string_view jsonText,
+                                              int32_t fallbackStoryId,
+                                              StoryTimeline& outTimeline,
+                                              std::string* outError) {
+    yyjson_doc* doc = ReadJson(jsonText, outError);
+    if (!doc) return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (outError) *outError = "Story timeline root must be an object";
+        return false;
+    }
+
+    StoryTimeline tl;
+    tl.story_id = fallbackStoryId;
+    if (yyjson_val* idVal = yyjson_obj_get(root, "story_id")) {
+        if (yyjson_is_int(idVal)) {
+            tl.story_id = static_cast<int32_t>(yyjson_get_sint(idVal));
+        }
+    }
+
+    yyjson_val* listVal = yyjson_obj_get(root, "text_block_list");
+    if (!listVal || !yyjson_is_arr(listVal)) {
+        yyjson_doc_free(doc);
+        if (outError) *outError = "Missing text_block_list array";
+        return false;
+    }
+
+    const size_t n = yyjson_arr_size(listVal);
+    tl.blocks.reserve(n);
+
+    size_t idx = 0;
+    size_t max = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(listVal, idx, max, item) {
+        if (!yyjson_is_obj(item)) continue;
+        StoryBlock blk;
+        blk.name = text::FixLiteralEscapes(GetStr(item, "name"));
+        blk.text = text::NormalizeStoryNewlines(GetStr(item, "text"));
+        blk.trans_name = text::FixLiteralEscapes(GetStr(item, "trans_name"));
+        blk.trans_text = text::NormalizeStoryNewlines(GetStr(item, "trans_text"));
+
+        if (yyjson_val* choices = yyjson_obj_get(item, "choice_data_list"); choices && yyjson_is_arr(choices)) {
+            size_t cIdx = 0;
+            size_t cMax = 0;
+            yyjson_val* cItem = nullptr;
+            yyjson_arr_foreach(choices, cIdx, cMax, cItem) {
+                if (yyjson_is_str(cItem)) {
+                    blk.choice_data_list.push_back(text::NormalizeStoryNewlines(
+                        std::string_view(yyjson_get_str(cItem), yyjson_get_len(cItem))));
+                }
+            }
+        }
+        tl.blocks.push_back(std::move(blk));
+    }
+
+    yyjson_doc_free(doc);
+    outTimeline = std::move(tl);
+    return true;
+}
+
+void TranslationStore::IndexStoriesDirectory(const std::string& storiesDir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(storiesDir, ec) || ec) return;
+
+    const std::string indexFile = storiesDir + "/index.json";
+    if (fs::is_regular_file(indexFile, ec) && !ec) {
+        std::string content = ReadWholeFile(indexFile);
+        std::string err;
+        if (LoadStoryIndexJson(content, storiesDir, &err)) {
+            log::Info("[Store] Indexed %zu stories from stories/index.json (lazy).", IndexedStoryCount());
+            return;
+        }
+        log::Warn("[Store] Failed to parse stories/index.json: %s. Falling back to directory scan.", err.c_str());
+    }
+
+    std::unordered_map<int32_t, std::string> localIndex;
+    for (fs::recursive_directory_iterator it(storiesDir, fs::directory_options::skip_permission_denied, ec), end;
+         it != end && !ec;
+         it.increment(ec)) {
+        std::error_code entryEc;
+        if (!it->is_regular_file(entryEc) || entryEc) continue;
+        const fs::path p = it->path();
+        if (text::ToLowerAscii(p.extension().string()) != ".json") continue;
+        const int32_t storyId = ParseStoryIdFromFilename(p.filename().string());
+        if (storyId > 0) {
+            localIndex[storyId] = p.string();
+        }
+    }
+
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    storyPathIndex_ = std::move(localIndex);
+    log::Info("[Store] Indexed %zu story files by filename (lazy, zero eager parse).", storyPathIndex_.size());
+}
+
+void TranslationStore::LoadAll(const std::string& modDir) {
+    {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        modDir_ = modDir;
+        dumpsDir_ = modDir + "/Dumps";
+        master_.clear();
+        masterTableOverlays_.clear();
+        masterEntryCount_ = 0;
+        constText_.clear();
+        uiPaths_.clear();
+        uiPathEntryCount_ = 0;
+        storyFallback_.clear();
+        storyPathIndex_.clear();
+        activeStory_ = StoryTimeline{};
+    }
+
+    const std::string transDir = modDir + "/translations";
+    PackManifest manifest = LoadPackManifestFromDir(modDir);
+    {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        packManifest_ = std::move(manifest);
+    }
+
+    // 1. Supplemental master_tables.json (optional update resilience)
+    if (std::string content = ReadWholeFile(transDir + "/master_tables.json"); !content.empty()) {
+        std::string err;
+        if (LoadMasterTablesOverlayJson(content, &err)) {
+            log::Info("[Store] Loaded %zu master table hash overlays.", GetMasterTableOverlays().size());
+        } else {
+            log::Warn("[Store] Failed to parse master_tables.json: %s", err.c_str());
+        }
+    }
+
+    // 2. master.json + optional translations/master/*.json
+    if (std::string content = ReadWholeFile(transDir + "/master.json"); !content.empty()) {
+        std::string err;
+        if (!LoadMasterJson(content, &err)) {
+            log::Warn("[Store] Failed to parse master.json: %s", err.c_str());
+        }
+    }
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const std::string masterSub = transDir + "/master";
+        if (fs::is_directory(masterSub, ec) && !ec) {
+            for (const auto& entry : fs::directory_iterator(masterSub, ec)) {
+                if (ec) break;
+                if (!entry.is_regular_file(ec) || text::ToLowerAscii(entry.path().extension().string()) != ".json") continue;
+                std::string tblName = entry.path().stem().string();
+                std::string content = ReadWholeFile(entry.path().string());
+                if (content.empty()) continue;
+                // Wrap per-table file into {"tableName": <content>} for uniform parsing.
+                std::string wrapped = "{\"" + tblName + "\":" + content + "}";
+                std::string err;
+                if (!LoadMasterJson(wrapped, &err)) {
+                    log::Warn("[Store] Failed to parse master/%s.json: %s", tblName.c_str(), err.c_str());
+                }
+            }
+        }
+    }
+
+    // 3. const_text.json
+    if (std::string content = ReadWholeFile(transDir + "/const_text.json"); !content.empty()) {
+        std::string err;
+        if (!LoadConstTextJson(content, &err)) {
+            log::Warn("[Store] Failed to parse const_text.json: %s", err.c_str());
+        }
+    }
+
+    // 4. ui_paths.json
+    if (std::string content = ReadWholeFile(transDir + "/ui_paths.json"); !content.empty()) {
+        std::string err;
+        if (!LoadUIPathsJson(content, &err)) {
+            log::Warn("[Store] Failed to parse ui_paths.json: %s", err.c_str());
+        }
+    }
+
+    // 5. story.json fallback dictionary
+    if (std::string content = ReadWholeFile(transDir + "/story.json"); !content.empty()) {
+        std::string err;
+        if (!LoadStoryDictJson(content, &err)) {
+            log::Warn("[Store] Failed to parse story.json: %s", err.c_str());
+        }
+    }
+
+    // 6. Lazy story index
+    IndexStoriesDirectory(transDir + "/stories");
+
+    // 7. text_settings.json
+    {
+        TextSettings settings;
+        settings.LoadFromFile(transDir + "/text_settings.json");
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        textSettings_ = std::move(settings);
+    }
+
+    // 8. Bundle / movie / audio index
+    {
+        BundleIndex idx;
+        idx.ScanTranslationsDir(transDir);
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        bundleIndex_ = std::move(idx);
+    }
+
+    log::Info("[Store] Pack ready: master=%zu, const_text=%zu, ui_paths=%zu, story_dict=%zu, stories_indexed=%zu, bundles=%zu",
+              MasterEntryCount(), ConstTextCount(), UIPathEntryCount(),
+              StoryFallbackCount(), IndexedStoryCount(), BundleKeyCount());
+
+    {
+        std::lock_guard<std::mutex> lock(loadMutex_);
+        loaded_.store(true, std::memory_order_release);
+    }
+    loadCv_.notify_all();
+}
+
+void TranslationStore::StartAsyncLoad(const std::string& modDir) {
+    if (loadThreadRunning_ && loadThread_.joinable()) {
+        return;
+    }
+    loadThreadRunning_ = true;
+    loadThread_ = std::thread([this, modDir]() {
+        LoadAll(modDir);
+    });
+}
+
+void TranslationStore::WaitForLoad() {
+    std::unique_lock<std::mutex> lock(loadMutex_);
+    if (!loaded_.load(std::memory_order_acquire) && loadThreadRunning_) {
+        loadCv_.wait(lock, [this]() { return loaded_.load(std::memory_order_acquire); });
+    }
+    lock.unlock();
+    if (loadThreadRunning_ && loadThread_.joinable()) {
+        loadThread_.join();
+        loadThreadRunning_ = false;
+    }
+}
+
+PackManifest TranslationStore::GetPackManifest() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return packManifest_;
+}
+
+bool TranslationStore::TranslateMasterDB(const std::string& tableName,
+                                         const std::string& rowKey,
+                                         int32_t colIdx,
+                                         std::string& outTranslated) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto tIt = master_.find(tableName);
+    if (tIt == master_.end()) return false;
+    auto rIt = tIt->second.find(rowKey);
+    if (rIt == tIt->second.end()) return false;
+    auto cIt = rIt->second.find(colIdx);
+    if (cIt == rIt->second.end() || cIt->second.empty()) return false;
+    outTranslated = cIt->second;
+    return true;
+}
+
+const std::unordered_map<std::string, MasterTableEntry>& TranslationStore::GetMasterTableOverlays() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return masterTableOverlays_;
+}
+
+size_t TranslationStore::MasterEntryCount() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return masterEntryCount_;
+}
+
+bool TranslationStore::HasConstText(int32_t textId) const {
+    if (IsCollationTextId(textId)) return false;
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return constText_.find(textId) != constText_.end();
+}
+
+bool TranslationStore::TranslateConstText(int32_t textId, std::string& outTranslated) const {
+    if (IsCollationTextId(textId)) return false;
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto it = constText_.find(textId);
+    if (it == constText_.end() || it->second.empty()) return false;
+    outTranslated = it->second;
+    return true;
+}
+
+size_t TranslationStore::ConstTextCount() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return constText_.size();
+}
+
+bool TranslationStore::TranslateUIPath(const std::string& hierarchyPath,
+                                       const std::string& origJp,
+                                       std::string& outTranslated) const {
+    if (hierarchyPath.empty()) return false;
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto pIt = uiPaths_.find(hierarchyPath);
+    if (pIt == uiPaths_.end()) return false;
+    if (!origJp.empty()) {
+        auto jIt = pIt->second.find(origJp);
+        if (jIt != pIt->second.end() && !jIt->second.empty()) {
+            outTranslated = jIt->second;
+            return true;
+        }
+    }
+    auto dIt = pIt->second.find("");
+    if (dIt != pIt->second.end() && !dIt->second.empty()) {
+        outTranslated = dIt->second;
+        return true;
+    }
+    return false;
+}
+
+size_t TranslationStore::UIPathEntryCount() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return uiPathEntryCount_;
+}
+
+bool TranslationStore::TranslateStoryFallback(const std::string& origJp, std::string& outTranslated) const {
+    if (origJp.empty()) return false;
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto it = storyFallback_.find(origJp);
+    if (it != storyFallback_.end() && !it->second.empty()) {
+        outTranslated = it->second;
+        return true;
+    }
+    const std::string stripped = text::StripRubyAndTags(origJp);
+    if (!stripped.empty() && stripped != origJp) {
+        it = storyFallback_.find(stripped);
+        if (it != storyFallback_.end() && !it->second.empty()) {
+            outTranslated = it->second;
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t TranslationStore::StoryFallbackCount() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return storyFallback_.size();
+}
+
+bool TranslationStore::HasStoryTimeline(int32_t storyId) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return storyPathIndex_.find(storyId) != storyPathIndex_.end();
+}
+
+bool TranslationStore::LoadStoryTimeline(int32_t storyId) {
+    std::string path;
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        if (activeStory_.story_id == storyId && !activeStory_.blocks.empty()) {
+            return true;
+        }
+        auto it = storyPathIndex_.find(storyId);
+        if (it == storyPathIndex_.end()) {
+            return false;
+        }
+        path = it->second;
+    }
+
+    const std::string content = ReadWholeFile(path);
+    if (content.empty()) {
+        log::Warn("[Store] Story timeline file empty or unreadable: '%s'", path.c_str());
+        return false;
+    }
+
+    StoryTimeline parsed;
+    std::string err;
+    if (!ParseStoryTimelineJson(content, storyId, parsed, &err)) {
+        log::Warn("[Store] Failed to parse story %d ('%s'): %s", storyId, path.c_str(), err.c_str());
+        return false;
+    }
+
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    activeStory_ = std::move(parsed);
+    log::Info("[Store] Lazily loaded story %d (%zu blocks).", storyId, activeStory_.blocks.size());
+    return true;
+}
+
+bool TranslationStore::GetActiveStoryBlock(int32_t storyId,
+                                           size_t blockIndex,
+                                           std::string& outTransText,
+                                           std::string& outTransName) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    if (activeStory_.story_id != storyId || blockIndex >= activeStory_.blocks.size()) {
+        return false;
+    }
+    const StoryBlock& blk = activeStory_.blocks[blockIndex];
+    if (blk.trans_text.empty() && blk.trans_name.empty()) {
+        return false;
+    }
+    outTransText = blk.trans_text;
+    outTransName = blk.trans_name;
+    return true;
+}
+
+bool TranslationStore::TranslateActiveStoryChoice(int32_t storyId,
+                                                  size_t blockIndex,
+                                                  size_t choiceIndex,
+                                                  std::string& outTransChoice) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    if (activeStory_.story_id != storyId || blockIndex >= activeStory_.blocks.size()) {
+        return false;
+    }
+    const StoryBlock& blk = activeStory_.blocks[blockIndex];
+    if (choiceIndex >= blk.choice_data_list.size() || blk.choice_data_list[choiceIndex].empty()) {
+        return false;
+    }
+    outTransChoice = blk.choice_data_list[choiceIndex];
+    return true;
+}
+
+void TranslationStore::ClearActiveStory() {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    activeStory_ = StoryTimeline{};
+}
+
+size_t TranslationStore::IndexedStoryCount() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return storyPathIndex_.size();
+}
+
+void TranslationStore::RecordTranslatedOutput(std::string_view translated) {
+    if (translated.empty()) return;
+    const uint64_t hash = utf::HashFnv1a64(translated);
+
+    std::unique_lock<std::shared_mutex> lock(provenanceMutex_);
+    if (provenanceSet_.find(hash) != provenanceSet_.end()) {
+        return;
+    }
+    if (provenanceRing_.size() < kMaxProvenanceEntries) {
+        provenanceRing_.push_back(hash);
+    } else {
+        const uint64_t evicted = provenanceRing_[provenanceCursor_];
+        provenanceSet_.erase(evicted);
+        provenanceRing_[provenanceCursor_] = hash;
+        provenanceCursor_ = (provenanceCursor_ + 1) % kMaxProvenanceEntries;
+    }
+    provenanceSet_.insert(hash);
+}
+
+bool TranslationStore::WasTranslatedOutput(std::string_view candidate) const {
+    if (candidate.empty()) return false;
+    const uint64_t hash = utf::HashFnv1a64(candidate);
+    std::shared_lock<std::shared_mutex> lock(provenanceMutex_);
+    return provenanceSet_.find(hash) != provenanceSet_.end();
+}
+
+bool TranslationStore::GetTextSetting(std::string_view hierarchyPath, TextSetting& outSetting) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return textSettings_.GetSetting(hierarchyPath, outSetting);
+}
+
+std::string TranslationStore::GetGlobalFontName() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return textSettings_.GetGlobalFontName();
+}
+
+bool TranslationStore::HasTextSettings() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return textSettings_.HasAnySettings();
+}
+
+bool TranslationStore::HasBundleOverride(std::string_view assetNameOrPath, std::string& outPath) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return bundleIndex_.HasOverride(assetNameOrPath, outPath);
+}
+
+bool TranslationStore::IsCustomBundlePath(std::string_view path) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return bundleIndex_.IsCustomPath(path);
+}
+
+size_t TranslationStore::BundleKeyCount() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return bundleIndex_.GetKeyCount();
+}
+
+void TranslationStore::EnsureDumpThreadStarted() {
+    if (dumpThreadRunning_) return;
+    dumpStop_ = false;
+    dumpThreadRunning_ = true;
+    dumpThread_ = std::thread([this]() { DumpLoop(); });
+}
+
+void TranslationStore::DumpLoop() {
+    std::unique_lock<std::mutex> lock(dumpMutex_);
+    while (!dumpStop_) {
+        dumpCv_.wait_for(lock, std::chrono::seconds(5), [this]() {
+            return dumpStop_ || dumpDirty_;
+        });
+        if (dumpStop_) break;
+        if (!dumpDirty_) continue;
+        lock.unlock();
+        FlushDumpsNow();
+        lock.lock();
+    }
+}
+
+void TranslationStore::QueueDumpMaster(const std::string& tableName,
+                                       const std::string& rowKey,
+                                       int32_t colIdx,
+                                       const std::string& origJp) {
+    if (tableName.empty() || rowKey.empty() || origJp.empty()) return;
+    std::lock_guard<std::mutex> lock(dumpMutex_);
+    auto& cell = dumpedMaster_[tableName][rowKey];
+    if (cell.find(colIdx) == cell.end()) {
+        cell[colIdx] = origJp;
+        dumpDirty_ = true;
+        EnsureDumpThreadStarted();
+        dumpCv_.notify_one();
+    }
+}
+
+void TranslationStore::QueueDumpConstText(int32_t textId, const std::string& origJp) {
+    if (IsCollationTextId(textId) || origJp.empty()) return;
+    std::lock_guard<std::mutex> lock(dumpMutex_);
+    if (dumpedConstText_.find(textId) == dumpedConstText_.end()) {
+        dumpedConstText_[textId] = origJp;
+        dumpDirty_ = true;
+        EnsureDumpThreadStarted();
+        dumpCv_.notify_one();
+    }
+}
+
+void TranslationStore::QueueDumpUIPath(const std::string& hierarchyPath, const std::string& origJp) {
+    if (hierarchyPath.empty() || origJp.empty()) return;
+    std::lock_guard<std::mutex> lock(dumpMutex_);
+    auto& pathMap = dumpedUIPaths_[hierarchyPath];
+    if (pathMap.find(origJp) == pathMap.end()) {
+        pathMap[origJp] = "";
+        dumpDirty_ = true;
+        EnsureDumpThreadStarted();
+        dumpCv_.notify_one();
+    }
+}
+
+void TranslationStore::QueueDumpStoryLine(int32_t storyId,
+                                          const std::string& speaker,
+                                          const std::string& text) {
+    if (storyId <= 0 || text.empty()) return;
+    std::lock_guard<std::mutex> lock(dumpMutex_);
+    dumpedStories_[storyId].emplace_back(speaker, text);
+    dumpDirty_ = true;
+    EnsureDumpThreadStarted();
+    dumpCv_.notify_one();
+}
+
+void TranslationStore::FlushDumpsNow() {
+    std::string dumpsDir;
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        dumpsDir = dumpsDir_;
+    }
+    if (dumpsDir.empty()) return;
+
+    decltype(dumpedMaster_) masterSnap;
+    decltype(dumpedConstText_) constSnap;
+    decltype(dumpedUIPaths_) uiSnap;
+    decltype(dumpedStories_) storySnap;
+    {
+        std::lock_guard<std::mutex> lock(dumpMutex_);
+        if (!dumpDirty_) return;
+        masterSnap = dumpedMaster_;
+        constSnap = dumpedConstText_;
+        uiSnap = dumpedUIPaths_;
+        storySnap = dumpedStories_;
+        dumpDirty_ = false;
+    }
+
+    if (!masterSnap.empty()) {
+        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        for (const auto& [tbl, rows] : masterSnap) {
+            yyjson_mut_val* tblObj = yyjson_mut_obj(doc);
+            for (const auto& [rk, cols] : rows) {
+                yyjson_mut_val* rowObj = yyjson_mut_obj(doc);
+                for (const auto& [ci, val] : cols) {
+                    const std::string ck = std::to_string(ci);
+                    yyjson_mut_obj_add_strcpy(doc, rowObj, ck.c_str(), val.c_str());
+                }
+                yyjson_mut_obj_add_val(doc, tblObj, rk.c_str(), rowObj);
+            }
+            yyjson_mut_obj_add_val(doc, root, tbl.c_str(), tblObj);
+        }
+        WriteTextFile(dumpsDir + "/dumped_master.json", FinishMutDoc(doc));
+    }
+
+    if (!constSnap.empty()) {
+        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        for (const auto& [id, val] : constSnap) {
+            const std::string k = std::to_string(id);
+            yyjson_mut_obj_add_strcpy(doc, root, k.c_str(), val.c_str());
+        }
+        WriteTextFile(dumpsDir + "/dumped_const_text.json", FinishMutDoc(doc));
+    }
+
+    if (!uiSnap.empty()) {
+        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        for (const auto& [path, entries] : uiSnap) {
+            yyjson_mut_val* obj = yyjson_mut_obj(doc);
+            for (const auto& [jp, tr] : entries) {
+                yyjson_mut_obj_add_strcpy(doc, obj, jp.c_str(), tr.c_str());
+            }
+            yyjson_mut_obj_add_val(doc, root, path.c_str(), obj);
+        }
+        WriteTextFile(dumpsDir + "/dumped_ui_paths.json", FinishMutDoc(doc));
+    }
+
+    for (const auto& [storyId, lines] : storySnap) {
+        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_obj_add_int(doc, root, "story_id", storyId);
+        yyjson_mut_val* arr = yyjson_mut_arr(doc);
+        for (const auto& [speaker, text] : lines) {
+            yyjson_mut_val* blk = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, blk, "name", speaker.c_str());
+            yyjson_mut_obj_add_strcpy(doc, blk, "text", text.c_str());
+            yyjson_mut_obj_add_str(doc, blk, "trans_name", "");
+            yyjson_mut_obj_add_str(doc, blk, "trans_text", "");
+            yyjson_mut_arr_append(arr, blk);
+        }
+        yyjson_mut_obj_add_val(doc, root, "text_block_list", arr);
+        WriteTextFile(dumpsDir + "/dumped_stories/storytimeline_" + std::to_string(storyId) + ".json",
+                      FinishMutDoc(doc));
+    }
+}
+
+}  // namespace eris::data

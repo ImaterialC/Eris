@@ -1,0 +1,121 @@
+#include "data/bundle_index.h"
+#include "data/text_settings.h"
+#include "data/translation_store.h"
+
+#include <cassert>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+using namespace eris::data;
+namespace fs = std::filesystem;
+
+static void WriteFile(const fs::path& p, const std::string& content) {
+    fs::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << content;
+}
+
+int main() {
+    const fs::path tmpDir = fs::temp_directory_path() / "eris_runtime_store_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    // Prepare miniature multi-script translation pack on disk.
+    const fs::path transDir = tmpDir / "translations";
+    WriteFile(transDir / "master.json", R"({
+        "unit_data": { "100101": { "1": "Hiyori" } }
+    })");
+    WriteFile(transDir / "master_tables.json", R"({
+        "v1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+            "table_name": "new_event_table",
+            "is_composite_pk": true
+        }
+    })");
+    WriteFile(transDir / "const_text.json", R"({
+        "100": "Start",
+        "1264528800": "MUST_BE_EXCLUDED_KANA_A"
+    })");
+    WriteFile(transDir / "ui_paths.json", R"({
+        "UI Root/Menu/Title": { "メニュー": "Menu" }
+    })");
+    WriteFile(transDir / "stories/Main/storytimeline_100101001.json", R"({
+        "story_id": 100101001,
+        "text_block_list": [
+            {
+                "name": "ペコリーヌ",
+                "text": "やばいですね☆",
+                "trans_name": "Pecorine",
+                "trans_text": "That's crazy!",
+                "choice_data_list": ["Yes!", "Of course!"]
+            }
+        ]
+    })");
+    WriteFile(transDir / "text_settings.json", R"({
+        "global": { "font": "Nunito-Bold", "font_size_scale": 0.9 },
+        "UI Root/List/*/Label": { "font_size": 20, "overflow": "ShrinkContent" }
+    })");
+    WriteFile(transDir / "bundles/storydata_movie_200000103.unity3d", "UnityFS-stub");
+    WriteFile(transDir / "bundles/lipsync_love_100101.unity3d", "UnityFS-stub");
+    WriteFile(transDir / "movies/cutin_100101.usm", "CRID");
+
+    TranslationStore store;
+    store.LoadAll(tmpDir.string());
+
+    // 1. MasterDB + extensible master_tables.json overlay
+    std::string out;
+    assert(store.TranslateMasterDB("unit_data", "100101", 1, out) && out == "Hiyori");
+    assert(store.GetMasterTableOverlays().size() == 1);
+
+    // 2. ConstText + kana collation exclusion
+    assert(store.TranslateConstText(100, out) && out == "Start");
+    assert(!store.HasConstText(1264528800));
+    assert(!store.TranslateConstText(1264528800, out));
+
+    // 3. UI Paths
+    assert(store.TranslateUIPath("UI Root/Menu/Title", u8"メニュー", out) && out == "Menu");
+
+    // 4. Lazy story timeline indexing & on-demand load/clear
+    assert(store.IndexedStoryCount() == 1);
+    assert(store.HasStoryTimeline(100101001));
+    std::string trText, trName;
+    assert(!store.GetActiveStoryBlock(100101001, 0, trText, trName));  // Not eagerly parsed!
+    assert(store.LoadStoryTimeline(100101001));
+    assert(store.GetActiveStoryBlock(100101001, 0, trText, trName));
+    assert(trName == "Pecorine" && trText == "That's crazy!");
+    assert(store.TranslateActiveStoryChoice(100101001, 0, 1, out) && out == "Of course!");
+    store.ClearActiveStory();
+    assert(!store.GetActiveStoryBlock(100101001, 0, trText, trName));
+
+    // 5. Multi-script provenance tracking (Simplified Chinese, Cyrillic, Korean, Latin)
+    const std::string zhText = u8"获得了 100 个宝石！";
+    const std::string ruText = u8"Получено 100 самоцветов!";
+    const std::string koText = u8"보석 100개를 획득했습니다!";
+    const std::string untouchedJp = u8"ジュエルを100個獲得しました！";
+    store.RecordTranslatedOutput(zhText);
+    store.RecordTranslatedOutput(ruText);
+    store.RecordTranslatedOutput(koText);
+    assert(store.WasTranslatedOutput(zhText));
+    assert(store.WasTranslatedOutput(ruText));
+    assert(store.WasTranslatedOutput(koText));
+    assert(!store.WasTranslatedOutput(untouchedJp));
+
+    // 6. TextSettings global + wildcard overlay
+    TextSetting setting;
+    assert(store.GetTextSetting("UI Root/List/42/Label", setting));
+    assert(setting.font == "Nunito-Bold");
+    assert(setting.hasFontSize && setting.fontSize == 20);
+    assert(setting.hasOverflow && setting.overflow == 0);
+
+    // 7. BundleIndex logical prefixes (a/, b/, m/, s/)
+    assert(store.HasBundleOverride("a/storydata_movie_200000103.unity3d", out));
+    assert(store.HasBundleOverride("storydata_movie_200000103", out));
+    assert(store.HasBundleOverride("a/lipsync_love_100101.unity3d", out));
+    assert(store.HasBundleOverride("m/cutin_100101.usm", out));
+    assert(store.IsCustomBundlePath(out));
+
+    fs::remove_all(tmpDir, ec);
+    std::puts("[PASS] test_translation_store");
+    return 0;
+}
