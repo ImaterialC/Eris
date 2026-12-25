@@ -100,6 +100,7 @@ class ApkCoreTest {
     @Test
     fun rebuildAndSignRoundTripWithPkcs12(@TempDir tmp: File) {
         val extractDir = File(tmp, "extract").apply { mkdirs() }
+        File(extractDir, "AndroidManifest.xml").writeBytes(buildMinimalBinaryAndroidManifest())
         File(extractDir, "resources.arsc").writeBytes(ByteArray(64) { 1 })
         File(extractDir, "classes.dex").writeBytes("dex\n039\u0000payload".toByteArray())
         File(extractDir, "stamp-cert-sha256").writeBytes(ByteArray(32))
@@ -174,5 +175,136 @@ class ApkCoreTest {
             buf.putLong(base + 0x30, align)
         }
         return buf.array()
+    }
+
+    /**
+     * Builds a minimal valid Android binary XML (AXML) manifest:
+     * `<manifest xmlns:android="..." package="dev.imaterial.eris.test"><uses-sdk android:minSdkVersion="24"/><application/></manifest>`
+     */
+    private fun buildMinimalBinaryAndroidManifest(): ByteArray {
+        val strings = listOf(
+            "minSdkVersion",
+            "http://schemas.android.com/apk/res/android",
+            "android",
+            "manifest",
+            "package",
+            "dev.imaterial.eris.test",
+            "uses-sdk",
+            "application",
+        )
+
+        // 1. String pool chunk (UTF-16LE)
+        val encodedStrings = strings.map { s ->
+            val bb = ByteBuffer.allocate(2 + s.length * 2 + 2).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putShort(s.length.toShort())
+            for (ch in s) bb.putShort(ch.code.toShort())
+            bb.putShort(0)
+            bb.array()
+        }
+        val offsets = IntArray(strings.size)
+        var curOff = 0
+        encodedStrings.forEachIndexed { idx, bytes ->
+            offsets[idx] = curOff
+            curOff += bytes.size
+        }
+        val paddedStringsLen = (curOff + 3) and 3.inv()
+        val spHeaderSize = 28
+        val spStringsStart = spHeaderSize + strings.size * 4
+        val spChunkSize = spStringsStart + paddedStringsLen
+        val spBuf = ByteBuffer.allocate(spChunkSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0x0001) // RES_STRING_POOL_TYPE
+            putShort(spHeaderSize.toShort())
+            putInt(spChunkSize)
+            putInt(strings.size)
+            putInt(0) // styleCount
+            putInt(0) // flags (UTF-16LE)
+            putInt(spStringsStart)
+            putInt(0) // stylesStart
+            for (o in offsets) putInt(o)
+            for (b in encodedStrings) put(b)
+        }.array()
+
+        // 2. Resource map chunk (maps string[0]="minSdkVersion" -> 0x0101020c)
+        val resMapBuf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0x0180) // RES_XML_RESOURCE_MAP_TYPE
+            putShort(8)
+            putInt(12)
+            putInt(0x0101020c)
+        }.array()
+
+        fun nsChunk(type: Int, line: Int): ByteArray =
+            ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putShort(type.toShort())
+                putShort(16)
+                putInt(24)
+                putInt(line)
+                putInt(-1)
+                putInt(2) // "android"
+                putInt(1) // "http://schemas.android.com/apk/res/android"
+            }.array()
+
+        fun startElem(
+            line: Int,
+            nameIdx: Int,
+            attrs: List<Triple<Int, Int, Pair<Int, Int>>> = emptyList(),
+            attrRawVals: List<Int> = emptyList(),
+        ): ByteArray {
+            val size = 36 + attrs.size * 20
+            return ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putShort(0x0102) // RES_XML_START_ELEMENT_TYPE
+                putShort(16)
+                putInt(size)
+                putInt(line)
+                putInt(-1)
+                putInt(-1) // ns
+                putInt(nameIdx)
+                putShort(20) // attributeStart
+                putShort(20) // attributeSize
+                putShort(attrs.size.toShort())
+                putShort(0) // idIndex
+                putShort(0) // classIndex
+                putShort(0) // styleIndex
+                attrs.forEachIndexed { i, (nsIdx, attrNameIdx, typed) ->
+                    putInt(nsIdx)
+                    putInt(attrNameIdx)
+                    putInt(attrRawVals[i])
+                    putShort(8) // TypedValue.size
+                    put(0) // res0
+                    put(typed.first.toByte()) // dataType
+                    putInt(typed.second) // data
+                }
+            }.array()
+        }
+
+        fun endElem(line: Int, nameIdx: Int): ByteArray =
+            ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putShort(0x0103) // RES_XML_END_ELEMENT_TYPE
+                putShort(16)
+                putInt(24)
+                putInt(line)
+                putInt(-1)
+                putInt(-1)
+                putInt(nameIdx)
+            }.array()
+
+        val chunks = listOf(
+            spBuf,
+            resMapBuf,
+            nsChunk(0x0100, 1),
+            startElem(2, 3, listOf(Triple(-1, 4, 0x03 to 5)), listOf(5)),
+            startElem(3, 6, listOf(Triple(1, 0, 0x10 to 24)), listOf(-1)),
+            endElem(3, 6),
+            startElem(4, 7),
+            endElem(4, 7),
+            endElem(5, 3),
+            nsChunk(0x0101, 5),
+        )
+        val totalSize = 8 + chunks.sumOf { it.size }
+        return ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0x0003) // RES_XML_TYPE
+            putShort(8)
+            putInt(totalSize)
+            for (c in chunks) put(c)
+        }.array()
     }
 }
