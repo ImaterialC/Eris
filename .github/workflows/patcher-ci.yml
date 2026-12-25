@@ -143,9 +143,11 @@ jobs:
           NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           LINKER="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER" \
-            cargo build --release --lib --target aarch64-linux-android \
-            --manifest-path patcher/senbei-bridge/Cargo.toml
+          (
+            cd patcher/senbei-bridge
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER" \
+              cargo build --release --lib --target aarch64-linux-android
+          )
 
           python3 patcher/senbei-bridge/scripts/verify_senbei_elf.py \
             --readelf "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
