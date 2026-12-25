@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 
-DEFAULT_MASTER_DB_URL = "https://github.com/Expugn/priconne-database/raw/master/master_jp.db"
+DEFAULT_MASTER_DB_URL = "https://media.githubusercontent.com/media/Expugn/priconne-database/master/master_jp.db"
 DEFAULT_TRUTH_VERSION_URL = "https://redive.estertion.win/last_version_jp.json"
 CONST_TEXT_BUNDLE_HASH = "31f5725e1b0c5502de995fadff966b9ef3e5ffc0"
 
