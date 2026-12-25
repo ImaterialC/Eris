@@ -69,7 +69,7 @@ if(ANDROID)
 
     include(FetchContent)
 
-    # Pinned upstream Dobby commit (2024-03-14).
+    # Pinned upstream Dobby revision with Android ARM64 assembly relocations.
     # Verified: OSMemory::PageSize() uses sysconf(_SC_PAGESIZE) for 16 KB safety.
     # Note: InterceptRouting.h unconditionally references GenerateNearTrampolineBuffer()
     # via mutable g_enable_near_trampoline, so NearBranch stays ON at compile time to
@@ -93,7 +93,9 @@ if(ANDROID)
     FetchContent_Declare(
         dobby
         GIT_REPOSITORY https://github.com/jmpews/Dobby.git
-        GIT_TAG 5dfc8546954ce3b3198132ab13fddb89ee92cdd7
+        # ELF uses :lo12 relocations; this revision avoids the Mach-O @PAGE/@PAGEOFF
+        # syntax that is rejected by Android NDK r27 clang.
+        GIT_TAG 0c29f641c7e932af9ff99f4abf9ef98040a5bbba
         GIT_SHALLOW FALSE
     )
     FetchContent_MakeAvailable(dobby)
