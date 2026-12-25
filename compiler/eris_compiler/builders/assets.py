@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import os
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from eris_compiler.unityfs import inspect_unityfs_file, is_font_bundle_compatible
+
+
+FONT_EXTENSIONS = frozenset({".unity3d", ".bundle", ".assetbundle"})
+
+
+class FontRegistry:
+    """Case-insensitive lookup mapping font filename / stem / Unity m_Name -> exact staged filename."""
+
+    def __init__(self) -> None:
+        self._map: dict[str, str] = {}
+        self.files: list[str] = []
+
+    def register(self, filename: str, unity_font_names: Optional[list[str]] = None) -> None:
+        self.files.append(filename)
+        self._map[filename.lower()] = filename
+        self._map[Path(filename).stem.lower()] = filename
+        for mname in unity_font_names or []:
+            if mname:
+                self._map[mname.lower()] = filename
+
+    def resolve(self, raw_name: str) -> Optional[str]:
+        key = raw_name.strip().lower()
+        if not key:
+            return None
+        return self._map.get(key) or self._map.get(Path(key).stem)
+
+
+@dataclass
+class FontsBuildResult:
+    registry: FontRegistry
+    included_fonts: list[str] = field(default_factory=list)
+    skipped_fonts: list[dict[str, str]] = field(default_factory=list)
+    rerouted_story_bundles: list[Path] = field(default_factory=list)
+
+
+@dataclass
+class BundlesBuildResult:
+    staged_bundles: list[str] = field(default_factory=list)
+    skipped_bundles: list[dict[str, str]] = field(default_factory=list)
+    deduplicated_bundles: list[dict[str, str]] = field(default_factory=list)
+
+
+def _inspect_font_objects(bundle_path: Path) -> tuple[bool, list[str], Optional[str]]:
+    import UnityPy
+
+    UnityPy.config.FALLBACK_UNITY_VERSION = "6000.0.0f1"
+    try:
+        env = UnityPy.load(str(bundle_path))
+    except Exception as exc:
+        return False, [], f"UnityPy load failed: {exc}"
+
+    names: list[str] = []
+    for obj in env.objects:
+        if obj.type.name != "Font":
+            continue
+        try:
+            data = obj.read()
+            mname = getattr(data, "m_Name", None) or getattr(data, "name", None)
+            if isinstance(mname, str) and mname:
+                names.append(mname)
+            else:
+                names.append("")
+        except Exception:
+            names.append("")
+    if not names:
+        return False, [], "No Unity Font asset found inside bundle"
+    return True, [n for n in names if n], None
+
+
+def build_fonts(
+    en_root: Path,
+    out_dir: Path,
+    target_unity_major: int = 6000,
+    verify_font_objects: bool = True,
+) -> FontsBuildResult:
+    """Audit Font/ bundles for UnityFS compatibility & Font asset type; reroute storydata_* out of fonts/."""
+    registry = FontRegistry()
+    result = FontsBuildResult(registry=registry)
+    font_src = en_root / "Font"
+    fonts_out = out_dir / "fonts"
+    if fonts_out.is_dir():
+        shutil.rmtree(fonts_out)
+
+    if not font_src.is_dir():
+        return result
+
+    for entry in sorted(font_src.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_dir():
+            # Scan subdirectories strictly to rescue misplaced storydata_*.unity3d bundles.
+            for dp, dirnames, filenames in os.walk(entry):
+                dirnames.sort()
+                filenames.sort()
+                for fn in filenames:
+                    if fn.lower().startswith("storydata_") and fn.lower().endswith(".unity3d"):
+                        result.rerouted_story_bundles.append(Path(dp) / fn)
+            continue
+
+        if not entry.is_file() or entry.suffix.lower() not in FONT_EXTENSIONS:
+            continue
+
+        hdr = inspect_unityfs_file(entry)
+        if not hdr.valid:
+            result.skipped_fonts.append({"file": entry.name, "reason": "invalid UnityFS header"})
+            continue
+        if not is_font_bundle_compatible(hdr, target_unity_major):
+            result.skipped_fonts.append({
+                "file": entry.name,
+                "reason": (
+                    f"incompatible UnityFS version (unity={hdr.unity_version}, "
+                    f"format={hdr.format_version}, expected major={target_unity_major})"
+                ),
+            })
+            continue
+
+        font_names: list[str] = []
+        if verify_font_objects:
+            has_font, font_names, err = _inspect_font_objects(entry)
+            if not has_font:
+                result.skipped_fonts.append({"file": entry.name, "reason": err or "not a font bundle"})
+                continue
+
+        fonts_out.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(entry, fonts_out / entry.name)
+        registry.register(entry.name, font_names)
+        result.included_fonts.append(entry.name)
+
+    return result
+
+
+def build_bundles(
+    en_root: Path,
+    out_dir: Path,
+    passthrough_story_bundles: bool = False,
+) -> BundlesBuildResult:
+    """Stage storydata_movie_* and deterministically deduplicated lipsyncothers_* into bundles/."""
+    result = BundlesBuildResult()
+    red_dir = en_root / "RedirectedResources"
+    bundles_out = out_dir / "bundles"
+    if bundles_out.is_dir():
+        shutil.rmtree(bundles_out)
+
+    if not red_dir.is_dir():
+        return result
+
+    selected: dict[str, tuple[tuple[int, int, str], Path]] = {}
+
+    for dp, dirnames, filenames in os.walk(red_dir):
+        dirnames.sort()
+        filenames.sort()
+        for fn in filenames:
+            lower = fn.lower()
+            if not lower.endswith(".unity3d"):
+                continue
+
+            is_movie = lower.startswith("storydata_movie_")
+            is_lipsync = lower.startswith("lipsyncothers_")
+            is_story = lower.startswith("storydata_") and not is_movie
+
+            if not (is_movie or is_lipsync or (passthrough_story_bundles and is_story)):
+                continue
+
+            fpath = Path(dp) / fn
+            rel_posix = fpath.relative_to(red_dir).as_posix()
+            rel_lower = rel_posix.lower()
+
+            # Prefer non-Legacy_Global over Legacy_Global, and full lipsync_love/ over lipsync_love_Partial/.
+            priority = (
+                1 if "legacy_global" in rel_lower else 0,
+                1 if "partial" in rel_lower else 0,
+                rel_lower,
+            )
+
+            existing = selected.get(lower)
+            if existing is None:
+                selected[lower] = (priority, fpath)
+            elif priority < existing[0]:
+                result.deduplicated_bundles.append({
+                    "file": fn,
+                    "kept": rel_posix,
+                    "dropped": existing[1].relative_to(red_dir).as_posix(),
+                })
+                selected[lower] = (priority, fpath)
+            else:
+                result.deduplicated_bundles.append({
+                    "file": fn,
+                    "kept": existing[1].relative_to(red_dir).as_posix(),
+                    "dropped": rel_posix,
+                })
+
+    for _, (_, fpath) in sorted(selected.items()):
+        hdr = inspect_unityfs_file(fpath)
+        if not hdr.valid:
+            result.skipped_bundles.append({"file": fpath.name, "reason": "invalid UnityFS header"})
+            continue
+        bundles_out.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fpath, bundles_out / fpath.name)
+        result.staged_bundles.append(fpath.name)
+
+    return result

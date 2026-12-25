@@ -163,16 +163,33 @@ std::vector<std::string_view> SplitSegments(std::string_view path) {
 }
 
 bool WildcardPathMatches(std::string_view pattern, std::string_view path) {
-    if (pattern == "*" || pattern == path) return true;
+    if (pattern == "*" || pattern == "**" || pattern == path) return true;
     const auto patSegs = SplitSegments(pattern);
     const auto pathSegs = SplitSegments(path);
-    if (patSegs.size() != pathSegs.size()) return false;
-    for (size_t i = 0; i < patSegs.size(); ++i) {
-        if (patSegs[i] != "*" && patSegs[i] != pathSegs[i]) {
+
+    size_t pi = 0;
+    size_t si = 0;
+    size_t starPi = std::string_view::npos;
+    size_t starSi = 0;
+
+    while (si < pathSegs.size()) {
+        if (pi < patSegs.size() && patSegs[pi] == "**") {
+            starPi = pi++;
+            starSi = si;
+        } else if (pi < patSegs.size() && (patSegs[pi] == "*" || patSegs[pi] == pathSegs[si])) {
+            ++pi;
+            ++si;
+        } else if (starPi != std::string_view::npos) {
+            pi = starPi + 1;
+            si = ++starSi;
+        } else {
             return false;
         }
     }
-    return true;
+    while (pi < patSegs.size() && patSegs[pi] == "**") {
+        ++pi;
+    }
+    return pi == patSegs.size();
 }
 
 }  // namespace
@@ -217,7 +234,23 @@ bool TextSettings::LoadFromJson(std::string_view jsonText, std::string* outError
             hasGlobal_ = true;
         } else {
             Entry e;
-            e.hasWildcard = (keyStr.find('*') != std::string::npos);
+            const auto segs = SplitSegments(keyStr);
+            bool hasMulti = false;
+            bool hasSingle = false;
+            for (const auto seg : segs) {
+                if (seg == "**") {
+                    hasMulti = true;
+                } else if (seg == "*") {
+                    hasSingle = true;
+                }
+            }
+            if (hasMulti) {
+                e.kind = PatternKind::MultiWildcard;
+            } else if (hasSingle || keyStr.find('*') != std::string::npos) {
+                e.kind = PatternKind::SingleWildcard;
+            } else {
+                e.kind = PatternKind::Exact;
+            }
             e.pattern = std::move(keyStr);
             e.setting = std::move(setting);
             entries_.push_back(std::move(e));
@@ -257,19 +290,25 @@ bool TextSettings::GetSetting(std::string_view hierarchyPath, TextSetting& outSe
 
     if (hierarchyPath.empty()) return found;
 
-    // 1. Exact match wins over wildcard patterns.
+    // Compose rules in strict specificity order: global -> "**" -> "*" -> exact.
     for (const auto& entry : entries_) {
-        if (!entry.hasWildcard && entry.pattern == hierarchyPath) {
+        if (entry.kind == PatternKind::MultiWildcard && WildcardPathMatches(entry.pattern, hierarchyPath)) {
             OverlaySetting(entry.setting, outSetting);
-            return true;
+            found = true;
         }
     }
 
-    // 2. Segment wildcard match.
     for (const auto& entry : entries_) {
-        if (entry.hasWildcard && WildcardPathMatches(entry.pattern, hierarchyPath)) {
+        if (entry.kind == PatternKind::SingleWildcard && WildcardPathMatches(entry.pattern, hierarchyPath)) {
             OverlaySetting(entry.setting, outSetting);
-            return true;
+            found = true;
+        }
+    }
+
+    for (const auto& entry : entries_) {
+        if (entry.kind == PatternKind::Exact && entry.pattern == hierarchyPath) {
+            OverlaySetting(entry.setting, outSetting);
+            found = true;
         }
     }
 

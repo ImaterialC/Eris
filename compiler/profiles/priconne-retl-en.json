@@ -1,0 +1,25 @@
+{
+  "id": "imaterialc-priconne-en",
+  "name": "PriconneRe-TL (English)",
+  "language": "en",
+  "language_name": "English",
+  "author": "ImaterialC / PriconneRe-TL Team",
+  "license": "MIT",
+  "credits": [
+    "ImaterialC/PriconneRe-TL translators, editors, and contributors"
+  ],
+  "upstream_repo": "https://github.com/ImaterialC/PriconneRe-TL",
+  "translation_subpath": "src/BepInEx/Translation/en",
+  "min_runtime_version": "0.1.0",
+  "target_game": {
+    "package": "jp.co.cygames.princessconnectredive",
+    "unity_major": 6000
+  },
+  "default_font": "font_base.unity3d",
+  "story_fallback_mode": "uncovered",
+  "texture_collision_policy": "skip-ambiguous",
+  "exclude_texture_dirs": ["ForAMD"],
+  "exclude_texture_substrings": ["bg_tex_01_chara3"],
+  "exclude_text_dirs": ["OLD_MasterDB"],
+  "require_credits": true
+}

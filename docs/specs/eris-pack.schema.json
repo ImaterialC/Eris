@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ImaterialC/Eris/docs/specs/eris-pack.schema.json",
+  "title": "Eris Translation Pack Manifest (v1)",
+  "description": "Schema for standalone outer eris-pack.json published alongside Eris tiered translation pack ZIP archives.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "id",
+    "name",
+    "language",
+    "version",
+    "author",
+    "min_runtime_version",
+    "generated_at",
+    "counts",
+    "tiers"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "language": {
+      "type": "string",
+      "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$"
+    },
+    "language_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "author": {
+      "type": "string",
+      "minLength": 1
+    },
+    "license": {
+      "type": "string",
+      "minLength": 1
+    },
+    "credits": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "upstream_repo": {
+      "type": "string",
+      "minLength": 1
+    },
+    "upstream_commit": {
+      "type": "string",
+      "minLength": 1
+    },
+    "min_runtime_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "target_game": {
+      "type": "object",
+      "required": ["package", "unity_major"],
+      "properties": {
+        "package": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unity_major": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "generated_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "master_tables",
+        "master_entries",
+        "const_text",
+        "ui_paths",
+        "ui_path_entries",
+        "story_dict",
+        "stories",
+        "text_settings",
+        "fonts",
+        "bundles",
+        "atlas_pngs",
+        "atlas_jsons",
+        "texture2d"
+      ],
+      "properties": {
+        "master_tables": { "type": "integer", "minimum": 0 },
+        "master_entries": { "type": "integer", "minimum": 0 },
+        "const_text": { "type": "integer", "minimum": 0 },
+        "ui_paths": { "type": "integer", "minimum": 0 },
+        "ui_path_entries": { "type": "integer", "minimum": 0 },
+        "story_dict": { "type": "integer", "minimum": 0 },
+        "stories": { "type": "integer", "minimum": 0 },
+        "text_settings": { "type": "integer", "minimum": 0 },
+        "fonts": { "type": "integer", "minimum": 0 },
+        "bundles": { "type": "integer", "minimum": 0 },
+        "atlas_pngs": { "type": "integer", "minimum": 0 },
+        "atlas_jsons": { "type": "integer", "minimum": 0 },
+        "texture2d": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "tiers": {
+      "type": "object",
+      "required": ["core"],
+      "properties": {
+        "core": { "$ref": "#/$defs/tier" },
+        "textures": { "$ref": "#/$defs/tier" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$defs": {
+    "tier": {
+      "type": "object",
+      "required": [
+        "archive",
+        "size_bytes",
+        "sha256",
+        "required",
+        "file_count",
+        "checksums_file"
+      ],
+      "properties": {
+        "archive": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9._-]+\\.zip$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "file_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "checksums_file": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": true
+}

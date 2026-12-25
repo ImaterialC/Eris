@@ -1,0 +1,338 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import zipfile
+from pathlib import Path
+from typing import Any, Optional
+
+from eris_compiler.guards import has_unexpanded_backreferences
+from eris_compiler.unityfs import is_font_bundle_compatible, parse_unityfs_header_bytes
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _default_schema_path() -> Optional[Path]:
+    cand = Path(__file__).resolve().parent.parent.parent / "docs" / "specs" / "eris-pack.schema.json"
+    return cand if cand.is_file() else None
+
+
+def _check_backrefs_in_obj(obj: Any, label: str, errors: list[str], limit: int = 10) -> None:
+    if len(errors) >= limit:
+        return
+    if isinstance(obj, str):
+        if has_unexpanded_backreferences(obj):
+            errors.append(f"Unexpanded regex backreference in {label}: {obj[:80]!r}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if len(errors) >= limit:
+                return
+            _check_backrefs_in_obj(v, f"{label}.{k}", errors, limit=limit)
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            if len(errors) >= limit:
+                return
+            _check_backrefs_in_obj(item, f"{label}[{i}]", errors, limit=limit)
+
+
+def _validate_zip_paths_and_checksums(
+    zf: zipfile.ZipFile,
+    tier_name: str,
+    checksums_file: str,
+    errors: list[str],
+) -> None:
+    names = zf.namelist()
+    name_set = set(names)
+    for name in names:
+        if name.startswith("/") or ".." in Path(name).parts or name.startswith("translations/"):
+            errors.append(f"[{tier_name}] Invalid archive entry path: '{name}'")
+
+    if checksums_file not in name_set:
+        errors.append(f"[{tier_name}] Missing checksums file '{checksums_file}'")
+        return
+
+    try:
+        checksums = json.loads(zf.read(checksums_file).decode("utf-8"))
+    except Exception as exc:
+        errors.append(f"[{tier_name}] Failed to parse '{checksums_file}': {exc}")
+        return
+
+    if not isinstance(checksums, dict):
+        errors.append(f"[{tier_name}] '{checksums_file}' must be a JSON object")
+        return
+
+    allowed_extra = {checksums_file}
+    if tier_name == "core":
+        allowed_extra.add("eris-pack.json")
+
+    for rel, expected_sha in checksums.items():
+        if rel not in name_set:
+            errors.append(f"[{tier_name}] Checksum entry missing from archive: '{rel}'")
+            continue
+        actual_sha = _sha256_bytes(zf.read(rel))
+        if actual_sha != expected_sha:
+            errors.append(f"[{tier_name}] SHA-256 mismatch for '{rel}'")
+
+    for name in names:
+        if name.endswith("/"):
+            continue
+        if name not in checksums and name not in allowed_extra:
+            errors.append(f"[{tier_name}] Unlisted payload file in archive: '{name}'")
+
+
+def _validate_core_contents(
+    zf: zipfile.ZipFile,
+    manifest: dict[str, Any],
+    require_credits: bool,
+    verify_font_objects: bool,
+    errors: list[str],
+) -> None:
+    names = set(zf.namelist())
+    target_major = int((manifest.get("target_game") or {}).get("unity_major", 6000))
+
+    # 1. Embedded eris-pack.json must parse cleanly.
+    if "eris-pack.json" not in names:
+        errors.append("[core] Missing embedded eris-pack.json")
+    else:
+        try:
+            emb = json.loads(zf.read("eris-pack.json").decode("utf-8"))
+            if not isinstance(emb, dict) or emb.get("schema_version") != 1:
+                errors.append("[core] Embedded eris-pack.json invalid or wrong schema_version")
+        except Exception as exc:
+            errors.append(f"[core] Embedded eris-pack.json parse error: {exc}")
+
+    # 2. Fonts safety audit.
+    staged_fonts: set[str] = set()
+    for name in sorted(names):
+        if not name.startswith("fonts/"):
+            continue
+        fname = Path(name).name
+        if not fname:
+            continue
+        staged_fonts.add(fname.lower())
+        staged_fonts.add(Path(fname).stem.lower())
+        raw = zf.read(name)
+        hdr = parse_unityfs_header_bytes(raw[:256])
+        if not is_font_bundle_compatible(hdr, target_major):
+            errors.append(
+                f"[core] Incompatible font bundle '{name}' "
+                f"(valid={hdr.valid}, unity={hdr.unity_version}, expected major={target_major})"
+            )
+            continue
+        if verify_font_objects:
+            import UnityPy
+
+            UnityPy.config.FALLBACK_UNITY_VERSION = "6000.0.0f1"
+            try:
+                env = UnityPy.load(raw)
+                has_font = any(o.type.name == "Font" for o in env.objects)
+                if not has_font:
+                    errors.append(f"[core] Font bundle '{name}' contains no Unity Font asset")
+            except Exception as exc:
+                errors.append(f"[core] Font bundle '{name}' failed UnityPy load: {exc}")
+
+    # 3. Stories index & timeline trans_name/trans_text contract.
+    if "stories/index.json" not in names:
+        errors.append("[core] Missing stories/index.json")
+    else:
+        try:
+            index_obj = json.loads(zf.read("stories/index.json").decode("utf-8"))
+        except Exception as exc:
+            errors.append(f"[core] Invalid stories/index.json: {exc}")
+            index_obj = None
+
+        if isinstance(index_obj, dict):
+            backref_errs: list[str] = []
+            for sid_str, rel in index_obj.items():
+                if not sid_str.isdigit() or int(sid_str) <= 0:
+                    errors.append(f"[core] Invalid story_id key in stories/index.json: '{sid_str}'")
+                    continue
+                if not isinstance(rel, str) or rel.startswith("/") or ".." in Path(rel).parts:
+                    errors.append(f"[core] Invalid relative path in stories/index.json: '{rel}'")
+                    continue
+                full_entry = f"stories/{rel}"
+                if full_entry not in names:
+                    errors.append(f"[core] stories/index.json target missing: '{full_entry}'")
+                    continue
+                try:
+                    tl = json.loads(zf.read(full_entry).decode("utf-8"))
+                except Exception as exc:
+                    errors.append(f"[core] Invalid story timeline JSON '{full_entry}': {exc}")
+                    continue
+                blocks = tl.get("text_block_list") if isinstance(tl, dict) else None
+                if not isinstance(blocks, list):
+                    errors.append(f"[core] Missing text_block_list in '{full_entry}'")
+                    continue
+                for idx, blk in enumerate(blocks):
+                    if not isinstance(blk, dict):
+                        continue
+                    if "orig_name" in blk or "orig_text" in blk:
+                        errors.append(f"[core] Legacy orig_name/orig_text field in '{full_entry}' block {idx}")
+                    if "trans_name" not in blk or "trans_text" not in blk:
+                        errors.append(f"[core] Missing trans_name/trans_text in '{full_entry}' block {idx}")
+                    _check_backrefs_in_obj(blk.get("trans_name", ""), f"{full_entry}[{idx}].trans_name", backref_errs)
+                    _check_backrefs_in_obj(blk.get("trans_text", ""), f"{full_entry}[{idx}].trans_text", backref_errs)
+                    _check_backrefs_in_obj(blk.get("choice_data_list", []), f"{full_entry}[{idx}].choices", backref_errs)
+            errors.extend(backref_errs)
+
+    # 4. text_settings.json zero empty overflow & valid font references.
+    if "text_settings.json" in names:
+        try:
+            ts = json.loads(zf.read("text_settings.json").decode("utf-8"))
+        except Exception as exc:
+            errors.append(f"[core] Invalid text_settings.json: {exc}")
+            ts = None
+        if isinstance(ts, dict):
+            for path, rule in ts.items():
+                if not isinstance(rule, dict):
+                    continue
+                if rule.get("overflow") == "":
+                    errors.append(f"[core] Forbidden empty overflow string in text_settings.json['{path}']")
+                font_ref = rule.get("font")
+                if isinstance(font_ref, str) and font_ref:
+                    if font_ref.lower() not in staged_fonts and Path(font_ref).stem.lower() not in staged_fonts:
+                        errors.append(
+                            f"[core] text_settings.json['{path}'] references unstaged font '{font_ref}'"
+                        )
+
+    # 5. Backreference scan across dictionaries + credit preservation check.
+    backref_errors: list[str] = []
+    ui_obj: Optional[dict[str, Any]] = None
+    for dict_file in ("master.json", "const_text.json", "ui_paths.json", "story.json"):
+        if dict_file not in names:
+            errors.append(f"[core] Missing required dictionary '{dict_file}'")
+            continue
+        try:
+            parsed = json.loads(zf.read(dict_file).decode("utf-8"))
+        except Exception as exc:
+            errors.append(f"[core] Invalid JSON in '{dict_file}': {exc}")
+            continue
+        if dict_file == "ui_paths.json" and isinstance(parsed, dict):
+            ui_obj = parsed
+        _check_backrefs_in_obj(parsed, dict_file, backref_errors)
+    errors.extend(backref_errors)
+
+    if require_credits:
+        upstream_repo = str(manifest.get("upstream_repo", ""))
+        if upstream_repo.rstrip("/").endswith("ImaterialC/PriconneRe-TL"):
+            wild = ui_obj.get("*") if isinstance(ui_obj, dict) else None
+            credit_val = wild.get("■ご注意■") if isinstance(wild, dict) else None
+            if not isinstance(credit_val, str) or "Priconne TL Team" not in credit_val:
+                errors.append("[core] PriconneRe-TL credit entry '■ご注意■' missing or altered in ui_paths.json['*']")
+        elif not manifest.get("credits"):
+            errors.append("[core] Manifest 'credits' array must be non-empty when require_credits=True")
+
+
+def _validate_textures_contents(zf: zipfile.ZipFile, errors: list[str]) -> None:
+    for name in sorted(zf.namelist()):
+        if name.endswith("/"):
+            continue
+        lower = name.lower()
+        if "/foramd/" in lower or lower.startswith("textures/texture2d/foramd/"):
+            errors.append(f"[textures] Forbidden ForAMD asset leaked: '{name}'")
+        if lower.endswith(".psd") or lower.endswith(".rar"):
+            errors.append(f"[textures] Forbidden source file leaked: '{name}'")
+        if name.startswith("textures/Atlas/") and lower.endswith(".json"):
+            try:
+                obj = json.loads(zf.read(name).decode("utf-8"))
+            except Exception as exc:
+                errors.append(f"[textures] Invalid Atlas JSON '{name}': {exc}")
+                continue
+            if not isinstance(obj, dict):
+                errors.append(f"[textures] Atlas JSON '{name}' must be an object")
+                continue
+            if "mSprites" in obj:
+                errors.append(f"[textures] Unconverted 'mSprites' key found in '{name}'")
+            sprites = obj.get("sprites")
+            if not isinstance(sprites, list):
+                errors.append(f"[textures] Missing 'sprites' array in '{name}'")
+                continue
+            for idx, sp in enumerate(sprites):
+                if isinstance(sp, dict) and "border" in sp:
+                    errors.append(f"[textures] Ambiguous 'border' array found in '{name}' sprites[{idx}]")
+
+
+def validate_pack(
+    pack_dir: Path,
+    schema_path: Optional[Path] = None,
+    *,
+    require_credits: bool = True,
+    verify_font_objects: bool = False,
+) -> list[str]:
+    """Validate an Eris pack output directory strictly; return list of error strings (empty == pass)."""
+    errors: list[str] = []
+    manifest_path = pack_dir / "eris-pack.json"
+    if not manifest_path.is_file():
+        return [f"Missing outer manifest: '{manifest_path}'"]
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"Invalid JSON in outer eris-pack.json: {exc}"]
+
+    if not isinstance(manifest, dict):
+        return ["Outer eris-pack.json root must be an object"]
+
+    resolved_schema = schema_path or _default_schema_path()
+    if resolved_schema is not None and resolved_schema.is_file():
+        try:
+            import jsonschema
+
+            schema = json.loads(resolved_schema.read_text(encoding="utf-8"))
+            validator = jsonschema.Draft202012Validator(schema)
+            for err in sorted(validator.iter_errors(manifest), key=lambda e: list(e.path)):
+                loc = ".".join(str(p) for p in err.path) or "<root>"
+                errors.append(f"[schema] {loc}: {err.message}")
+        except ImportError:
+            errors.append("[schema] jsonschema package not installed; cannot validate eris-pack.json schema")
+    elif schema_path is not None:
+        errors.append(f"[schema] Schema file not found: '{schema_path}'")
+
+    tiers = manifest.get("tiers")
+    if not isinstance(tiers, dict) or "core" not in tiers:
+        errors.append("Manifest missing required 'tiers.core' descriptor")
+        return errors
+
+    for tier_name in ("core", "textures"):
+        if tier_name not in tiers:
+            continue
+        tier = tiers[tier_name]
+        if not isinstance(tier, dict):
+            errors.append(f"[{tier_name}] Tier descriptor must be an object")
+            continue
+        archive_name = str(tier.get("archive", ""))
+        zip_path = pack_dir / archive_name
+        if not zip_path.is_file():
+            errors.append(f"[{tier_name}] Missing tier archive: '{zip_path}'")
+            continue
+        actual_size = zip_path.stat().st_size
+        if actual_size != tier.get("size_bytes"):
+            errors.append(f"[{tier_name}] Archive size mismatch: actual={actual_size}, manifest={tier.get('size_bytes')}")
+        actual_sha = _sha256_file(zip_path)
+        if actual_sha != tier.get("sha256"):
+            errors.append(f"[{tier_name}] Archive SHA-256 mismatch: actual={actual_sha}, manifest={tier.get('sha256')}")
+
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                checksums_file = str(tier.get("checksums_file", f"pack-checksums.{tier_name}.json"))
+                _validate_zip_paths_and_checksums(zf, tier_name, checksums_file, errors)
+                if tier_name == "core":
+                    _validate_core_contents(
+                        zf, manifest, require_credits, verify_font_objects, errors
+                    )
+                else:
+                    _validate_textures_contents(zf, errors)
+        except zipfile.BadZipFile as exc:
+            errors.append(f"[{tier_name}] Corrupt ZIP archive '{zip_path}': {exc}")
+
+    return errors
