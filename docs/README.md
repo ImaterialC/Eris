@@ -12,3 +12,4 @@ This directory is the canonical, permanent home for **Project Eris** research, a
 - **Architecture & Decisions**
   - [ADR-001: Project Eris Core Architecture & Ownership Decisions (`architecture/adr-001-core-decisions.md`)](architecture/adr-001-core-decisions.md) — Locked owner decisions (clean-sheet build, Android-first scope, package ID, multi-repo translation packs, Path 1 & Path 2 priority, reference assets).
   - [Eris Clean-Sheet Implementation Roadmap (`architecture/adoption-roadmap.md`)](architecture/adoption-roadmap.md) — Phased clean-sheet engineering plan for `runtime/`, `compiler/`, `patcher/`, and GitHub Actions CI/CD.
+  - [Phase 1 Runtime Specification (`architecture/runtime-design.md`)](architecture/runtime-design.md) — Approved clean-sheet design for `runtime/` (`liberis.so`), zero-race bootstrap, CJK-safe provenance styling, AssetBundle swap (`LoadFromFile_Internal` + `LoadFromFileAsync_Internal`), and NDK CI gates.
