@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <ctime>
+#include <time.h>
 
 namespace eris::hooks::graphics {
 
@@ -77,7 +78,7 @@ void MaintainMenuFps() {
         return;
     }
     const int64_t now = MonotonicNowMs();
-    const int64_t prev = g_lastMaintainMs.load(std::memory_order_relaxed);
+    int64_t prev = g_lastMaintainMs.load(std::memory_order_relaxed);
     if (now - prev < kMaintainIntervalMs) {
         return;
     }
