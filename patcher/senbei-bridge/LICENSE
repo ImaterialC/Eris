@@ -1,0 +1,15 @@
+GNU AFFERO GENERAL PUBLIC LICENSE
+Version 3, 19 November 2007
+
+This isolated crate (`patcher/senbei-bridge`) links against `senbei-engine`
+from Tenshou170/Senbei (pinned at commit 899badab75fd35a1d88602650bcf3c6ef4ba3460),
+which is licensed under AGPL-3.0-only.
+
+Accordingly, `patcher/senbei-bridge` and any distributed binary that bundles
+`libsenbei_jni.so` or `eris-senbei-cli` are governed by the terms of the
+GNU Affero General Public License v3.0 (AGPL-3.0-only):
+https://www.gnu.org/licenses/agpl-3.0.txt
+
+To build Project Eris without this AGPL-3.0-only component, pass
+`-PerisIncludeSenbei=false` to Gradle and supply pre-unpacked libraries via
+override flags or file pickers.

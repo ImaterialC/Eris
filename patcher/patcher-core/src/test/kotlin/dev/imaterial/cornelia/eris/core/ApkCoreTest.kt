@@ -1,0 +1,178 @@
+package dev.imaterial.cornelia.eris.core
+
+import dev.imaterial.cornelia.eris.core.apk.ApkRebuilder
+import dev.imaterial.cornelia.eris.core.apk.ApkSigningService
+import dev.imaterial.cornelia.eris.core.apk.Elf16KbValidator
+import dev.imaterial.cornelia.eris.core.apk.InputSplitDetector
+import dev.imaterial.cornelia.eris.core.apk.ZipSafeExtractor
+import dev.imaterial.cornelia.eris.core.dex.DexInjector
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+class ApkCoreTest {
+
+    @Test
+    fun zipPathNormalizationAndZipSlipGuard(@TempDir tmp: File) {
+        assertEquals("lib/arm64-v8a/liberis.so", ZipSafeExtractor.normalizeZipPath("lib\\arm64-v8a\\liberis.so"))
+        assertTrue(ZipSafeExtractor.isSafeRelativePath("stories/index.json"))
+        assertFalse(ZipSafeExtractor.isSafeRelativePath("../evil.so"))
+        assertFalse(ZipSafeExtractor.isSafeRelativePath("a/../../escape"))
+
+        assertThrows(SecurityException::class.java) {
+            ZipSafeExtractor.resolveSafeChild(tmp, "../outside.txt")
+        }
+    }
+
+    @Test
+    fun elf16KbValidatorRequiresEveryPtLoadAligned(@TempDir tmp: File) {
+        val valid16k = File(tmp, "valid16k.so")
+        valid16k.writeBytes(buildSyntheticElf64(Elf16KbValidator.EM_AARCH64, listOf(0x4000L, 0x10000L)))
+        val okReport = Elf16KbValidator.inspect(valid16k)
+        assertNotNull(okReport)
+        assertTrue(okReport!!.is16KbCompatible)
+        assertEquals(0x4000L, okReport.minLoadAlignment)
+
+        // Mixed 4 KB + 16 KB must FAIL (fixes HachiDroid's maxAlignment bug)
+        val mixed = File(tmp, "mixed.so")
+        mixed.writeBytes(buildSyntheticElf64(Elf16KbValidator.EM_AARCH64, listOf(0x1000L, 0x4000L)))
+        val mixedReport = Elf16KbValidator.inspect(mixed)
+        assertNotNull(mixedReport)
+        assertFalse(mixedReport!!.is16KbCompatible)
+        assertThrows(IllegalArgumentException::class.java) {
+            Elf16KbValidator.requireAarch6416Kb(mixed)
+        }
+
+        // Wrong machine (x86_64) must FAIL requireAarch6416Kb
+        val x86 = File(tmp, "x86.so")
+        x86.writeBytes(buildSyntheticElf64(Elf16KbValidator.EM_X86_64, listOf(0x4000L)))
+        assertThrows(IllegalArgumentException::class.java) {
+            Elf16KbValidator.requireAarch6416Kb(x86)
+        }
+    }
+
+    @Test
+    fun packerStubAndSignatureStripRules() {
+        assertTrue(InputSplitDetector.isPackerStub("lib__1b40__.so"))
+        assertTrue(InputSplitDetector.isPackerStub("lib/arm64-v8a/lib__abcdef01__.so"))
+        assertFalse(InputSplitDetector.isPackerStub("libil2cpp.so"))
+        assertFalse(InputSplitDetector.isPackerStub("liberis.so"))
+
+        assertTrue(ApkRebuilder.shouldStripSignatureEntry("stamp-cert-sha256"))
+        assertTrue(ApkRebuilder.shouldStripSignatureEntry("META-INF/BNDLTOOL.SF"))
+        assertTrue(ApkRebuilder.shouldStripSignatureEntry("META-INF/BNDLTOOL.RSA"))
+        assertTrue(ApkRebuilder.shouldStripSignatureEntry("META-INF/MANIFEST.MF"))
+        assertFalse(ApkRebuilder.shouldStripSignatureEntry("META-INF/services/kotlinx.coroutines.CoroutineExceptionHandler"))
+        assertFalse(ApkRebuilder.shouldStripSignatureEntry("META-INF/androidx.core_core.version"))
+    }
+
+    @Test
+    fun dexInjectorIsIdempotentAndPicksNextSlot(@TempDir tmp: File) {
+        val bridgeDex = DexInjector.loadEmbeddedBridgeDex()
+        assertTrue(DexInjector.isValidDexHeader(bridgeDex))
+
+        for (name in listOf("classes.dex", "classes2.dex", "classes3.dex", "classes4.dex")) {
+            File(tmp, name).writeBytes("dex\n039\u0000dummy".toByteArray())
+        }
+
+        val first = DexInjector.injectBridgeDex(tmp, bridgeDex)
+        assertEquals("classes5.dex", first.dexFileName)
+        assertFalse(first.alreadyPresent)
+        assertTrue(File(tmp, "classes5.dex").isFile)
+
+        // Second run must detect existing ErisApplication and NOT create classes6.dex
+        val second = DexInjector.injectBridgeDex(tmp, bridgeDex)
+        assertEquals("classes5.dex", second.dexFileName)
+        assertTrue(second.alreadyPresent)
+        assertFalse(File(tmp, "classes6.dex").exists())
+    }
+
+    @Test
+    fun rebuildAndSignRoundTripWithPkcs12(@TempDir tmp: File) {
+        val extractDir = File(tmp, "extract").apply { mkdirs() }
+        File(extractDir, "resources.arsc").writeBytes(ByteArray(64) { 1 })
+        File(extractDir, "classes.dex").writeBytes("dex\n039\u0000payload".toByteArray())
+        File(extractDir, "stamp-cert-sha256").writeBytes(ByteArray(32))
+        File(extractDir, "META-INF/BNDLTOOL.SF").apply { parentFile.mkdirs(); writeText("stale") }
+        File(extractDir, "lib/arm64-v8a/liberis.so").apply {
+            parentFile.mkdirs()
+            writeBytes(buildSyntheticElf64(Elf16KbValidator.EM_AARCH64, listOf(0x4000L)))
+        }
+
+        val unsignedApk = File(tmp, "unsigned.apk")
+        ApkRebuilder.rebuild(
+            extractDir = extractDir,
+            outputApk = unsignedApk,
+            originalStoredEntries = emptySet(),
+            forceStoredPaths = setOf("lib/arm64-v8a/liberis.so"),
+        )
+
+        ZipFile(unsignedApk).use { zf ->
+            assertEquals(ZipEntry.STORED, zf.getEntry("resources.arsc").method)
+            assertEquals(ZipEntry.STORED, zf.getEntry("classes.dex").method)
+            assertEquals(ZipEntry.STORED, zf.getEntry("lib/arm64-v8a/liberis.so").method)
+            assertTrue(zf.getEntry("stamp-cert-sha256") == null)
+            assertTrue(zf.getEntry("META-INF/BNDLTOOL.SF") == null)
+        }
+
+        val ksFile = File(tmp, "test.p12")
+        val ksCfg = ApkSigningService.generatePkcs12Keystore(ksFile, "changeit-test")
+        val material = ApkSigningService.loadSigningMaterial(ksCfg)
+
+        val signedApk = File(tmp, "signed.apk")
+        ApkSigningService.signApk(unsignedApk, signedApk, material)
+
+        val verified = ApkSigningService.verifyApk(signedApk)
+        assertTrue(verified.verified, "Signature verification errors: ${verified.errors}")
+        assertTrue(verified.verifiedV2)
+        assertTrue(verified.verifiedV3)
+        assertEquals(listOf(material.primaryCertSha256), verified.signerCertSha256s)
+    }
+
+    @Test
+    fun detectsXapkWithoutManifestJson(@TempDir tmp: File) {
+        val xapk = File(tmp, "stock.xapk")
+        ZipOutputStream(xapk.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("jp.co.cygames.princessconnectredive.apk"))
+            zos.write(byteArrayOf(0x50, 0x4B, 0x03, 0x04))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("config.arm64_v8a.apk"))
+            zos.write(byteArrayOf(0x50, 0x4B, 0x03, 0x04))
+            zos.closeEntry()
+        }
+        assertTrue(InputSplitDetector.isXapkContainer(xapk))
+    }
+
+    private fun buildSyntheticElf64(machine: Int, loadAligns: List<Long>): ByteArray {
+        val headerSize = 64
+        val phEntSize = 56
+        val buf = ByteBuffer.allocate(headerSize + phEntSize * loadAligns.size).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(0, 0x7F.toByte())
+        buf.put(1, 'E'.code.toByte())
+        buf.put(2, 'L'.code.toByte())
+        buf.put(3, 'F'.code.toByte())
+        buf.put(4, 2.toByte()) // ELFCLASS64
+        buf.put(5, 1.toByte()) // ELFDATA2LSB
+        buf.putShort(0x12, machine.toShort())
+        buf.putLong(0x20, headerSize.toLong())
+        buf.putShort(0x36, phEntSize.toShort())
+        buf.putShort(0x38, loadAligns.size.toShort())
+
+        loadAligns.forEachIndexed { idx, align ->
+            val base = headerSize + idx * phEntSize
+            buf.putInt(base, 1) // PT_LOAD
+            buf.putLong(base + 0x30, align)
+        }
+        return buf.array()
+    }
+}

@@ -1,0 +1,12 @@
+Project Eris — Senbei Unpacker Bridge Notice
+============================================
+
+Component: patcher/senbei-bridge (`libsenbei_jni.so`, `eris-senbei-cli`)
+Upstream Dependency: Tenshou170/Senbei (`senbei-engine` @ 899badab75fd35a1d88602650bcf3c6ef4ba3460)
+License: AGPL-3.0-only
+
+Scope & Usage:
+- Strictly isolated behind `patcher-core`'s `LibraryUnpacker` interface.
+- Only restores user-provided local game libraries (`libil2cpp.so`, `libnative.so`).
+- Never embeds, hosts, or redistributes any protected or restored game binaries.
+- Optional at build time (`-PerisIncludeSenbei=false` omits this component completely).
