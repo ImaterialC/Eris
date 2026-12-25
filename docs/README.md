@@ -7,7 +7,8 @@ This directory is the canonical, permanent home for **Project Eris** research, a
 ## Index
 
 - **Research & Baseline Audits**
-  - [Archive Baseline Audit (`research/archive-baseline-audit.md`)](research/archive-baseline-audit.md) — Verified findings from inspecting `Archive/` and `Apk/` at commit `2c7b2500c81605effb7c713ab72f8ffd67b3ba56`.
+  - [Archive Baseline Audit (`research/archive-baseline-audit.md`)](research/archive-baseline-audit.md) — Verified findings from inspecting `Archive/` and `Apk/` at baseline commit `2c7b2500c81605effb7c713ab72f8ffd67b3ba56`.
+  - [Stock APK 12.9.7 (`327`) & Font UnityFS Inventory (`research/apk-327-inventory.md`)](research/apk-327-inventory.md) — Exact binary inventory of base APK, `config.arm64_v8a` split, unsplit XAPK, and `PriconneRe-TL` font UnityFS compatibility.
 - **Architecture & Decisions**
-  - [ADR-001: Project Eris Core Architecture & Ownership Decisions (`architecture/adr-001-core-decisions.md`)](architecture/adr-001-core-decisions.md) — Locked owner decisions (clean-sheet build, Android-first scope, package ID, multi-repo translation packs, installation paths, and reference assets).
-  - [Eris Clean-Sheet Implementation Roadmap (`architecture/adoption-roadmap.md`)](architecture/adoption-roadmap.md) — Phased clean-sheet engineering plan for `runtime/`, `compiler/`, `patcher/`, optional `zygisk/`, and GitHub Actions CI/CD.
+  - [ADR-001: Project Eris Core Architecture & Ownership Decisions (`architecture/adr-001-core-decisions.md`)](architecture/adr-001-core-decisions.md) — Locked owner decisions (clean-sheet build, Android-first scope, package ID, multi-repo translation packs, Path 1 & Path 2 priority, reference assets).
+  - [Eris Clean-Sheet Implementation Roadmap (`architecture/adoption-roadmap.md`)](architecture/adoption-roadmap.md) — Phased clean-sheet engineering plan for `runtime/`, `compiler/`, `patcher/`, and GitHub Actions CI/CD.
