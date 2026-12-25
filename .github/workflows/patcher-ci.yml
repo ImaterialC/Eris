@@ -1,0 +1,305 @@
+name: Patcher CI (Phase 3A Core, Senbei Bridge, CLI & 327 Gate)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "patcher/**"
+      - ".github/workflows/patcher-ci.yml"
+  pull_request:
+    paths:
+      - "patcher/**"
+      - ".github/workflows/patcher-ci.yml"
+  workflow_dispatch:
+    inputs:
+      upload_patched_xapk:
+        description: "Upload private patched 327 XAPK artifact (3-day retention) for hardware testing"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  jvm-core-and-cli:
+    name: JVM Core, Game Bridge & Path 1 CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Provision Android SDK 36 & Build-Tools 36.0.0 (for game-bridge D8)
+        run: |
+          SDKM="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM=sdkmanager
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Setup Gradle 9.6.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.6.0"
+
+      - name: Build game-bridge, test patcher-core, build patcher-cli shadowJar
+        run: gradle -p patcher :game-bridge:build :patcher-core:test :patcher-cli:shadowJar --stacktrace
+
+      - name: Upload Path 1 CLI JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: eris-patcher-cli
+          path: patcher/patcher-cli/build/libs/eris-patcher-cli.jar
+          if-no-files-found: error
+
+  three-way-pack-contract:
+    name: 3-Way Pack Contract (Compiler -> PackInstaller -> C++ Runtime)
+    needs: jvm-core-and-cli
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: eris-patcher-cli
+          path: /tmp/eris-cli
+
+      - name: Install eris-compiler & generate Schema v1 contract fixture
+        run: |
+          pip install -e "./compiler[dev]"
+          python3 -m eris_compiler.contract_fixture \
+            --out /tmp/eris-contract-pack \
+            --schema docs/specs/eris-pack.schema.json
+
+      - name: Install fixture pack via Path 1 CLI PackInstaller
+        run: |
+          java -jar /tmp/eris-cli/eris-patcher-cli.jar install-pack \
+            --local-dir /tmp/eris-contract-pack/pack \
+            --dest /tmp/eris-installed/translations \
+            --runtime-version 0.1.0 \
+            --include-textures
+
+      - name: Verify installed directory with Phase 1 C++ test_translation_store
+        run: |
+          cmake -S runtime -B build-contract -DCMAKE_BUILD_TYPE=Debug -DERIS_BUILD_TESTS=ON
+          cmake --build build-contract --target test_translation_store --parallel
+          ERIS_CONTRACT_FIXTURE_DIR=/tmp/eris-installed ./build-contract/test_translation_store
+
+  senbei-bridge-rust:
+    name: Rust Senbei Bridge (Host CLI + Android arm64-v8a 16 KB)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Android NDK r27c
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Set up Rust stable + aarch64-linux-android
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup toolchain install stable --profile minimal --target aarch64-linux-android
+            rustup default stable
+          else
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable --target aarch64-linux-android
+          fi
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo registry, git & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            patcher/senbei-bridge/target
+          key: ${{ runner.os }}-senbei-cargo-${{ hashFiles('patcher/senbei-bridge/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-senbei-cargo-
+
+      - name: Run host unit tests
+        run: cargo test --manifest-path patcher/senbei-bridge/Cargo.toml
+
+      - name: Build host eris-senbei-cli
+        run: cargo build --release --bin eris-senbei-cli --manifest-path patcher/senbei-bridge/Cargo.toml
+
+      - name: Cross-build Android libsenbei_jni.so (arm64-v8a, 16 KB)
+        env:
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          LINKER="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          (
+            cd patcher/senbei-bridge
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER" \
+              cargo build --release --lib --target aarch64-linux-android
+          )
+
+          python3 patcher/senbei-bridge/scripts/verify_senbei_elf.py \
+            --readelf "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+            patcher/senbei-bridge/target/aarch64-linux-android/release/libsenbei_jni.so
+
+      - name: Upload senbei-bridge artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: senbei-bridge
+          path: |
+            patcher/senbei-bridge/target/release/eris-senbei-cli
+            patcher/senbei-bridge/target/aarch64-linux-android/release/libsenbei_jni.so
+          if-no-files-found: error
+
+  build-runtime-arm64:
+    name: Build liberis.so (arm64-v8a, NDK r27c)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Android NDK r27c
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Build & verify liberis.so (arm64-v8a)
+        env:
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          TOOLCHAIN_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cmake -S runtime -B build-arm64 \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-arm64 --target eris --parallel
+
+          mkdir -p dist/arm64-v8a
+          "$TOOLCHAIN_BIN/llvm-strip" --strip-unneeded \
+            -o dist/arm64-v8a/liberis-arm64-v8a.so \
+            build-arm64/liberis.so
+
+          python3 runtime/scripts/verify_elf_16kb.py \
+            --abi arm64-v8a \
+            --readelf "$TOOLCHAIN_BIN/llvm-readelf" \
+            dist/arm64-v8a/liberis-arm64-v8a.so
+
+      - name: Upload liberis-arm64-v8a.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: liberis-arm64-v8a
+          path: dist/arm64-v8a/liberis-arm64-v8a.so
+          if-no-files-found: error
+
+  smoke-327:
+    name: Real Stock 327 Unpack, Patch, 16 KB & Il2CppApi Symbol Gate
+    needs: [jvm-core-and-cli, senbei-bridge-rust, build-runtime-arm64]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Provision Android Build-Tools 36.0.0 (zipalign & apksigner)
+        run: |
+          SDKM="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM=sdkmanager
+          yes | "$SDKM" "build-tools;36.0.0"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: eris-patcher-cli
+          path: /tmp/artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: senbei-bridge
+          path: /tmp/artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: liberis-arm64-v8a
+          path: /tmp/artifacts
+
+      - name: Reassemble stock 327 XAPK from multi-part PKZIP (.z01/.z02/.zip)
+        run: |
+          set -euo pipefail
+          chmod +x /tmp/artifacts/eris-senbei-cli
+          mkdir -p /tmp/stock-327 /tmp/out
+          zip -s 0 Apk/jp.co.cygames.princessconnectredive-327.zip --out /tmp/stock-327-combined.zip
+          unzip -o /tmp/stock-327-combined.zip -d /tmp/stock-327
+          ACTUAL_SHA="$(sha256sum /tmp/stock-327/jp.co.cygames.princessconnectredive-327.xapk | awk '{print $1}')"
+          EXPECTED_SHA="f3069e8c3c680cf7ba10b0c0e941182612677c343c7bb11ebabbc3d2e19b63cc"
+          echo "Stock 327 XAPK SHA-256: $ACTUAL_SHA"
+          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ]
+
+      - name: Patch stock 327 XAPK & export unpacked libil2cpp.so
+        run: |
+          java -jar /tmp/artifacts/eris-patcher-cli.jar patch \
+            --input /tmp/stock-327/jp.co.cygames.princessconnectredive-327.xapk \
+            --liberis /tmp/artifacts/liberis-arm64-v8a.so \
+            --senbei-cli /tmp/artifacts/eris-senbei-cli \
+            --out /tmp/out/eris-priconne-327-patched.xapk \
+            --export-libil2cpp /tmp/out/libil2cpp.unpacked.so
+
+      - name: Verify patched XAPK (verify-apk + zipalign -P 16 + apksigner)
+        run: |
+          set -euo pipefail
+          BT="${ANDROID_HOME}/build-tools/36.0.0"
+          java -jar /tmp/artifacts/eris-patcher-cli.jar verify-apk \
+            --input /tmp/out/eris-priconne-327-patched.xapk
+
+          mkdir -p /tmp/out/splits
+          unzip -o /tmp/out/eris-priconne-327-patched.xapk -d /tmp/out/splits
+          for apk in /tmp/out/splits/*.apk; do
+            echo "=== Checking $(basename "$apk") ==="
+            "$BT/zipalign" -c -P 16 -v 4 "$apk" >/dev/null
+            "$BT/apksigner" verify --verbose --min-sdk-version 24 "$apk"
+          done
+
+      - name: Audit unpacked libil2cpp.so Il2CppApi dynamic symbols (6 required + 22 optional)
+        run: |
+          java -jar /tmp/artifacts/eris-patcher-cli.jar audit-il2cpp-syms \
+            --libil2cpp /tmp/out/libil2cpp.unpacked.so \
+            --readelf readelf \
+            --out-json /tmp/out/il2cpp-symbol-audit.json
+
+      - name: Upload Il2CppApi symbol audit JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-327-il2cpp-audit
+          path: /tmp/out/il2cpp-symbol-audit.json
+          if-no-files-found: error
+
+      - name: Upload private patched 327 XAPK (opt-in only, 3-day retention)
+        if: ${{ inputs.upload_patched_xapk }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: eris-priconne-327-patched-xapk
+          path: /tmp/out/eris-priconne-327-patched.xapk
+          retention-days: 3
+          if-no-files-found: error
