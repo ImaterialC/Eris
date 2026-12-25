@@ -63,10 +63,10 @@ object PackInstaller {
         val priorState = readInstalledState(translationsDir)
         val samePack = priorState?.packId == manifest.id
 
-        val needCore = forceReinstall || !samePack || priorState?.coreSha256 != tiers.core.sha256
+        val needCore = forceReinstall || !samePack || priorState.coreSha256 != tiers.core.sha256
         val texTier = if (includeTextures) tiers.textures else null
         val needTextures = texTier != null &&
-            (forceReinstall || !samePack || priorState?.texturesSha256 != texTier.sha256)
+            (forceReinstall || !samePack || priorState.texturesSha256 != texTier.sha256)
 
         workDir.mkdirs()
         val coreZip = if (needCore) {
@@ -75,7 +75,7 @@ object PackInstaller {
             downloader.downloadVerified(remote.tierUrl(tiers.core.archive), tiers.core, dest, bearerToken)
         } else null
 
-        val texZip = if (needTextures && texTier != null) {
+        val texZip = if (needTextures) {
             val dest = File(workDir, texTier.archive)
             logger("Downloading textures tier ${texTier.archive} (${texTier.sizeBytes / (1024 * 1024)} MB)...")
             downloader.downloadVerified(remote.tierUrl(texTier.archive), texTier, dest, bearerToken)
@@ -121,7 +121,7 @@ object PackInstaller {
         val priorState = readInstalledState(translationsDir)
         val samePack = priorState?.packId == manifest.id
 
-        val needCore = forceReinstall || !samePack || priorState?.coreSha256 != tiers.core.sha256
+        val needCore = forceReinstall || !samePack || priorState.coreSha256 != tiers.core.sha256
         val coreZip = if (needCore) {
             File(localPackDir, tiers.core.archive).also {
                 TierDownloader.verifyLocalFile(it, tiers.core.sizeBytes, tiers.core.sha256)
@@ -130,8 +130,8 @@ object PackInstaller {
 
         val texTier = if (includeTextures) tiers.textures else null
         val needTextures = texTier != null &&
-            (forceReinstall || !samePack || priorState?.texturesSha256 != texTier.sha256)
-        val texZip = if (needTextures && texTier != null) {
+            (forceReinstall || !samePack || priorState.texturesSha256 != texTier.sha256)
+        val texZip = if (needTextures) {
             File(localPackDir, texTier.archive).also {
                 TierDownloader.verifyLocalFile(it, texTier.sizeBytes, texTier.sha256)
             }
@@ -199,7 +199,7 @@ object PackInstaller {
         }
 
         // 3. Apply textures tier if opted in & changed.
-        if (wantTextures && texturesZip != null && tiers.textures != null) {
+        if (wantTextures && texturesZip != null) {
             val stats = extractAndPruneTier(
                 tierZip = texturesZip,
                 tier = tiers.textures,
@@ -218,7 +218,7 @@ object PackInstaller {
             packId = manifest.id,
             version = manifest.version,
             coreSha256 = tiers.core.sha256,
-            texturesSha256 = if (wantTextures) tiers.textures?.sha256 else null,
+            texturesSha256 = if (wantTextures) tiers.textures.sha256 else null,
             texturesEnabled = wantTextures,
         )
         writeTextAtomically(

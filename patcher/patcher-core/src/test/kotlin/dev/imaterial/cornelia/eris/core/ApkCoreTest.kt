@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.ZipEntry
@@ -138,6 +139,14 @@ class ApkCoreTest {
         assertTrue(verified.verifiedV2)
         assertTrue(verified.verifiedV3)
         assertEquals(listOf(material.primaryCertSha256), verified.signerCertSha256s)
+
+        val soDataOffset = findStoredEntryDataOffset(signedApk, "lib/arm64-v8a/liberis.so")
+        assertNotNull(soDataOffset, "Missing LFH data offset for lib/arm64-v8a/liberis.so in signed APK")
+        assertEquals(
+            0L,
+            soDataOffset!! % Elf16KbValidator.PAGE_SIZE_16_KB,
+            "Signed APK lib/arm64-v8a/liberis.so data offset ($soDataOffset) must remain 16 KB aligned",
+        )
     }
 
     @Test
@@ -306,5 +315,54 @@ class ApkCoreTest {
             putInt(totalSize)
             for (c in chunks) put(c)
         }.array()
+    }
+
+    private fun findStoredEntryDataOffset(zipFile: File, targetEntryName: String): Long? {
+        RandomAccessFile(zipFile, "r").use { raf ->
+            val len = raf.length()
+            val searchLen = minOf(len, 65_557L).toInt()
+            val tail = ByteArray(searchLen)
+            raf.seek(len - searchLen)
+            raf.readFully(tail)
+            val tailBuf = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN)
+            var eocdPos = -1
+            for (p in searchLen - 22 downTo 0) {
+                if (tailBuf.getInt(p) == 0x06054b50) {
+                    eocdPos = p
+                    break
+                }
+            }
+            if (eocdPos < 0) return null
+
+            val cdSize = tailBuf.getInt(eocdPos + 12).toLong() and 0xFFFF_FFFFL
+            val cdOffset = tailBuf.getInt(eocdPos + 16).toLong() and 0xFFFF_FFFFL
+            val cdBytes = ByteArray(cdSize.toInt())
+            raf.seek(cdOffset)
+            raf.readFully(cdBytes)
+            val cdBuf = ByteBuffer.wrap(cdBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+            var pos = 0
+            val lfh = ByteArray(30)
+            while (pos + 46 <= cdBytes.size && cdBuf.getInt(pos) == 0x02014b50) {
+                val method = cdBuf.getShort(pos + 10).toInt() and 0xFFFF
+                val nameLen = cdBuf.getShort(pos + 28).toInt() and 0xFFFF
+                val extraLen = cdBuf.getShort(pos + 30).toInt() and 0xFFFF
+                val commentLen = cdBuf.getShort(pos + 32).toInt() and 0xFFFF
+                val lfhOffset = cdBuf.getInt(pos + 42).toLong() and 0xFFFF_FFFFL
+                val name = String(cdBytes, pos + 46, nameLen, Charsets.UTF_8)
+                if (name == targetEntryName && method == ZipEntry.STORED) {
+                    raf.seek(lfhOffset)
+                    raf.readFully(lfh)
+                    val lfhBuf = ByteBuffer.wrap(lfh).order(ByteOrder.LITTLE_ENDIAN)
+                    if (lfhBuf.getInt(0) == 0x04034b50) {
+                        val lfhNameLen = lfhBuf.getShort(26).toInt() and 0xFFFF
+                        val lfhExtraLen = lfhBuf.getShort(28).toInt() and 0xFFFF
+                        return lfhOffset + 30L + lfhNameLen + lfhExtraLen
+                    }
+                }
+                pos += 46 + nameLen + extraLen + commentLen
+            }
+        }
+        return null
     }
 }

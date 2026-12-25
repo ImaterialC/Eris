@@ -2,6 +2,7 @@ name: Patcher CI (Phase 3A Core, Senbei Bridge, CLI & 327 Gate)
 
 on:
   push:
+    branches: [main]
     paths:
       - "patcher/**"
       - ".github/workflows/patcher-ci.yml"
@@ -17,6 +18,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 
@@ -28,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -85,7 +90,7 @@ jobs:
       - name: Install fixture pack via Path 1 CLI PackInstaller
         run: |
           java -jar /tmp/eris-cli/eris-patcher-cli.jar install-pack \
-            --local-dir /tmp/eris-contract-pack \
+            --local-dir /tmp/eris-contract-pack/pack \
             --dest /tmp/eris-installed/translations \
             --runtime-version 0.1.0 \
             --include-textures

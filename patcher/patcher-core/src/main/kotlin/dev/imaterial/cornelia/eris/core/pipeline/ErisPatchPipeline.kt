@@ -196,9 +196,7 @@ object ErisPatchPipeline {
             )
         } finally {
             stageDir.deleteRecursively()
-            if (!options.outputTarget.isDirectory) {
-                signedDir.deleteRecursively()
-            }
+            signedDir.deleteRecursively()
         }
     }
 

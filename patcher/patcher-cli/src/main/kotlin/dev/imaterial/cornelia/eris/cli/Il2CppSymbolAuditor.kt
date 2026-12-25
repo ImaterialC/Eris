@@ -105,9 +105,10 @@ object Il2CppSymbolAuditor {
             val parts = line.trim().split(Regex("\\s+"))
             if (parts.size < 8) continue
             val bind = parts[4]
+            val vis = parts[5]
             val ndx = parts[6]
             val name = parts[7].substringBefore('@')
-            if (ndx != "UND" && (bind == "GLOBAL" || bind == "WEAK") && name.isNotEmpty()) {
+            if (ndx != "UND" && vis == "DEFAULT" && (bind == "GLOBAL" || bind == "WEAK") && name.isNotEmpty()) {
                 result += name
             }
         }
