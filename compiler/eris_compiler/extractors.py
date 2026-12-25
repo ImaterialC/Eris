@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import urllib.request
 from pathlib import Path
@@ -13,6 +14,42 @@ from eris_compiler.guards import COLLATION_TEXT_IDS, contains_japanese
 logger = logging.getLogger(__name__)
 
 PACKAGED_MASTER_QUERIES_PATH = Path(__file__).resolve().parent.parent / "data" / "master_queries.json"
+SQLITE_MAGIC = b"SQLite format 3\x00"
+GIT_LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
+
+_RE_GITHUB_RAW_URL = re.compile(
+    r"^https?://github\.com/([^/]+/[^/]+)/raw/(.+)$",
+    re.IGNORECASE,
+)
+_RE_RAW_GH_USERCONTENT_URL = re.compile(
+    r"^https?://raw\.githubusercontent\.com/([^/]+/[^/]+)/(.+)$",
+    re.IGNORECASE,
+)
+
+
+def is_sqlite_bytes(data: bytes) -> bool:
+    return len(data) >= len(SQLITE_MAGIC) and data[: len(SQLITE_MAGIC)] == SQLITE_MAGIC
+
+
+def is_sqlite_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fp:
+            return is_sqlite_bytes(fp.read(len(SQLITE_MAGIC)))
+    except OSError:
+        return False
+
+
+def resolve_github_lfs_media_url(url: str) -> Optional[str]:
+    """Rewrite GitHub raw URLs to media.githubusercontent.com when Git LFS pointers are returned."""
+    m = _RE_GITHUB_RAW_URL.match(url.strip())
+    if m:
+        return f"https://media.githubusercontent.com/media/{m.group(1)}/{m.group(2)}"
+    m = _RE_RAW_GH_USERCONTENT_URL.match(url.strip())
+    if m:
+        return f"https://media.githubusercontent.com/media/{m.group(1)}/{m.group(2)}"
+    return None
 
 
 def load_master_queries(extra_path: Optional[Path] = None) -> tuple[dict[str, Any], set[str]]:
@@ -30,12 +67,35 @@ def load_master_queries(extra_path: Optional[Path] = None) -> tuple[dict[str, An
     return queries, baseline_hashes
 
 
-def fetch_master_db(url: str, dest: Path, timeout: int = 30) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
+def _download_bytes(url: str, timeout: int) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "eris-compiler/0.1"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read()
+        return resp.read()
+
+
+def fetch_master_db(url: str, dest: Path, timeout: int = 120) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    active_url = url
+    data = _download_bytes(active_url, timeout=timeout)
+
+    if data.startswith(GIT_LFS_POINTER_PREFIX):
+        media_url = resolve_github_lfs_media_url(active_url)
+        if not media_url:
+            raise ValueError(
+                f"Downloaded Git LFS pointer ({len(data)} bytes) from '{active_url}' "
+                "and could not derive a media.githubusercontent.com URL"
+            )
+        logger.info("Detected Git LFS pointer from %s; re-fetching binary via %s", active_url, media_url)
+        active_url = media_url
+        data = _download_bytes(active_url, timeout=timeout)
+
+    if not is_sqlite_bytes(data):
+        raise ValueError(
+            f"Downloaded master_jp.db from '{active_url}' is not a valid SQLite 3 database "
+            f"(got {len(data)} bytes, prefix={data[:24]!r})"
+        )
+
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
     tmp.write_bytes(data)
     tmp.replace(dest)
     logger.info("Downloaded master_jp.db (%d bytes) -> %s", len(data), dest)
@@ -47,21 +107,55 @@ def extract_master_db(
     queries: dict[str, Any],
     out_json: Optional[Path] = None,
 ) -> dict[str, dict[str, dict[str, str]]]:
+    if not is_sqlite_file(db_path):
+        raise ValueError(
+            f"Master DB '{db_path}' is not a valid SQLite 3 database "
+            "(check if a Git LFS pointer file was downloaded instead of the binary)"
+        )
+
     conn = sqlite3.connect(str(db_path))
     try:
         cur = conn.cursor()
+        existing_tables: set[str] = {
+            str(row[0])
+            for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            if row and row[0]
+        }
+
         master_dump: dict[str, dict[str, dict[str, str]]] = {}
+        hashed_matches = 0
+        plain_matches = 0
+
         for tbl_name, info in queries.items():
-            query = info.get("query") if isinstance(info, dict) else None
-            is_comp = bool(info.get("is_composite", False)) if isinstance(info, dict) else False
-            if not query:
+            if not isinstance(info, dict):
                 continue
+            query = info.get("query")
+            v1_hash = str(info.get("hash", "")).strip()
+            is_comp = bool(info.get("is_composite", False))
+
+            sql_to_run: Optional[str] = None
+            used_plain = False
+            if query and (not v1_hash or v1_hash in existing_tables):
+                sql_to_run = query
+            elif tbl_name in existing_tables:
+                escaped = tbl_name.replace('"', '""')
+                sql_to_run = f'SELECT * FROM "{escaped}"'
+                used_plain = True
+
+            if not sql_to_run:
+                continue
+
             try:
-                cur.execute(query)
+                cur.execute(sql_to_run)
                 rows = cur.fetchall()
             except sqlite3.Error as exc:
                 logger.debug("Skipping master table %s: %s", tbl_name, exc)
                 continue
+
+            if used_plain:
+                plain_matches += 1
+            else:
+                hashed_matches += 1
 
             tbl_data: dict[str, dict[str, str]] = {}
             for row in rows:
@@ -81,6 +175,20 @@ def extract_master_db(
                     tbl_data[row_key] = cells
             if tbl_data:
                 master_dump[tbl_name] = tbl_data
+
+        if plain_matches > 0:
+            logger.warning(
+                "Used plain-table SELECT * fallback for %d table(s); ensure column order matches "
+                "runtime master.db (do not pass subset/reordered derived DBs).",
+                plain_matches,
+            )
+        logger.info(
+            "Extracted %d translatable MasterDB tables (hashed=%d, plain=%d, total_sqlite_tables=%d)",
+            len(master_dump),
+            hashed_matches,
+            plain_matches,
+            len(existing_tables),
+        )
     finally:
         conn.close()
 

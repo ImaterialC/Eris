@@ -20,6 +20,7 @@ from eris_compiler.extractors import (
     extract_master_db,
     fetch_const_text_cdn,
     fetch_master_db,
+    is_sqlite_file,
     load_master_queries,
 )
 from eris_compiler.xunity_parser import parse_translation_corpus
@@ -85,13 +86,22 @@ def _load_dumped_master(opts: BuildOptions, queries: dict[str, Any]) -> tuple[di
 
     if opts.fetch_master_db:
         cached_db = cache_root / "master_jp.db"
+        source = f"fetched_db:{opts.master_db_url}"
         try:
             fetch_master_db(opts.master_db_url, cached_db)
-            return extract_master_db(cached_db, queries), f"fetched_db:{opts.master_db_url}"
+            extracted = extract_master_db(cached_db, queries)
         except Exception:
-            if cached_db.is_file():
-                return extract_master_db(cached_db, queries), "cached_db:master_jp.db"
-            raise
+            if cached_db.is_file() and is_sqlite_file(cached_db):
+                extracted = extract_master_db(cached_db, queries)
+                source = "cached_db:master_jp.db"
+            else:
+                raise
+        if not extracted:
+            raise RuntimeError(
+                f"Master DB from '{source}' yielded 0 translatable tables; "
+                "verify SQLite schema or master_queries.json alignment"
+            )
+        return extracted, source
 
     return {}, "none"
 
