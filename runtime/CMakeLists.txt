@@ -128,6 +128,14 @@ if(ANDROID)
         endif()
     endforeach()
 
+    # Exclude Dobby's unused shared library target (libdobby.so) from default builds;
+    # liberis.so statically embeds dobby_static. Building libdobby.so fails under NDK r27
+    # because the upstream shared target lacks the dobby_static patches below and has
+    # non-PIC ARM64 relocation errors on common_closure_bridge_handler.
+    if(TARGET dobby)
+        set_target_properties(dobby PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    endif()
+
     # Upstream Dobby CMakeLists.txt passes "COMPILE_DEFINITIONS ..." as a literal string
     # to dobby_static and omits -DBUILD_WITH_TRAMPOLINE_ASM / -DDOBBY_LOGGING_DISABLE.
     if(TARGET dobby_static)

@@ -23,8 +23,7 @@ bool Init() {
     // libil2cpp.so is 309.8 MB; use full 64-bit absolute indirect jumps instead.
     dobby_set_near_trampoline(false);
 #endif
-    log::Info("[Hook] Initialized %s backend (%s).", BackendName(),
-              DobbyGetVersion() ? DobbyGetVersion() : "pinned");
+    log::Info("[Hook] Initialized %s backend (pinned 0c29f641).", BackendName());
     return true;
 }
 
