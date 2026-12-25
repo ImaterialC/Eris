@@ -12,7 +12,7 @@ import java.util.regex.Pattern
 /**
  * Rebuilds an extracted APK directory into an unsigned, properly aligned APK:
  * - Normalizes all entry paths to POSIX `/` (prevents Windows `\` ZIP corruption)
- * - Strips stale v1 signature files (`META-INF/*.{SF,RSA,DSA,EC}`, `META-INF/MANIFEST.MF`) and `stamp-cert-sha256`
+ * - Strips stale v1 signature files (`META-INF/<name>.{SF,RSA,DSA,EC}`, `META-INF/MANIFEST.MF`) and `stamp-cert-sha256`
  * - Preserves `STORED` method for all stock `STORED` entries and forces `STORED` on `resources.arsc`,
  *   injected `classesN.dex`, and modified `.so` entries
  * - Aligns `STORED` `.so` entries to 16 KB (16384 bytes) and `resources.arsc`/`.dex` to 4 bytes
