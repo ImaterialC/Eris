@@ -252,12 +252,63 @@ jobs:
           set -euo pipefail
           chmod +x /tmp/artifacts/eris-senbei-cli
           mkdir -p /tmp/stock-327 /tmp/out
-          zip -s 0 Apk/jp.co.cygames.princessconnectredive-327.zip --out /tmp/stock-327-combined.zip
-          unzip -o /tmp/stock-327-combined.zip -d /tmp/stock-327
-          ACTUAL_SHA="$(sha256sum /tmp/stock-327/jp.co.cygames.princessconnectredive-327.xapk | awk '{print $1}')"
-          EXPECTED_SHA="f3069e8c3c680cf7ba10b0c0e941182612677c343c7bb11ebabbc3d2e19b63cc"
-          echo "Stock 327 XAPK SHA-256: $ACTUAL_SHA"
-          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ]
+          python3 - <<'PY'
+          import hashlib, struct, zlib
+          from pathlib import Path
+
+          parts = [
+              Path("Apk/jp.co.cygames.princessconnectredive-327.z01"),
+              Path("Apk/jp.co.cygames.princessconnectredive-327.z02"),
+              Path("Apk/jp.co.cygames.princessconnectredive-327.zip"),
+          ]
+          class MultiStream:
+              def __init__(self, paths):
+                  self.paths = paths
+                  self.idx = 0
+                  self.f = paths[0].open("rb")
+              def read(self, n):
+                  out = bytearray()
+                  while len(out) < n and self.idx < len(self.paths):
+                      chunk = self.f.read(n - len(out))
+                      if not chunk:
+                          self.f.close()
+                          self.idx += 1
+                          if self.idx < len(self.paths):
+                              self.f = self.paths[self.idx].open("rb")
+                      else:
+                          out.extend(chunk)
+                  return bytes(out)
+
+          ms = MultiStream(parts)
+          hdr4 = ms.read(4)
+          assert hdr4 == b"PK\x07\x08", f"Unexpected split signature: {hdr4!r}"
+          sig, ver, flag, meth, mt, md, crc, csz, usz, nlen, elen = struct.unpack("<IHHHHHIIIHH", ms.read(30))
+          assert sig == 0x04034B50, f"Unexpected LFH sig: {sig:#x}"
+          name = ms.read(nlen).decode("utf-8")
+          ms.read(elen)
+          out_path = Path("/tmp/stock-327") / Path(name).name
+          h = hashlib.sha256()
+          dec = zlib.decompressobj(-15)
+          rem = csz
+          with out_path.open("wb") as out_f:
+              while rem > 0:
+                  chunk = ms.read(min(rem, 1024 * 1024))
+                  if not chunk:
+                      break
+                  rem -= len(chunk)
+                  data = dec.decompress(chunk) if meth == 8 else chunk
+                  out_f.write(data)
+                  h.update(data)
+              if meth == 8:
+                  tail = dec.flush()
+                  if tail:
+                      out_f.write(tail)
+                      h.update(tail)
+          actual = h.hexdigest()
+          expected = "f3069e8c3c680cf7ba10b0c0e941182612677c343c7bb11ebabbc3d2e19b63cc"
+          print(f"Extracted {out_path} ({out_path.stat().st_size} bytes), SHA-256: {actual}")
+          assert actual == expected, f"SHA-256 mismatch: {actual} != {expected}"
+          PY
 
       - name: Patch stock 327 XAPK & export unpacked libil2cpp.so
         run: |
