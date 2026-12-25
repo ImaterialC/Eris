@@ -66,7 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -158,13 +158,15 @@ jobs:
             --readelf "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
             patcher/senbei-bridge/target/aarch64-linux-android/release/libsenbei_jni.so
 
+          mkdir -p dist/senbei-bridge
+          cp patcher/senbei-bridge/target/release/eris-senbei-cli dist/senbei-bridge/eris-senbei-cli
+          cp patcher/senbei-bridge/target/aarch64-linux-android/release/libsenbei_jni.so dist/senbei-bridge/libsenbei_jni.so
+
       - name: Upload senbei-bridge artifacts
         uses: actions/upload-artifact@v4
         with:
           name: senbei-bridge
-          path: |
-            patcher/senbei-bridge/target/release/eris-senbei-cli
-            patcher/senbei-bridge/target/aarch64-linux-android/release/libsenbei_jni.so
+          path: dist/senbei-bridge/*
           if-no-files-found: error
 
   build-runtime-arm64:
@@ -219,7 +221,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
