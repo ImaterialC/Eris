@@ -176,6 +176,12 @@ def extract_master_db(
             if tbl_data:
                 master_dump[tbl_name] = tbl_data
 
+        if plain_matches > 0:
+            logger.warning(
+                "Used plain-table SELECT * fallback for %d table(s); ensure column order matches "
+                "runtime master.db (do not pass subset/reordered derived DBs).",
+                plain_matches,
+            )
         logger.info(
             "Extracted %d translatable MasterDB tables (hashed=%d, plain=%d, total_sqlite_tables=%d)",
             len(master_dump),

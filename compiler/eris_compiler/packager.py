@@ -389,7 +389,7 @@ def build_pack(
             "skipped_bundles": bundles_res.skipped_bundles,
             "deduplicated_bundles": bundles_res.deduplicated_bundles,
             "failed_story_bundles": story_res.failed_bundles,
-            "covered_jp_story_lines": story_res.covered_jp_story_lines,
+            "covered_jp_story_lines": story_res.covered_jp_lines,
             "text_id_overrides_applied": ui_res.text_id_overrides_applied,
             "preserved_credit_keys": ui_res.preserved_credit_keys,
             "font_warnings": ui_res.font_warnings,
