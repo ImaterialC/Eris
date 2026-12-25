@@ -1,0 +1,113 @@
+name: Runtime CI (liberis.so)
+
+on:
+  push:
+    paths:
+      - "runtime/**"
+      - ".github/workflows/runtime-ci.yml"
+  pull_request:
+    paths:
+      - "runtime/**"
+      - ".github/workflows/runtime-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-unit-tests:
+    name: Host Core Tests (ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & build host tests
+        run: |
+          cmake -S runtime -B build-host \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DERIS_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-host --parallel
+
+      - name: Run CTest
+        run: ctest --test-dir build-host --output-on-failure
+
+  android-ndk-build:
+    name: Android NDK r27 (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Android NDK r27 LTS
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Configure & build liberis.so (${{ matrix.abi }})
+        env:
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          cmake -S runtime -B "build-${{ matrix.abi }}" \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build "build-${{ matrix.abi }}" --parallel
+
+      - name: Strip & verify 16 KB ELF alignment (${{ matrix.abi }})
+        env:
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          TOOLCHAIN_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          OUT_DIR="dist/${{ matrix.abi }}"
+          mkdir -p "$OUT_DIR"
+
+          cp "build-${{ matrix.abi }}/liberis.so" "$OUT_DIR/liberis-${{ matrix.abi }}.sym.so"
+          "$TOOLCHAIN_BIN/llvm-strip" --strip-unneeded \
+            -o "$OUT_DIR/liberis-${{ matrix.abi }}.so" \
+            "build-${{ matrix.abi }}/liberis.so"
+
+          python3 runtime/scripts/verify_elf_16kb.py \
+            --abi "${{ matrix.abi }}" \
+            --readelf "$TOOLCHAIN_BIN/llvm-readelf" \
+            "$OUT_DIR/liberis-${{ matrix.abi }}.sym.so"
+
+          python3 runtime/scripts/verify_elf_16kb.py \
+            --abi "${{ matrix.abi }}" \
+            --readelf "$TOOLCHAIN_BIN/llvm-readelf" \
+            "$OUT_DIR/liberis-${{ matrix.abi }}.so"
+
+          SHA256="$(sha256sum "$OUT_DIR/liberis-${{ matrix.abi }}.so" | awk '{print $1}')"
+          SIZE="$(stat -c%s "$OUT_DIR/liberis-${{ matrix.abi }}.so")"
+          cat > "$OUT_DIR/eris-runtime-manifest.json" <<EOF
+          {
+            "abi": "${{ matrix.abi }}",
+            "version": "0.1.0",
+            "commit": "${{ github.sha }}",
+            "ndk": "r27c",
+            "min_api": 24,
+            "stl": "c++_static",
+            "page_align": 16384,
+            "file": "liberis-${{ matrix.abi }}.so",
+            "size": $SIZE,
+            "sha256": "$SHA256"
+          }
+          EOF
+
+      - name: Upload runtime artifact (${{ matrix.abi }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: liberis-${{ matrix.abi }}
+          path: dist/${{ matrix.abi }}/*
+          if-no-files-found: error

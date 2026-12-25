@@ -1,0 +1,9 @@
+{
+  global:
+    JNI_OnLoad;
+    eris_configure_paths;
+    eris_get_version;
+    eris_get_status_json;
+  local:
+    *;
+};
