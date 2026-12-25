@@ -106,6 +106,28 @@ if(ANDROID)
         unset(CMAKE_POLICY_VERSION_MINIMUM)
     endif()
 
+    # Fix upstream Dobby 0c29f64 cyclic include on Android:
+    # platform.h -> dobby/common.h -> os_arch_features.h (uses OSMemory under ANDROID) -> platform.h.
+    # Including dobby/common.h before PlatformUnifiedInterface/platform.h breaks the cycle cleanly.
+    foreach(_dobby_file
+        "${dobby_SOURCE_DIR}/source/MemoryAllocator/MemoryAllocator.h"
+        "${dobby_SOURCE_DIR}/source/PlatformUtil/ProcessRuntime.h"
+        "${dobby_SOURCE_DIR}/source/Backend/UserMode/UnifiedInterface/platform-posix.cc"
+    )
+        if(EXISTS "${_dobby_file}")
+            file(READ "${_dobby_file}" _dobby_src)
+            string(FIND "${_dobby_src}" "#include \"dobby/common.h\"" _dobby_has_common)
+            if(_dobby_has_common EQUAL -1)
+                string(REPLACE
+                    "#include \"PlatformUnifiedInterface/platform.h\""
+                    "#include \"dobby/common.h\"\n#include \"PlatformUnifiedInterface/platform.h\""
+                    _dobby_src "${_dobby_src}"
+                )
+                file(WRITE "${_dobby_file}" "${_dobby_src}")
+            endif()
+        endif()
+    endforeach()
+
     # Upstream Dobby CMakeLists.txt passes "COMPILE_DEFINITIONS ..." as a literal string
     # to dobby_static and omits -DBUILD_WITH_TRAMPOLINE_ASM / -DDOBBY_LOGGING_DISABLE.
     if(TARGET dobby_static)
@@ -115,6 +137,14 @@ if(ANDROID)
         )
         # Ensure NDK clang accepts Dobby's bundled code without failing on warnings.
         target_compile_options(dobby_static PRIVATE -Wno-everything)
+        if(ANDROID_ABI STREQUAL "x86_64")
+            # Upstream Dobby cmake/compiler_and_linker.cmake sets -x assembler-with-cpp only
+            # for ARM/AArch64, leaving x86_64 .asm files un-preprocessed so #if guards in
+            # arm64 .asm files fail on x86_64.
+            target_compile_options(dobby_static PRIVATE
+                $<$<COMPILE_LANGUAGE:ASM>:SHELL:-x assembler-with-cpp>
+            )
+        endif()
     else()
         message(FATAL_ERROR "Expected dobby_static target from fetched Dobby repository")
     endif()
