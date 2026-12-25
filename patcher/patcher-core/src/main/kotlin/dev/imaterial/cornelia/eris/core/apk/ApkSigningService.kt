@@ -154,7 +154,12 @@ object ApkSigningService {
         return SigningMaterial(key, chain, signerName)
     }
 
-    fun signApk(inputApk: File, outputApk: File, material: SigningMaterial) {
+    fun signApk(
+        inputApk: File,
+        outputApk: File,
+        material: SigningMaterial,
+        minSdkVersion: Int = 24,
+    ) {
         outputApk.parentFile?.mkdirs()
         if (outputApk.exists()) outputApk.delete()
 
@@ -165,6 +170,7 @@ object ApkSigningService {
         ).build()
 
         ApkSigner.Builder(listOf(signerConfig))
+            .setMinSdkVersion(minSdkVersion)
             .setV1SigningEnabled(false)
             .setV2SigningEnabled(true)
             .setV3SigningEnabled(true)
