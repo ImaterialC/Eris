@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -38,7 +39,8 @@ int main() {
         "1264528800": "MUST_BE_EXCLUDED_KANA_A"
     })");
     WriteFile(transDir / "ui_paths.json", R"({
-        "UI Root/Menu/Title": { "メニュー": "Menu" }
+        "UI Root/Menu/Title": { "メニュー": "Menu", "■ご注意■": "Scoped Override" },
+        "*": { "■ご注意■": "Priconne TL Team" }
     })");
     WriteFile(transDir / "stories/Main/storytimeline_100101001.json", R"({
         "story_id": 100101001,
@@ -54,7 +56,9 @@ int main() {
     })");
     WriteFile(transDir / "text_settings.json", R"({
         "global": { "font": "Nunito-Bold", "font_size_scale": 0.9 },
-        "UI Root/List/*/Label": { "font_size": 20, "overflow": "ShrinkContent" }
+        "UI Root/List/*/Label": { "font_size": 20, "overflow": "ShrinkContent" },
+        "_Game/UI Root/ViewsArea/PartsFooter/SlideBottom/**/Label": { "font": "font_nunitoextrabold.unity3d" },
+        "_Game/UI Root/ViewsArea/PartsFooter/SlideBottom/ButtonHome/Normal/Label": { "font_size": 16 }
     })");
     WriteFile(transDir / "bundles/storydata_movie_200000103.unity3d", "UnityFS-stub");
     WriteFile(transDir / "bundles/lipsync_love_100101.unity3d", "UnityFS-stub");
@@ -73,8 +77,11 @@ int main() {
     assert(!store.HasConstText(1264528800));
     assert(!store.TranslateConstText(1264528800, out));
 
-    // 3. UI Paths
+    // 3. UI Paths (exact path + global "*" fallback)
     assert(store.TranslateUIPath("UI Root/Menu/Title", u8"メニュー", out) && out == "Menu");
+    assert(store.TranslateUIPath("UI Root/Menu/Title", u8"■ご注意■", out) && out == "Scoped Override");
+    assert(store.TranslateUIPath("Any/Unknown/Path", u8"■ご注意■", out) && out == "Priconne TL Team");
+    assert(!store.TranslateUIPath("Any/Unknown/Path", "", out));
 
     // 4. Lazy story timeline indexing & on-demand load/clear
     assert(store.IndexedStoryCount() == 1);
@@ -101,12 +108,25 @@ int main() {
     assert(store.WasTranslatedOutput(koText));
     assert(!store.WasTranslatedOutput(untouchedJp));
 
-    // 6. TextSettings global + wildcard overlay
+    // 6. TextSettings global + "*" + "**" + exact composition
     TextSetting setting;
     assert(store.GetTextSetting("UI Root/List/42/Label", setting));
     assert(setting.font == "Nunito-Bold");
     assert(setting.hasFontSize && setting.fontSize == 20);
     assert(setting.hasOverflow && setting.overflow == 0);
+
+    // "**" matches 2 intermediate segments and composes with exact font_size without forcing overflow.
+    assert(store.GetTextSetting("_Game/UI Root/ViewsArea/PartsFooter/SlideBottom/ButtonHome/Normal/Label", setting));
+    assert(setting.font == "font_nunitoextrabold.unity3d");
+    assert(setting.hasFontSize && setting.fontSize == 16);
+    assert(!setting.hasOverflow);
+
+    // "**" matches 2 intermediate segments (unlisted exact path) and 0 intermediate segments.
+    assert(store.GetTextSetting("_Game/UI Root/ViewsArea/PartsFooter/SlideBottom/ButtonQuest/Selected/Label", setting));
+    assert(setting.font == "font_nunitoextrabold.unity3d");
+    assert(!setting.hasFontSize);
+    assert(store.GetTextSetting("_Game/UI Root/ViewsArea/PartsFooter/SlideBottom/Label", setting));
+    assert(setting.font == "font_nunitoextrabold.unity3d");
 
     // 7. BundleIndex logical prefixes (a/, b/, m/, s/)
     assert(store.HasBundleOverride("a/storydata_movie_200000103.unity3d", out));
@@ -114,6 +134,35 @@ int main() {
     assert(store.HasBundleOverride("a/lipsync_love_100101.unity3d", out));
     assert(store.HasBundleOverride("m/cutin_100101.usm", out));
     assert(store.IsCustomBundlePath(out));
+
+    // 8. Optional cross-layer Python <-> C++ contract verification (invoked by Pack CI)
+    if (const char* fixtureDir = std::getenv("ERIS_CONTRACT_FIXTURE_DIR"); fixtureDir && fixtureDir[0] != '\0') {
+        TranslationStore contractStore;
+        contractStore.LoadAll(fixtureDir);
+
+        const PackManifest pm = contractStore.GetPackManifest();
+        assert(pm.loaded && pm.compatible);
+        assert(!pm.language.empty());
+        assert(contractStore.MasterEntryCount() > 0);
+        assert(contractStore.ConstTextCount() > 0);
+        assert(contractStore.UIPathEntryCount() > 0);
+        assert(contractStore.TranslateUIPath("Any/Path", u8"■ご注意■", out));
+        assert(out.find("Priconne TL Team") != std::string::npos);
+
+        assert(contractStore.IndexedStoryCount() > 0);
+        assert(contractStore.LoadStoryTimeline(1001001));
+        assert(contractStore.GetActiveStoryBlock(1001001, 0, trText, trName));
+        assert(!trText.empty() && !trName.empty());
+
+        assert(contractStore.HasTextSettings());
+        assert(contractStore.GetTextSetting("_Game/UI Root/ViewsArea/PartsFooter/SlideBottom/ButtonHome/Normal/Label", setting));
+        assert(setting.font == "font_nunitoextrabold.unity3d");
+        assert(setting.hasFontSize && setting.fontSize == 16);
+        assert(!setting.hasOverflow);
+
+        assert(contractStore.BundleKeyCount() > 0);
+        std::puts("[PASS] ERIS_CONTRACT_FIXTURE_DIR parity check");
+    }
 
     fs::remove_all(tmpDir, ec);
     std::puts("[PASS] test_translation_store");

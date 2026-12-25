@@ -691,22 +691,39 @@ size_t TranslationStore::ConstTextCount() const {
 bool TranslationStore::TranslateUIPath(const std::string& hierarchyPath,
                                        const std::string& origJp,
                                        std::string& outTranslated) const {
-    if (hierarchyPath.empty()) return false;
+    if (hierarchyPath.empty() && origJp.empty()) return false;
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    auto pIt = uiPaths_.find(hierarchyPath);
-    if (pIt == uiPaths_.end()) return false;
-    if (!origJp.empty()) {
-        auto jIt = pIt->second.find(origJp);
-        if (jIt != pIt->second.end() && !jIt->second.empty()) {
-            outTranslated = jIt->second;
-            return true;
+
+    if (!hierarchyPath.empty()) {
+        auto pIt = uiPaths_.find(hierarchyPath);
+        if (pIt != uiPaths_.end()) {
+            if (!origJp.empty()) {
+                auto jIt = pIt->second.find(origJp);
+                if (jIt != pIt->second.end() && !jIt->second.empty()) {
+                    outTranslated = jIt->second;
+                    return true;
+                }
+            }
+            auto dIt = pIt->second.find("");
+            if (dIt != pIt->second.end() && !dIt->second.empty()) {
+                outTranslated = dIt->second;
+                return true;
+            }
         }
     }
-    auto dIt = pIt->second.find("");
-    if (dIt != pIt->second.end() && !dIt->second.empty()) {
-        outTranslated = dIt->second;
-        return true;
+
+    // Global wildcard "*" UI fallback (strictly keyed by origJp; never default "").
+    if (!origJp.empty()) {
+        auto wIt = uiPaths_.find("*");
+        if (wIt != uiPaths_.end()) {
+            auto jIt = wIt->second.find(origJp);
+            if (jIt != wIt->second.end() && !jIt->second.empty()) {
+                outTranslated = jIt->second;
+                return true;
+            }
+        }
     }
+
     return false;
 }
 

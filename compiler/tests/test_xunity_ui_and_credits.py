@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from eris_compiler.builders.assets import FontRegistry
+from eris_compiler.builders.ui_and_const import build_text_settings, build_ui_paths
+from eris_compiler.guards import has_unexpanded_backreferences, validate_placeholder_parity
+from eris_compiler.xunity_parser import (
+    normalize_hierarchy_path,
+    parse_translation_corpus,
+    split_unescaped_equals,
+    unescape_xunity,
+)
+
+
+def test_credits_preserved_and_legacy_files_skipped(tmp_path: Path) -> None:
+    en_root = tmp_path / "en"
+    text_dir = en_root / "Text"
+    (text_dir / "OLD_MasterDB").mkdir(parents=True)
+
+    (text_dir / "Caution Splash screen.txt").write_text(
+        "■ご注意■= Priconne TL Team\n"
+        "■未成年（１８歳未満）の方へ■=Translators\\nCornelia, Shinkirou\n",
+        encoding="utf-8",
+    )
+    (text_dir / "OLD_MasterDB" / "stale.txt").write_text("ヒヨリ=STALE\n", encoding="utf-8")
+    (text_dir / "notes.bak2").write_text("foo=bar\n", encoding="utf-8")
+    (text_dir / "Version.txt").write_text('r:"^Ver([0-9,.]+)$"=Ver$1\\n\\nRe:TL\n', encoding="utf-8")
+
+    corpus = parse_translation_corpus(en_root)
+    assert "■ご注意■" in corpus.credit_keys
+    assert corpus.ui_map["■ご注意■"] == "Priconne TL Team"
+    assert "Cornelia" in corpus.ui_map["■未成年（１８歳未満）の方へ■"]
+    assert "ヒヨリ" not in corpus.global_map
+    assert any("OLD_MasterDB" in s for s in corpus.skipped_files)
+    assert any("notes.bak2" in s for s in corpus.skipped_files)
+    assert any("Version.txt" in s for s in corpus.skipped_files)
+
+
+def test_escaped_equals_font_wildcards_and_overflow_omitted(tmp_path: Path) -> None:
+    line = r"/_Game(Clone)/UI Root/ViewClanBattleRanking(Clone)/Label(font\=hummingstd-e)=ChangeFontSize(16)"
+    lhs, rhs = split_unescaped_equals(line)  # type: ignore[misc]
+    assert rhs == "ChangeFontSize(16)"
+    assert normalize_hierarchy_path(lhs) == "_Game/UI Root/ViewClanBattleRanking/Label"
+    assert unescape_xunity("<color%3D#FF0000>Hi</color>") == "<color=#FF0000>Hi</color>"
+
+    en_root = tmp_path / "en"
+    text_dir = en_root / "Text"
+    nested = text_dir / "Event"
+    nested.mkdir(parents=True)
+    (text_dir / "_01.font.txt").write_text(
+        "/_Game(Clone)/UI Root/ViewsArea/PartsFooter(Clone)/SlideBottom/.*/Label=font_nunitoextrabold\n",
+        encoding="utf-8",
+    )
+    (nested / "_01MedalLabel.resizer.txt").write_text(
+        "/_Game(Clone)/UI Root/ViewsArea/PartsFooter(Clone)/SlideBottom/ButtonHome/Normal/Label=ChangeFontSize(16)\n",
+        encoding="utf-8",
+    )
+
+    corpus = parse_translation_corpus(en_root)
+    reg = FontRegistry()
+    reg.register("font_nunitoextrabold.unity3d", ["Nunito-ExtraBold"])
+
+    out_dir = tmp_path / "out"
+    _, warnings = build_text_settings(corpus, reg, "font_nunitoextrabold.unity3d", out_dir)
+    assert not warnings
+
+    ts = json.loads((out_dir / "text_settings.json").read_text(encoding="utf-8"))
+    assert "overflow" not in ts["global"]
+    assert ts["_Game/UI Root/ViewsArea/PartsFooter/SlideBottom/**/Label"]["font"] == "font_nunitoextrabold.unity3d"
+    assert ts["_Game/UI Root/ViewsArea/PartsFooter/SlideBottom/ButtonHome/Normal/Label"]["font_size"] == 16
+    assert "overflow" not in ts["_Game/UI Root/ViewsArea/PartsFooter/SlideBottom/ButtonHome/Normal/Label"]
+
+
+def test_guards_and_credit_retention_in_ui_paths_star(tmp_path: Path) -> None:
+    assert has_unexpanded_backreferences("Hello $1 world")
+    assert has_unexpanded_backreferences("Hello ${2}")
+    assert not has_unexpanded_backreferences("No backrefs here")
+    assert validate_placeholder_parity("残り{0:F2}%", "Remaining {0:F2}%")
+    assert not validate_placeholder_parity("残り{0:F2}%", "Remaining {0}%")
+
+    en_root = tmp_path / "en"
+    (en_root / "Text").mkdir(parents=True)
+    (en_root / "Text" / "Caution Splash screen.txt").write_text(
+        "■ご注意■=Priconne TL Team\n",
+        encoding="utf-8",
+    )
+    corpus = parse_translation_corpus(en_root)
+    out_dir = tmp_path / "out"
+    # Even if ■ご注意■ appears in matched_const_jp, credits MUST remain in ui_paths["*"].
+    _, _, preserved = build_ui_paths(None, {"■ご注意■"}, corpus, corpus.build_regex_matcher(), out_dir)
+    ui_paths = json.loads((out_dir / "ui_paths.json").read_text(encoding="utf-8"))
+    assert "■ご注意■" in preserved
+    assert ui_paths["*"]["■ご注意■"] == "Priconne TL Team"

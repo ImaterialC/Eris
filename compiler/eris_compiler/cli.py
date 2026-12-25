@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+from typing import Optional
+
+from eris_compiler.config import (
+    DEFAULT_MASTER_DB_URL,
+    DEFAULT_TRUTH_VERSION_URL,
+    BuildOptions,
+    PackProfile,
+)
+from eris_compiler.extractors import (
+    extract_const_text_bundle,
+    extract_master_db,
+    load_master_queries,
+)
+from eris_compiler.packager import build_pack
+from eris_compiler.validator import validate_pack
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="eris-compile",
+        description="Clean-sheet offline translation pack compiler for Project Eris.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_build = sub.add_parser("build", help="Compile a translation pack and tiered ZIP archives")
+    p_build.add_argument("--profile", required=True, type=Path, help="Path to pack profile JSON")
+    p_build.add_argument("--retl-dir", required=True, type=Path, help="Path to upstream translation checkout")
+    p_build.add_argument("--out", required=True, type=Path, help="Output directory for eris-pack.json & ZIPs")
+    p_build.add_argument("--dumps-dir", type=Path, default=None, help="Optional directory containing JP dumps")
+    p_build.add_argument("--master-db", type=Path, default=None, help="Optional local master_jp.db path")
+    p_build.add_argument("--fetch-master-db", action="store_true", help="Opt-in download of master_jp.db")
+    p_build.add_argument("--master-db-url", default=DEFAULT_MASTER_DB_URL, help="Master DB download URL")
+    p_build.add_argument("--const-text-bundle", type=Path, default=None, help="Optional local consttext bundle")
+    p_build.add_argument("--fetch-const-text", action="store_true", help="Opt-in non-fatal CDN consttext fetch")
+    p_build.add_argument("--truth-version", default=None, help="Optional TruthVersion for --fetch-const-text")
+    p_build.add_argument(
+        "--truth-version-url",
+        default=DEFAULT_TRUTH_VERSION_URL,
+        help="Optional TruthVersion JSON URL for --fetch-const-text",
+    )
+    p_build.add_argument("--extra-master-queries", type=Path, default=None, help="Optional extra table queries JSON")
+    p_build.add_argument(
+        "--story-fallback-mode",
+        choices=("uncovered", "compact", "full"),
+        default=None,
+        help="Override profile story_fallback_mode",
+    )
+    p_build.add_argument(
+        "--texture-collision-policy",
+        choices=("skip-ambiguous", "latest"),
+        default=None,
+        help="Override profile texture_collision_policy",
+    )
+    p_build.add_argument("--include-alpha-dir", action="store_true", help="Include Other/Alpha/ helper images")
+    p_build.add_argument(
+        "--passthrough-story-bundles",
+        action="store_true",
+        help="Also copy storydata_<id>.unity3d into bundles/ (default: extract to stories/)",
+    )
+    p_build.add_argument("--skip-textures", action="store_true", help="Skip building textures tier ZIP")
+    p_build.add_argument("--version", default=None, help="Override pack version string")
+    p_build.add_argument("--cache-dir", type=Path, default=None, help="Cache directory for opt-in downloads")
+    p_build.add_argument("--emit-unpacked", type=Path, default=None, help="Emit extracted <dir>/translations/ tree")
+    p_build.add_argument(
+        "--no-verify-font-objects",
+        action="store_true",
+        help="Skip UnityPy Font asset check (header-only stubs/tests only)",
+    )
+
+    p_master = sub.add_parser("extract-master", help="Extract JP cells from SQLite master_jp.db")
+    p_master.add_argument("--db", required=True, type=Path, help="Path to master_jp.db")
+    p_master.add_argument("--out", required=True, type=Path, help="Output dumped_master.json path")
+    p_master.add_argument("--extra-queries", type=Path, default=None, help="Optional extra master queries JSON")
+
+    p_const = sub.add_parser("extract-const-text", help="Extract JP entries from consttext_consttext.unity3d")
+    p_const.add_argument("--bundle", required=True, type=Path, help="Path to consttext bundle")
+    p_const.add_argument("--out", required=True, type=Path, help="Output dumped_const_text.json path")
+
+    p_val = sub.add_parser("validate-pack", help="Strictly validate an Eris pack output directory")
+    p_val.add_argument("pack_dir", type=Path, help="Directory containing eris-pack.json and tier ZIPs")
+    p_val.add_argument("--schema", type=Path, default=None, help="Path to eris-pack.schema.json")
+    p_val.add_argument("--no-require-credits", action="store_true", help="Skip credit presence check")
+    p_val.add_argument(
+        "--verify-font-objects",
+        action="store_true",
+        help="Verify each staged font bundle contains a Unity Font object via UnityPy",
+    )
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "build":
+        profile = PackProfile.from_json_file(args.profile)
+        opts = BuildOptions(
+            retl_dir=args.retl_dir,
+            out_dir=args.out,
+            profile=profile,
+            dumps_dir=args.dumps_dir,
+            master_db_path=args.master_db,
+            fetch_master_db=args.fetch_master_db,
+            master_db_url=args.master_db_url,
+            const_text_bundle=args.const_text_bundle,
+            fetch_const_text=args.fetch_const_text,
+            truth_version=args.truth_version,
+            truth_version_url=args.truth_version_url,
+            extra_master_queries=args.extra_master_queries,
+            story_fallback_mode=args.story_fallback_mode,
+            texture_collision_policy=args.texture_collision_policy,
+            include_alpha_dir=args.include_alpha_dir,
+            passthrough_story_bundles=args.passthrough_story_bundles,
+            skip_textures=args.skip_textures,
+            version_override=args.version,
+            cache_dir=args.cache_dir,
+            emit_unpacked=args.emit_unpacked,
+        )
+        report = build_pack(opts, verify_font_objects=not args.no_verify_font_objects)
+        print(
+            f"[OK] Built pack '{profile.id}' v{report['pack_version']} "
+            f"(master={report['counts']['master_entries']}, const={report['counts']['const_text']}, "
+            f"ui={report['counts']['ui_path_entries']}, stories={report['counts']['stories']}, "
+            f"story_dict={report['counts']['story_dict']}, fonts={report['counts']['fonts']}, "
+            f"bundles={report['counts']['bundles']}, tex2d={report['counts']['texture2d']})"
+        )
+        return 0
+
+    if args.command == "extract-master":
+        queries, _ = load_master_queries(args.extra_queries)
+        data = extract_master_db(args.db, queries, out_json=args.out)
+        print(f"[OK] Extracted {len(data)} tables -> {args.out}")
+        return 0
+
+    if args.command == "extract-const-text":
+        data = extract_const_text_bundle(args.bundle, out_json=args.out)
+        print(f"[OK] Extracted {len(data)} const_text entries -> {args.out}")
+        return 0
+
+    if args.command == "validate-pack":
+        errors = validate_pack(
+            args.pack_dir,
+            schema_path=args.schema,
+            require_credits=not args.no_require_credits,
+            verify_font_objects=args.verify_font_objects,
+        )
+        if errors:
+            for err in errors:
+                print(f"[FAIL] {err}", file=sys.stderr)
+            return 1
+        print(f"[PASS] Pack validation succeeded: {args.pack_dir}")
+        return 0
+
+    parser.error(f"Unknown command: {args.command}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -70,10 +70,16 @@ public:
 private:
     TextSetting global_;
     bool hasGlobal_ = false;
-    // Key -> TextSetting (exact and wildcard "*" segment rules)
+    enum class PatternKind : uint8_t {
+        Exact = 0,
+        SingleWildcard = 1,
+        MultiWildcard = 2,
+    };
+
+    // Key -> TextSetting (exact, single-segment "*", and multi-segment "**" rules)
     struct Entry {
         std::string pattern;
-        bool hasWildcard = false;
+        PatternKind kind = PatternKind::Exact;
         TextSetting setting;
     };
     std::vector<Entry> entries_;

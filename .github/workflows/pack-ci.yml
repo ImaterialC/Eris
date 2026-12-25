@@ -1,0 +1,119 @@
+name: Pack CI (Eris Compiler & Pack Spec)
+
+on:
+  push:
+    paths:
+      - "compiler/**"
+      - "docs/specs/**"
+      - "runtime/src/data/**"
+      - "runtime/tests/test_translation_store.cpp"
+      - ".github/workflows/pack-ci.yml"
+  pull_request:
+    paths:
+      - "compiler/**"
+      - "docs/specs/**"
+      - "runtime/src/data/**"
+      - "runtime/tests/test_translation_store.cpp"
+      - ".github/workflows/pack-ci.yml"
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      retl_ref:
+        description: "ImaterialC/PriconneRe-TL git ref to compile"
+        required: false
+        default: "master"
+      skip_textures:
+        description: "Skip textures tier for fast core-only smoke build"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  compiler-unit-and-contract:
+    name: Compiler Tests & C++ Contract Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install compiler (dev)
+        run: pip install -e "./compiler[dev]"
+
+      - name: Run compiler pytest suite
+        run: pytest compiler/tests -v
+
+      - name: Generate synthetic contract fixture pack
+        run: |
+          python3 -m eris_compiler.contract_fixture \
+            --out /tmp/eris-contract-pack \
+            --schema docs/specs/eris-pack.schema.json
+
+      - name: Build & run eris_core C++ contract test against compiler output
+        run: |
+          cmake -S runtime -B build-contract -DCMAKE_BUILD_TYPE=Debug -DERIS_BUILD_TESTS=ON
+          cmake --build build-contract --target test_translation_store --parallel
+          ERIS_CONTRACT_FIXTURE_DIR=/tmp/eris-contract-pack/unpacked ./build-contract/test_translation_store
+
+  build-en-pack:
+    name: Build & Validate PriconneRe-TL (EN) Pack
+    needs: compiler-unit-and-contract
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install compiler (dev)
+        run: pip install -e "./compiler[dev]"
+
+      - name: Shallow-clone ImaterialC/PriconneRe-TL
+        run: |
+          git clone --depth 1 --branch "${{ inputs.retl_ref || 'master' }}" \
+            https://github.com/ImaterialC/PriconneRe-TL.git /tmp/PriconneRe-TL
+
+      - name: Cache master_jp.db
+        uses: actions/cache@v4
+        with:
+          path: /tmp/eris-cache
+          key: eris-master-db-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: eris-master-db-${{ runner.os }}-
+
+      - name: Compile EN translation pack
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.skip_textures }}" = "true" ]; then
+            EXTRA_FLAGS="--skip-textures"
+          fi
+          eris-compile build \
+            --profile compiler/profiles/priconne-retl-en.json \
+            --retl-dir /tmp/PriconneRe-TL \
+            --fetch-master-db \
+            --cache-dir /tmp/eris-cache \
+            --out dist/pack \
+            $EXTRA_FLAGS
+
+      - name: Validate compiled pack strictly
+        run: |
+          eris-compile validate-pack dist/pack \
+            --schema docs/specs/eris-pack.schema.json \
+            --verify-font-objects
+
+      - name: Upload private pack CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: eris-pack-en
+          path: |
+            dist/pack/eris-pack.json
+            dist/pack/eris-pack-en-*.zip
+            dist/pack/build-report.json
+          if-no-files-found: error
