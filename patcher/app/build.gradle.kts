@@ -62,8 +62,8 @@ android {
         isCoreLibraryDesugaringEnabled = true
     }
     sourceSets.named("main") {
-        assets.srcDir(layout.buildDirectory.dir("generated/erisRuntimeAssets"))
-        if (includeSenbei) jniLibs.srcDir(layout.buildDirectory.dir("generated/senbeiJniLibs"))
+        assets.srcDir(layout.buildDirectory.dir("generated/erisRuntimeAssets").get().asFile)
+        if (includeSenbei) jniLibs.srcDir(layout.buildDirectory.dir("generated/senbeiJniLibs").get().asFile)
     }
     packaging {
         jniLibs.useLegacyPackaging = false
