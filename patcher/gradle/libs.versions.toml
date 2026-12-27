@@ -1,4 +1,12 @@
 [versions]
+agp = "9.4.1"
+composeBom = "2026.09.00"
+coreKtx = "1.18.0"
+activityCompose = "1.12.4"
+lifecycleRuntimeCompose = "2.10.0"
+documentfile = "1.1.0"
+shizuku = "13.1.5"
+kotlinxCoroutines = "1.11.0"
 kotlin = "2.4.21"
 kotlinxSerialization = "1.11.0"
 shadow = "9.3.1"
@@ -9,6 +17,17 @@ okhttp = "4.12.0"
 junit5 = "5.11.4"
 
 [libraries]
+androidx-core = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
+androidx-activity = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
+androidx-lifecycle = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycleRuntimeCompose" }
+androidx-viewmodel = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycleRuntimeCompose" }
+androidx-documentfile = { module = "androidx.documentfile:documentfile", version.ref = "documentfile" }
+compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
+compose-material3 = { module = "androidx.compose.material3:material3" }
+compose-ui = { module = "androidx.compose.ui:ui" }
+shizuku-api = { module = "dev.rikka.shizuku:api", version.ref = "shizuku" }
+shizuku-provider = { module = "dev.rikka.shizuku:provider", version.ref = "shizuku" }
+coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "kotlinxCoroutines" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerialization" }
 apksig = { group = "com.android.tools.build", name = "apksig", version.ref = "apksig" }
 arsclib = { group = "io.github.reandroid", name = "ARSCLib", version.ref = "arsclib" }
@@ -19,6 +38,8 @@ junit-jupiter = { group = "org.junit.jupiter", name = "junit-jupiter", version.r
 junit-platform-launcher = { group = "org.junit.platform", name = "junit-platform-launcher" }
 
 [plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
 shadow = { id = "com.gradleup.shadow", version.ref = "shadow" }

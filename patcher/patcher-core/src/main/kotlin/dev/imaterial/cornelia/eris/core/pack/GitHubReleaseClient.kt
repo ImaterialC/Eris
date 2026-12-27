@@ -50,6 +50,13 @@ class GitHubReleaseClient(
                 ?: throw IOException("Empty response body from $manifestUrl")
             val manifest = PackManifestParser.parseOuter(rawJson)
             val baseUrl = extractReleaseBaseUrl(response, manifestUrl)
+            if (!bearerToken.isNullOrBlank()) {
+                val original = requestBuilder.build().url
+                val tier = Request.Builder().url(baseUrl).build().url
+                require(tier.scheme == original.scheme && tier.host == original.host && tier.port == original.port) {
+                    "Refusing to send a pack token to a different origin"
+                }
+            }
             return RemotePackDescriptor(
                 manifest = manifest,
                 rawManifestJson = rawJson,

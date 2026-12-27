@@ -356,3 +356,96 @@ jobs:
           path: /tmp/out/eris-priconne-327-patched.xapk
           retention-days: 3
           if-no-files-found: error
+
+  android-app-apk:
+    name: Android debug and unsigned R8 release
+    needs: [senbei-bridge-rust, build-runtime-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Provision Android SDK 36
+        run: |
+          SDKM="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM=sdkmanager
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.6.0"
+      - uses: actions/download-artifact@v4
+        with:
+          name: liberis-arm64-v8a
+          path: /tmp/eris-runtime
+      - uses: actions/download-artifact@v4
+        with:
+          name: senbei-bridge
+          path: /tmp/eris-senbei
+      - name: Enforce Priconne-only source
+        run: |
+          grep -Einr 'umamusume|tracen|hachimi|libsu|hachidroid|\bUPE\b' patcher/app/src && exit 1 || test "$?" = 1
+      - name: Assemble debug and unsigned release
+        run: |
+          gradle -p patcher :app:assembleDebug :app:assembleRelease \
+            -PerisIncludeSenbei=true \
+            -PerisSenbeiJniPath=/tmp/eris-senbei/libsenbei_jni.so \
+            -PerisRuntimeLibPath=/tmp/eris-runtime/liberis-arm64-v8a.so --stacktrace
+      - name: Verify alignment, ELF, bridge DEX and Senbei packaging
+        run: |
+          for path in debug/app-debug.apk release/app-release-unsigned.apk; do
+            apk="patcher/app/build/outputs/apk/$path"
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk"
+            python3 patcher/app/verify_apk.py --senbei true "$apk"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eris-android-app-debug
+          path: patcher/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eris-android-app-release-unsigned
+          path: patcher/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+
+  android-app-agpl-free:
+    name: Android debug without Senbei
+    needs: [build-runtime-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Provision Android SDK 36
+        run: |
+          SDKM="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM=sdkmanager
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.6.0"
+      - uses: actions/download-artifact@v4
+        with:
+          name: liberis-arm64-v8a
+          path: /tmp/eris-runtime
+      - name: Assemble without JNI
+        run: |
+          gradle -p patcher :app:assembleDebug \
+            -PerisIncludeSenbei=false \
+            -PerisRuntimeLibPath=/tmp/eris-runtime/liberis-arm64-v8a.so --stacktrace
+      - name: Verify alignment, ELF, bridge DEX and Senbei absence
+        run: |
+          for path in debug/app-debug.apk; do
+            apk="patcher/app/build/outputs/apk/$path"
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk"
+            python3 patcher/app/verify_apk.py --senbei false "$apk"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eris-android-app-agpl-free-debug
+          path: patcher/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

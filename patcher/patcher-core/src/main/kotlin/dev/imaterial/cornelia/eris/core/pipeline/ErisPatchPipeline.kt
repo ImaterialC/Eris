@@ -43,6 +43,7 @@ object ErisPatchPipeline {
         val allowAnyPackage: Boolean = false,
         val minFreeSpaceBytes: Long = DEFAULT_MIN_FREE_SPACE_BYTES,
         val exportUnpackedLibIl2CppTo: File? = null,
+        val enableInternalStorageMode: Boolean = false,
         val logger: (String) -> Unit = {},
     )
 
@@ -91,6 +92,11 @@ object ErisPatchPipeline {
             require(splitApks.isNotEmpty()) { "No APK files found in inputs" }
 
             val inspections = splitApks.map { InputSplitDetector.inspectApk(it) }
+            if (!options.allowAnyPackage) {
+                require(inspections.all { it.packageName == InputSplitDetector.PRICONNE_JP_PACKAGE }) {
+                    "All splits must belong to Priconne JP"
+                }
+            }
             val hasBase = inspections.any { it.kind == InputSplitDetector.SplitKind.BASE || it.kind == InputSplitDetector.SplitKind.MERGED }
             val hasArm64 = inspections.any { it.kind == InputSplitDetector.SplitKind.CONFIG_ARM64 || it.kind == InputSplitDetector.SplitKind.MERGED }
             require(hasBase) { "Input set is missing a base split (classes.dex)" }
@@ -129,7 +135,15 @@ object ErisPatchPipeline {
                         val manifestRes = PriconneManifestPatcher.patchBaseManifest(
                             manifestFile = File(splitWork, "AndroidManifest.xml"),
                             allowAnyPackage = options.allowAnyPackage,
+                            enableInternalStorageMode = options.enableInternalStorageMode,
                         )
+                        val marker = File(splitWork, "assets/eris_internal_storage")
+                        if (options.enableInternalStorageMode) {
+                            marker.parentFile.mkdirs()
+                            marker.writeText("1")
+                        } else if (marker.exists()) {
+                            check(marker.delete()) { "Cannot remove internal storage marker" }
+                        }
                         log("Manifest android:name: ${manifestRes.previousApplicationClass} -> ${manifestRes.newApplicationClass}")
 
                         val dexBytes = options.bridgeDexBytes ?: DexInjector.loadEmbeddedBridgeDex()

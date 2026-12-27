@@ -1,0 +1,108 @@
+package dev.imaterial.cornelia.eris.storage
+
+import android.content.ContentResolver
+import android.net.Uri
+import android.provider.DocumentsContract as Docs
+import android.provider.DocumentsContract.Document
+import dev.imaterial.cornelia.eris.core.apk.ZipSafeExtractor
+import dev.imaterial.cornelia.eris.core.pack.PackInstaller
+import dev.imaterial.cornelia.eris.core.pack.TierDownloader
+import java.io.File
+import java.security.DigestInputStream
+import java.security.MessageDigest
+
+/** Uses the bridge's stable relative IDs. One child query per directory, no per-file directory scans. */
+internal class ProviderMirror(private val resolver: ContentResolver, private val tree: Uri) {
+    private val root = StorageAccessManager.ROOT
+    private val directories = mutableSetOf("")
+    private val interrupted = mutableSetOf<String>()
+    private val original = mutableMapOf<String, String>()
+    private val metadata = listOf(PackInstaller.OUTER_MANIFEST_NAME, PackInstaller.INSTALLED_STATE_NAME)
+
+    private fun doc(id: String) = Docs.buildDocumentUriUsingTree(tree, id)
+
+    private fun children(id: String, visit: (String, Boolean) -> Unit) {
+        val uri = Docs.buildChildDocumentsUriUsingTree(tree, id)
+        val columns = arrayOf(Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
+        requireNotNull(resolver.query(uri, columns, null, null, null)).use { rows ->
+            while (rows.moveToNext()) {
+                val name = rows.getString(0)
+                require('/' !in name && '\\' !in name && ZipSafeExtractor.isSafeRelativePath(name))
+                visit(name, rows.getString(1) == Document.MIME_TYPE_DIR)
+            }
+        }
+    }
+
+    fun snapshot(target: File) {
+        check(target.mkdirs())
+        children(root) { name, dir ->
+            if (name == "translations") {
+                require(dir)
+                readDirectory(target, name)
+            }
+        }
+    }
+
+    private fun readDirectory(target: File, path: String) {
+        directories += path
+        children("$root/$path") { name, dir ->
+            val child = "$path/$name"
+            val relative = child.removePrefix("translations/")
+            val file = ZipSafeExtractor.resolveSafeChild(target, relative)
+            if (dir) {
+                check(file.mkdirs())
+                readDirectory(target, child)
+            } else if (name.endsWith(".eris.tmp")) {
+                interrupted += relative
+            } else {
+                val hash = MessageDigest.getInstance("SHA-256")
+                DigestInputStream(requireNotNull(resolver.openInputStream(doc("$root/$child"))), hash).use { input ->
+                    file.outputStream().use { input.copyTo(it, 128 * 1024) }
+                }
+                original[relative] = hash.digest().joinToString("") { "%02x".format(it) }
+            }
+        }
+    }
+
+    private fun directory(path: String): Uri {
+        if (path.isEmpty()) return doc(root)
+        if (directories.add(path)) {
+            val parent = directory(path.substringBeforeLast('/', ""))
+            checkNotNull(Docs.createDocument(resolver, parent, Document.MIME_TYPE_DIR, path.substringAfterLast('/')))
+        }
+        return doc("$root/$path")
+    }
+
+    private fun replace(path: String, file: File) {
+        val parent = directory("translations/$path".substringBeforeLast('/'))
+        val name = file.name + ".eris.tmp"
+        if ("$path.eris.tmp" in interrupted) {
+            check(Docs.deleteDocument(resolver, doc("$root/translations/$path.eris.tmp")))
+        }
+        val created = requireNotNull(Docs.createDocument(resolver, parent, "application/octet-stream", name))
+        try {
+            requireNotNull(resolver.openOutputStream(created, "wt")).use { out ->
+                file.inputStream().use { check(it.copyTo(out, 128 * 1024) == file.length()) }
+            }
+            checkNotNull(Docs.renameDocument(resolver, created, file.name))
+        } catch (e: Throwable) {
+            runCatching { Docs.deleteDocument(resolver, created) }
+            throw e
+        }
+    }
+
+    fun commit(target: File) {
+        val files = target.walkTopDown().filter { it.isFile }.associateBy { it.relativeTo(target).invariantSeparatorsPath }
+        require(metadata.all { it in files })
+        fun update(path: String) {
+            val file = files.getValue(path)
+            require(!path.endsWith(".eris.tmp"))
+            if (original[path] != TierDownloader.sha256File(file)) replace(path, file)
+        }
+        (files.keys - metadata.toSet()).forEach(::update)
+        (original.keys - files.keys).forEach {
+            check(Docs.deleteDocument(resolver, doc("$root/translations/$it"))) { "Could not remove $it" }
+        }
+        metadata.forEach(::update)
+    }
+}

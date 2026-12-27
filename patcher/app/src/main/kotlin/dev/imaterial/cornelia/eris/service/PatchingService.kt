@@ -1,0 +1,225 @@
+package dev.imaterial.cornelia.eris.service
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import dev.imaterial.cornelia.eris.MainActivity
+import dev.imaterial.cornelia.eris.R
+import dev.imaterial.cornelia.eris.core.apk.InputSplitDetector
+import dev.imaterial.cornelia.eris.core.apk.ZipSafeExtractor
+import dev.imaterial.cornelia.eris.core.pipeline.ErisPatchPipeline
+import dev.imaterial.cornelia.eris.crypto.KeystoreManager
+import dev.imaterial.cornelia.eris.data.Delivery
+import dev.imaterial.cornelia.eris.installer.*
+import dev.imaterial.cornelia.eris.storage.copyDocument
+import dev.imaterial.cornelia.eris.unpack.SenbeiJniUnpacker
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.io.File
+import java.util.UUID
+
+enum class Stage { Idle, Inspecting, Ready, Patching, Finished, Failed, TimedOut }
+
+data class PatchJobState(
+    val stage: Stage = Stage.Idle,
+    val splits: List<InputSplitDetector.ApkInspection> = emptyList(),
+    val log: List<String> = emptyList(),
+    val share: File? = null,
+) {
+    val busy get() = stage == Stage.Inspecting || stage == Stage.Patching
+    val single get() = splits.size == 1
+}
+
+class PatchingService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val work get() = File(cacheDir, "patch_work")
+    private var job: Job? = null
+    @Volatile private var workspace: File? = null
+    private var lastId = 0
+    private val notifications get() = getSystemService(NotificationManager::class.java)!!
+
+    override fun onBind(intent: Intent?) = null
+
+    private fun notification(text: String) = NotificationCompat.Builder(this, "patch")
+        .setContentTitle("Eris · Priconne JP").setContentText(text)
+        .setSmallIcon(R.drawable.star).setOngoing(true).setOnlyAlertOnce(true)
+        .setProgress(0, 0, true)
+        .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+        .build()
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        lastId = startId
+        if (job?.isCompleted == false) return START_NOT_STICKY
+        if (Build.VERSION.SDK_INT >= 26) notifications.createNotificationChannel(
+            NotificationChannel("patch", getString(R.string.patch_channel), NotificationManager.IMPORTANCE_LOW)
+        )
+        val inspect = intent.action == INSPECT
+        val initial = if (inspect) "Inspecting game files" else "Preparing patch"
+        startForeground(7, notification(initial))
+        mutable.value = PatchJobState(if (inspect) Stage.Inspecting else Stage.Patching,
+            if (inspect) emptyList() else mutable.value.splits, listOf(initial))
+        job = scope.launch {
+            val current = coroutineContext
+            val logger: (String) -> Unit = { line ->
+                current.ensureActive()
+                mutable.update { it.copy(log = (it.log + line).takeLast(150)) }
+                notifications.notify(7, notification(line))
+            }
+            var result: PatchJobState? = null
+            try {
+                val dir = if (inspect) {
+                    check(work.deleteRecursively())
+                    File(work, UUID.randomUUID().toString()).apply { check(mkdirs()) }
+                } else requireNotNull(mutable.value.splits.firstOrNull()?.file?.parentFile) { "Choose game files first" }
+                workspace = if (dir.name == "splits") dir.parentFile else dir
+                if (inspect) {
+                    val splits = inspectInputs(intent, dir, logger)
+                    logger("Ready to patch ${splits.size} APK(s)")
+                    result = mutable.value.copy(stage = Stage.Ready, splits = splits)
+                } else {
+                    val share = patch(intent, dir, logger)
+                    logger("Completed")
+                    result = mutable.value.copy(stage = Stage.Finished, splits = emptyList(), share = share)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                result = mutable.value.copy(stage = Stage.Failed, splits = emptyList(),
+                    log = mutable.value.log + (e.message ?: e.javaClass.simpleName))
+            } finally {
+                if (result?.stage != Stage.Ready || !current.isActive) workspace?.deleteRecursively()
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (current.isActive) {
+                        result?.let { mutable.value = it }
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf(lastId)
+                    }
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private suspend fun inspectInputs(intent: Intent, dir: File, log: (String) -> Unit): List<InputSplitDetector.ApkInspection> {
+        val current = currentCoroutineContext()
+        val uris = requireNotNull(intent.getStringArrayListExtra("inputs"))
+        require(uris.size in 1..64)
+        val files = uris.mapIndexed { index, uri ->
+            log("Reading game file ${index + 1} of ${uris.size}")
+            File(dir, "input$index.apk").also { copyDocument(Uri.parse(uri), it) { current.ensureActive() } }
+        }
+        val apks = if (files.size == 1 && InputSplitDetector.isXapkContainer(files.single())) {
+            log("Opening split archive")
+            ZipSafeExtractor.extractNestedApks(files.single(), File(dir, "splits")).also { files.single().delete() }
+        } else files
+        require(apks.distinct().size == apks.size) { "Duplicate APK names" }
+        val splits = apks.map(InputSplitDetector::inspectApk)
+        require(splits.all { it.packageName == GAME }) { "Only Priconne JP is supported" }
+        require(splits.count { it.hasClassesDex && it.splitName == null } == 1 && splits.any { it.hasArm64Libs }) {
+            "Select one base and its arm64 split, or one merged APK"
+        }
+        require(splits.distinctBy { it.splitName }.size == splits.size) { "Duplicate split identifier" }
+        require(splits.map { it.versionCode }.distinct().size == 1) { "Mixed game versions" }
+        return splits
+    }
+
+    private suspend fun patch(intent: Intent, dir: File, log: (String) -> Unit): File? {
+        val current = currentCoroutineContext()
+        val delivery = Delivery.valueOf(requireNotNull(intent.getStringExtra("delivery")))
+        val key = KeystoreManager(this).material()
+        if (delivery == Delivery.SESSION || delivery == Delivery.SHIZUKU) {
+            check(SignaturePreflightCheck.inspect(this, key.primaryCertSha256) != SignaturePreflightCheck.IncompatibleSignature) {
+                "Signature conflict. Link your Cygames ID before uninstalling the existing game."
+            }
+            if (delivery == Delivery.SESSION && Build.VERSION.SDK_INT >= 26)
+                check(packageManager.canRequestPackageInstalls()) { "Allow installs from Eris first" }
+            if (delivery == Delivery.SHIZUKU) check(ShizukuInstaller.status() == ShizukuInstaller.Status.Ready) {
+                "Grant Shizuku permission first"
+            }
+        }
+        val selected = mutable.value.splits.map { it.file }
+        val overrides = mutableMapOf<String, File>()
+        for (name in listOf("libil2cpp.so", "libnative.so", "liberis.so")) {
+            val uri = intent.getStringExtra(name) ?: continue
+            log("Reading $name")
+            val file = File(dir, name)
+            copyDocument(Uri.parse(uri), file) { current.ensureActive() }
+            overrides[name] = file
+        }
+        val runtime = overrides.remove("liberis.so") ?: File(dir, "liberis.so").also { dest ->
+            assets.open(RUNTIME).use { input -> dest.outputStream().use { input.copyTo(it, 256 * 1024) } }
+        }
+        check(overrides.size == 2 || SenbeiJniUnpacker.isAvailable) { "Choose both pre-unpacked libraries" }
+        val export = delivery == Delivery.SAVE || delivery == Delivery.SHARE
+        val out = if (export) File(dir, exportName(selected.size == 1)) else File(dir, "result")
+        val result = ErisPatchPipeline.run(ErisPatchPipeline.PatchOptions(
+            inputs = selected, liberisArm64 = runtime, outputTarget = out, workDir = File(dir, "pipeline"),
+            signingMaterial = key, unpacker = SenbeiJniUnpacker, preUnpackedOverrides = overrides,
+            enableInternalStorageMode = intent.getBooleanExtra("internal", false), logger = log,
+        ))
+        log(delivery.label)
+        when (delivery) {
+            Delivery.SESSION -> SessionPackageInstaller.install(this, result.patchedSplitFiles)
+            Delivery.SHIZUKU -> ShizukuInstaller.install(this, result.patchedSplitFiles)
+            Delivery.SAVE -> XapkExporter.save(this, out, Uri.parse(requireNotNull(intent.getStringExtra("dest"))))
+            Delivery.SHARE -> {
+                val exports = File(cacheDir, "exports")
+                exports.deleteRecursively()
+                check(exports.mkdirs())
+                val file = File(exports, out.name)
+                check(out.renameTo(file))
+                return file
+            }
+        }
+        return null
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        job?.cancel()
+        mutable.update { it.copy(stage = Stage.TimedOut, splits = emptyList(), log = it.log + "Android timed out the patch") }
+        // Never block Android's timeout callback on large trees or synchronous JNI.
+        // The worker retries cleanup in finally if native code still had files open.
+        workspace?.let { dir -> kotlin.concurrent.thread(name = "eris-timeout") { dir.deleteRecursively() } }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val RUNTIME = "runtime/arm64-v8a/liberis.so"
+        private const val INSPECT = "inspect"
+        private val mutable = MutableStateFlow(PatchJobState())
+        val state = mutable.asStateFlow()
+        fun exportName(single: Boolean) = if (single) "Eris-Priconne.apk" else "Eris-Priconne.xapk"
+
+        fun inspect(context: Context, inputs: List<Uri>) {
+            ContextCompat.startForegroundService(context, Intent(context, PatchingService::class.java)
+                .setAction(INSPECT).putStringArrayListExtra("inputs", ArrayList(inputs.map { it.toString() })))
+        }
+
+        fun start(context: Context, delivery: Delivery, internal: Boolean, libraries: Map<String, Uri>, dest: Uri?) {
+            val intent = Intent(context, PatchingService::class.java)
+                .putExtra("delivery", delivery.name).putExtra("internal", internal).putExtra("dest", dest?.toString())
+            libraries.forEach { (name, uri) -> intent.putExtra(name, uri.toString()) }
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+}

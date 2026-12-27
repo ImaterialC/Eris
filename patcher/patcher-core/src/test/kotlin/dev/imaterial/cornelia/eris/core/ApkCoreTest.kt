@@ -6,6 +6,9 @@ import dev.imaterial.cornelia.eris.core.apk.Elf16KbValidator
 import dev.imaterial.cornelia.eris.core.apk.InputSplitDetector
 import dev.imaterial.cornelia.eris.core.apk.ZipSafeExtractor
 import dev.imaterial.cornelia.eris.core.dex.DexInjector
+import dev.imaterial.cornelia.eris.core.manifest.PriconneManifestPatcher
+import dev.imaterial.cornelia.eris.core.pipeline.ErisPatchPipeline
+import com.reandroid.arsc.chunk.xml.AndroidManifestBlock
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -147,6 +150,50 @@ class ApkCoreTest {
             soDataOffset!! % Elf16KbValidator.PAGE_SIZE_16_KB,
             "Signed APK lib/arm64-v8a/liberis.so data offset ($soDataOffset) must remain 16 KB aligned",
         )
+    }
+
+    @Test
+    fun internalProviderTracksMarkerAcrossRepatches(@TempDir tmp: File) {
+        val source = File(tmp, "source").apply { mkdirs() }
+        val manifest = File(source, "AndroidManifest.xml")
+        manifest.writeBytes(buildMinimalBinaryAndroidManifest())
+        File(source, "classes.dex").writeText("dex\n039\u0000payload")
+        val libs = File(source, "lib/arm64-v8a").apply { mkdirs() }
+        val elf = buildSyntheticElf64(Elf16KbValidator.EM_AARCH64, listOf(0x4000L))
+        listOf("libil2cpp.so", "libnative.so").forEach { File(libs, it).writeBytes(elf) }
+        val runtime = File(tmp, "liberis.so").apply { writeBytes(elf) }
+        var input = File(tmp, "base.apk")
+        ApkRebuilder.rebuild(source, input, emptySet(), emptySet())
+        val key = ApkSigningService.generatePkcs12Keystore(File(tmp, "app.p12"), "test-only")
+        val material = ApkSigningService.loadSigningMaterial(key)
+        for ((index, enabled) in listOf(false, true, true, false).withIndex()) {
+            val output = File(tmp, "patched-$index.apk")
+            ErisPatchPipeline.run(ErisPatchPipeline.PatchOptions(
+                inputs = listOf(input), liberisArm64 = runtime, outputTarget = output,
+                workDir = File(tmp, "work"), signingMaterial = material, allowAnyPackage = true,
+                minFreeSpaceBytes = 0, enableInternalStorageMode = enabled,
+            ))
+            ZipFile(output).use { zip ->
+                assertEquals(enabled, zip.getEntry("assets/eris_internal_storage") != null)
+                val block = zip.getInputStream(zip.getEntry("AndroidManifest.xml")).use { AndroidManifestBlock.load(it) }
+                val providers = block.getOrCreateApplicationElement().getElements("provider").asSequence().toList()
+                assertEquals(if (enabled) 1 else 0, providers.size)
+                if (enabled) {
+                    val provider = providers.single()
+                    assertEquals(PriconneManifestPatcher.DOCUMENTS_PROVIDER,
+                        provider.searchAttributeByResourceId(0x01010003).valueAsString)
+                    assertEquals("dev.imaterial.eris.test.eris.documents",
+                        provider.searchAttributeByResourceId(0x01010018).valueAsString)
+                    assertTrue(provider.searchAttributeByResourceId(0x01010010).valueAsBoolean)
+                    assertTrue(provider.searchAttributeByResourceId(0x0101001b).valueAsBoolean)
+                    assertEquals("android.permission.MANAGE_DOCUMENTS",
+                        provider.searchAttributeByResourceId(0x01010006).valueAsString)
+                    assertEquals("android.content.action.DOCUMENTS_PROVIDER", provider.getElement("intent-filter")
+                        .getElement("action").searchAttributeByResourceId(0x01010003).valueAsString)
+                }
+            }
+            input = output
+        }
     }
 
     @Test

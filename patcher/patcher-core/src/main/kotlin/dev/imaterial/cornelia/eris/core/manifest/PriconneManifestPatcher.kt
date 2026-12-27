@@ -13,6 +13,8 @@ import java.io.File
 object PriconneManifestPatcher {
     const val ERIS_APPLICATION_CLASS = "dev.imaterial.cornelia.eris.bridge.ErisApplication"
 
+    const val DOCUMENTS_PROVIDER = "dev.imaterial.cornelia.eris.bridge.ErisDocumentsProvider"
+
     private const val ATTR_NAME = 0x01010003
     private const val ATTR_EXTRACT_NATIVE_LIBS = 0x010104ea
 
@@ -26,6 +28,7 @@ object PriconneManifestPatcher {
     fun patchBaseManifest(
         manifestFile: File,
         allowAnyPackage: Boolean = false,
+        enableInternalStorageMode: Boolean = false,
     ): PatchResult {
         require(manifestFile.isFile) { "Missing AndroidManifest.xml at ${manifestFile.absolutePath}" }
 
@@ -44,6 +47,25 @@ object PriconneManifestPatcher {
 
         application.getOrCreateAndroidAttribute(AndroidManifestBlock.NAME_name, ATTR_NAME)
             .setValueAsString(ERIS_APPLICATION_CLASS)
+
+        // Rebuild only our own declaration, including when switching back to media mode.
+        application.getElements("provider").asSequence().filter {
+            it.searchAttributeByResourceId(ATTR_NAME)?.valueAsString == DOCUMENTS_PROVIDER
+        }.toList().forEach { application.removeElement(it) }
+        if (enableInternalStorageMode) {
+            require(!pkg.isNullOrBlank()) { "Missing package for documents authority" }
+            application.createChildElement("provider").apply {
+                getOrCreateAndroidAttribute("name", ATTR_NAME).setValueAsString(DOCUMENTS_PROVIDER)
+                getOrCreateAndroidAttribute("authorities", 0x01010018).setValueAsString("$pkg.eris.documents")
+                getOrCreateAndroidAttribute("exported", 0x01010010).setValueAsBoolean(true)
+                getOrCreateAndroidAttribute("grantUriPermissions", 0x0101001b).setValueAsBoolean(true)
+                getOrCreateAndroidAttribute("permission", 0x01010006)
+                    .setValueAsString("android.permission.MANAGE_DOCUMENTS")
+                createChildElement("intent-filter").createChildElement("action")
+                    .getOrCreateAndroidAttribute("name", ATTR_NAME)
+                    .setValueAsString("android.content.action.DOCUMENTS_PROVIDER")
+            }
+        }
 
         manifest.refreshFull()
         manifestFile.writeBytes(manifest.bytes)

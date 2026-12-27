@@ -47,6 +47,14 @@ object DexInjector {
         val markerBytes = BRIDGE_DESCRIPTOR.toByteArray(StandardCharsets.UTF_8)
         for (dex in existingDexFiles) {
             if (containsBytes(dex, markerBytes)) {
+                // A Phase 3A bridge lacks the provider. Refresh that standalone bridge in place.
+                if (!containsBytes(dex, "Ldev/imaterial/cornelia/eris/bridge/ErisDocumentsProvider;".toByteArray())) {
+                    require(dex.name != "classes.dex" && dex.length() <= 256 * 1024 &&
+                        containsBytes(dex, "Ldev/imaterial/cornelia/eris/bridge/ErisBootstrap;".toByteArray())) {
+                        "Cannot safely replace an unrecognized bridge. Patch a clean game package."
+                    }
+                    dex.writeBytes(bridgeDexBytes)
+                }
                 return InjectResult(dexFileName = dex.name, alreadyPresent = true)
             }
         }
