@@ -32,6 +32,9 @@ class PackProfile:
     exclude_texture_dirs: list[str] = field(default_factory=lambda: ["ForAMD"])
     exclude_texture_substrings: list[str] = field(default_factory=lambda: ["bg_tex_01_chara3"])
     exclude_text_dirs: list[str] = field(default_factory=lambda: ["OLD_MasterDB"])
+    texture_test_mode: bool = False
+    test_include_atlas_stems: list[str] = field(default_factory=list)
+    test_include_texture_dirs: list[str] = field(default_factory=list)
     require_credits: bool = True
 
     @classmethod
@@ -57,6 +60,9 @@ class PackProfile:
             exclude_texture_dirs=[str(x) for x in data.get("exclude_texture_dirs", ["ForAMD"])],
             exclude_texture_substrings=[str(x) for x in data.get("exclude_texture_substrings", ["bg_tex_01_chara3"])],
             exclude_text_dirs=[str(x) for x in data.get("exclude_text_dirs", ["OLD_MasterDB"])],
+            texture_test_mode=bool(data.get("texture_test_mode", False)),
+            test_include_atlas_stems=[str(x) for x in data.get("test_include_atlas_stems", []) if str(x).strip()],
+            test_include_texture_dirs=[str(x) for x in data.get("test_include_texture_dirs", []) if str(x).strip()],
             require_credits=bool(data.get("require_credits", True)),
         )
 
@@ -81,6 +87,7 @@ class BuildOptions:
     include_alpha_dir: bool = False
     passthrough_story_bundles: bool = False
     skip_textures: bool = False
+    full_textures: bool = False
     version_override: Optional[str] = None
     cache_dir: Optional[Path] = None
     emit_unpacked: Optional[Path] = None
@@ -98,6 +105,22 @@ class BuildOptions:
         if policy not in ("skip-ambiguous", "latest"):
             raise ValueError(f"Unsupported texture_collision_policy: {policy}")
         return policy
+
+    @property
+    def effective_texture_test_mode(self) -> bool:
+        return bool(self.profile.texture_test_mode and not self.full_textures)
+
+    @property
+    def effective_include_atlas_stems(self) -> list[str]:
+        if not self.effective_texture_test_mode:
+            return []
+        return list(self.profile.test_include_atlas_stems)
+
+    @property
+    def effective_include_texture_dirs(self) -> list[str]:
+        if not self.effective_texture_test_mode:
+            return []
+        return list(self.profile.test_include_texture_dirs)
 
 
 def resolve_translation_root(retl_dir: Path, subpath: str) -> Path:

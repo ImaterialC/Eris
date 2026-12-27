@@ -6,7 +6,7 @@ import struct
 from pathlib import Path
 
 from eris_compiler.builders.textures import build_textures
-from eris_compiler.config import PackProfile
+from eris_compiler.config import BuildOptions, PackProfile
 from eris_compiler.story_binary import decode_story_blocks, story_relative_path
 
 
@@ -100,3 +100,55 @@ def test_textures_atlas_normalization_foramd_skip_and_collision_policy(tmp_path:
     assert res.texture2d_count == 2  # skip_btn + banner_shared only
     assert [q["stem"] for q in res.quarantined_ambiguous_textures] == ["Btn_EvQuest"]
     assert len(res.deduplicated_textures) == 2
+
+
+def test_textures_test_mode_allowlist_and_full_override(tmp_path: Path) -> None:
+    en_root = tmp_path / "en"
+    atlas_src = en_root / "Other" / "atlases"
+    atlas_src.mkdir(parents=True)
+    for name, h in (("AtlasTitle", "E98931A547"), ("AtlasCommon", "2CE29CD1AB")):
+        (atlas_src / f"{name}.json").write_text(json.dumps({"mSprites": []}), encoding="utf-8")
+        (atlas_src / f"{name} [{h}].png").write_bytes(b"PNG")
+
+    tex_src = en_root / "Texture"
+    (tex_src / "Banner" / "Sub").mkdir(parents=True)
+    (tex_src / "Battle").mkdir(parents=True)
+    (tex_src / "Banner" / "banner_20000 [AE7D8B1397].png").write_bytes(b"B1")
+    (tex_src / "Banner" / "Sub" / "banner_extra [112233].png").write_bytes(b"B2")
+    (tex_src / "Battle" / "battle_skip [445566].png").write_bytes(b"BAT")
+
+    profile = PackProfile(
+        id="test",
+        name="Test",
+        language="en",
+        texture_test_mode=True,
+        test_include_atlas_stems=["AtlasTitle"],
+        test_include_texture_dirs=["Banner"],
+    )
+
+    opts_test = BuildOptions(retl_dir=tmp_path, out_dir=tmp_path / "out_test", profile=profile)
+    assert opts_test.effective_texture_test_mode is True
+    res_test = build_textures(
+        en_root,
+        tmp_path / "out_test",
+        profile,
+        include_atlas_stems=opts_test.effective_include_atlas_stems,
+        include_texture_dirs=opts_test.effective_include_texture_dirs,
+    )
+    assert (res_test.atlas_png_count, res_test.atlas_json_count, res_test.texture2d_count) == (1, 1, 2)
+    assert (tmp_path / "out_test" / "textures" / "Atlas" / "AtlasTitle.png").is_file()
+    assert (tmp_path / "out_test" / "textures" / "Atlas" / "AtlasTitle.json").is_file()
+    assert not (tmp_path / "out_test" / "textures" / "Atlas" / "AtlasCommon.png").exists()
+    assert (tmp_path / "out_test" / "textures" / "Texture2D" / "Banner" / "banner_20000.png").is_file()
+    assert not (tmp_path / "out_test" / "textures" / "Texture2D" / "Battle").exists()
+
+    opts_full = BuildOptions(retl_dir=tmp_path, out_dir=tmp_path / "out_full", profile=profile, full_textures=True)
+    assert opts_full.effective_texture_test_mode is False
+    res_full = build_textures(
+        en_root,
+        tmp_path / "out_full",
+        profile,
+        include_atlas_stems=opts_full.effective_include_atlas_stems,
+        include_texture_dirs=opts_full.effective_include_texture_dirs,
+    )
+    assert (res_full.atlas_png_count, res_full.atlas_json_count, res_full.texture2d_count) == (2, 2, 3)
