@@ -3,12 +3,15 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import logging
 import shutil
 import zipfile
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Optional
 
 from eris_compiler import __version__
+from eris_compiler import master_deobfuscator as master
 from eris_compiler.builders.assets import build_bundles, build_fonts
 from eris_compiler.builders.master import build_master
 from eris_compiler.builders.stories import build_stories
@@ -17,7 +20,7 @@ from eris_compiler.builders.ui_and_const import build_ui_and_const
 from eris_compiler.config import BuildOptions, detect_git_commit, resolve_translation_root
 from eris_compiler.extractors import (
     extract_const_text_bundle,
-    extract_master_db,
+    extract_master_details,
     fetch_const_text_cdn,
     fetch_master_db,
     is_sqlite_file,
@@ -74,36 +77,38 @@ def _write_deterministic_zip(source_dir: Path, zip_path: Path) -> tuple[int, str
     return size_bytes, _sha256_file(zip_path), len(files)
 
 
-def _load_dumped_master(opts: BuildOptions, queries: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def _load_dumped_master(opts: BuildOptions, queries: dict[str, Any], baseline: set[str]):
     cache_root = opts.cache_dir or (opts.out_dir / ".cache")
-    if opts.master_db_path and opts.master_db_path.is_file():
-        return extract_master_db(opts.master_db_path, queries), f"local_db:{opts.master_db_path.name}"
-
-    if opts.dumps_dir and (opts.dumps_dir / "dumped_master.json").is_file():
-        loaded = json.loads((opts.dumps_dir / "dumped_master.json").read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            return loaded, "dumps_dir:dumped_master.json"
-
-    if opts.fetch_master_db:
-        cached_db = cache_root / "master_jp.db"
+    if opts.extra_master_anchors:
+        master.read_catalog(opts.extra_master_anchors)
+    if opts.master_db_path:
+        path = opts.master_db_path
+        source = f"local_db:{path.name}"
+    elif opts.dumps_dir and (opts.dumps_dir / "dumped_master.json").is_file():
+        loaded = master.load(opts.dumps_dir / "dumped_master.json")
+        if not isinstance(loaded, dict):
+            raise ValueError("Invalid MasterDB dump")
+        logging.warning("Legacy dump has no physical provenance. Rotation discovery requires a DB.")
+        aliases = {t: master.entry(n, flag) for t,(n,flag,_) in master.definitions(queries).items()
+                   if t not in baseline}
+        return master.MasterExtractionResult(loaded, aliases, {"legacy_dump": True}), "dumps_dir:dumped_master.json"
+    elif opts.fetch_master_db:
+        path = cache_root / "master_jp.db"
         source = f"fetched_db:{opts.master_db_url}"
         try:
-            fetch_master_db(opts.master_db_url, cached_db)
-            extracted = extract_master_db(cached_db, queries)
-        except Exception:
-            if cached_db.is_file() and is_sqlite_file(cached_db):
-                extracted = extract_master_db(cached_db, queries)
-                source = "cached_db:master_jp.db"
-            else:
+            fetch_master_db(opts.master_db_url, path)
+        except (OSError, HTTPException, ValueError):
+            if not is_sqlite_file(path):
                 raise
-        if not extracted:
-            raise RuntimeError(
-                f"Master DB from '{source}' yielded 0 translatable tables; "
-                "verify SQLite schema or master_queries.json alignment"
-            )
-        return extracted, source
+            source = "cached_db:master_jp.db"
+    else:
+        return master.MasterExtractionResult({}, {}, {}), "none"
 
-    return {}, "none"
+    result = extract_master_details(path, queries, opts.extra_master_anchors)
+    if not result.dumped_master:
+        raise RuntimeError(f"Master DB from '{source}' yielded 0 translatable tables. "
+                           f"Check schema and catalog. {json.dumps(result.diagnostics)}")
+    return result, source
 
 
 def _ensure_const_text_dump(opts: BuildOptions) -> tuple[Optional[Path], str]:
@@ -191,7 +196,7 @@ def build_pack(
 
         # 2. Load Master queries and optional dumps.
         queries, baseline_hashes = load_master_queries(opts.extra_master_queries)
-        dumped_master, master_source = _load_dumped_master(opts, queries)
+        extraction, master_source = _load_dumped_master(opts, queries, baseline_hashes)
         const_json_path, const_source = _ensure_const_text_dump(opts)
         effective_dumps = _copy_effective_dumps_dir(
             opts.dumps_dir, const_json_path, staging / "dumps"
@@ -212,7 +217,7 @@ def build_pack(
 
         # 4. Build MasterDB, Stories, UI/ConstText/TextSettings.
         master_res = build_master(
-            dumped_master, queries, baseline_hashes, corpus, regex_matcher, core_dir
+            extraction.dumped_master, extraction.resolved_hashes, baseline_hashes, corpus, regex_matcher, core_dir
         )
         story_res = build_stories(
             en_root,
@@ -381,6 +386,7 @@ def build_pack(
                 "texture_collision_policy": opts.effective_texture_collision_policy,
             },
             "counts": counts,
+            "master_extraction": dict(extraction.diagnostics, source=master_source),
             "delta_master_tables": master_res.delta_table_count,
             "included_fonts": fonts_res.included_fonts,
             "skipped_fonts": fonts_res.skipped_fonts,

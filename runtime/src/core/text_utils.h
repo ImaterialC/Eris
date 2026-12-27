@@ -7,6 +7,8 @@
 
 namespace eris::text {
 
+std::string ExtractTableNameFromSql(std::string_view sql);
+
 // Strips Priconne NGUI tags: [rub:furigana]...[/rub], [dot]...[/dot], [RRGGBB], [-],
 // [b], [/b], [i], [/i], [u], [/u], [s], [/s], [c], [/c].
 std::string StripRubyAndTags(std::string_view input, std::string* outFirstColorPrefix = nullptr);

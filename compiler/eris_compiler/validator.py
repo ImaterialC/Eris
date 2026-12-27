@@ -6,6 +6,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
+from eris_compiler import master_deobfuscator as master
 from eris_compiler.guards import has_unexpanded_backreferences
 from eris_compiler.unityfs import is_font_bundle_compatible, parse_unityfs_header_bytes
 
@@ -90,6 +91,35 @@ def _validate_zip_paths_and_checksums(
             errors.append(f"[{tier_name}] Unlisted payload file in archive: '{name}'")
 
 
+def _validate_overlay(zf: zipfile.ZipFile, errors: list[str], core: bool) -> None:
+    target = "master_tables.json"
+    matches = [p for p in zf.namelist()
+               if p.replace("\\", "/").rstrip("/").split("/")[-1].casefold() == target]
+    if not matches:
+        return
+    if not core or matches != [target]:
+        errors.append(f"{target} must occur once at the core root")
+        return
+    try:
+        content = json.loads(zf.read(target).decode("utf8"), object_pairs_hook=master.unique)
+        if not isinstance(content, dict) or not content:
+            raise ValueError("Expected nonempty object")
+        baseline = master.definitions(master.load(master.BASE))
+        flags = {n: flag for n, flag, _ in baseline.values()}
+        for t, item in content.items():
+            if not master.HASH.fullmatch(t) or t in baseline:
+                raise ValueError("Malformed or baseline physical key")
+            if not isinstance(item, dict) or set(item) != {"table_name", "is_composite_pk"}:
+                raise ValueError(f"Invalid entry for {t}")
+            name, flag = item["table_name"], item["is_composite_pk"]
+            if not isinstance(name, str) or not master.NAME.fullmatch(name):
+                raise ValueError(f"Invalid table_name for {t}")
+            if type(flag) is not bool or flags.setdefault(name, flag) != flag:
+                raise ValueError(f"Invalid or inconsistent is_composite_pk for {t}")
+    except (ValueError, RecursionError, KeyError, zipfile.BadZipFile) as exc:
+        errors.append(f"{target}: {exc}")
+
+
 def _validate_core_contents(
     zf: zipfile.ZipFile,
     manifest: dict[str, Any],
@@ -98,6 +128,7 @@ def _validate_core_contents(
     errors: list[str],
 ) -> None:
     names = set(zf.namelist())
+    _validate_overlay(zf, errors, core=True)
     target_major = int((manifest.get("target_game") or {}).get("unity_major", 6000))
 
     # 1. Embedded eris-pack.json must parse cleanly.
@@ -234,6 +265,7 @@ def _validate_core_contents(
 
 
 def _validate_textures_contents(zf: zipfile.ZipFile, errors: list[str]) -> None:
+    _validate_overlay(zf, errors, core=False)
     for name in sorted(zf.namelist()):
         if name.endswith("/"):
             continue

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 from pathlib import Path
@@ -14,9 +15,10 @@ from eris_compiler.config import (
 )
 from eris_compiler.extractors import (
     extract_const_text_bundle,
-    extract_master_db,
+    extract_master_details,
     load_master_queries,
 )
+from eris_compiler.master_deobfuscator import generate_master_anchors
 from eris_compiler.packager import build_pack
 from eris_compiler.validator import validate_pack
 
@@ -74,6 +76,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     p_master = sub.add_parser("extract-master", help="Extract JP cells from SQLite master_jp.db")
+    refresh = sub.add_parser("refresh-master-anchors", help="Generate hashed MasterDB catalog")
+    refresh.add_argument("--db", type=Path, required=True)
+    refresh.add_argument("--out", type=Path, required=True)
+    refresh.add_argument("--extra-master-queries", type=Path)
+    for command_parser in (p_build, p_master):
+        command_parser.add_argument("--extra-master-anchors", type=Path, help="Supplemental MasterDB anchor catalog")
     p_master.add_argument("--db", required=True, type=Path, help="Path to master_jp.db")
     p_master.add_argument("--out", required=True, type=Path, help="Output dumped_master.json path")
     p_master.add_argument("--extra-queries", type=Path, default=None, help="Optional extra master queries JSON")
@@ -114,6 +122,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             fetch_const_text=args.fetch_const_text,
             truth_version=args.truth_version,
             truth_version_url=args.truth_version_url,
+            extra_master_anchors=args.extra_master_anchors,
             extra_master_queries=args.extra_master_queries,
             story_fallback_mode=args.story_fallback_mode,
             texture_collision_policy=args.texture_collision_policy,
@@ -134,9 +143,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         return 0
 
+    if args.command == "refresh-master-anchors":
+        print(json.dumps(generate_master_anchors(args.db, args.out, args.extra_master_queries)))
+        return 0
+
     if args.command == "extract-master":
         queries, _ = load_master_queries(args.extra_queries)
-        data = extract_master_db(args.db, queries, out_json=args.out)
+        result = extract_master_details(args.db, queries, args.extra_master_anchors, args.out)
+        print(json.dumps(result.diagnostics, sort_keys=True))
+        data = result.dumped_master
         print(f"[OK] Extracted {len(data)} tables -> {args.out}")
         return 0
 

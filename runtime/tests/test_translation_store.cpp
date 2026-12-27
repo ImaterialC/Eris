@@ -143,7 +143,23 @@ int main() {
         const PackManifest pm = contractStore.GetPackManifest();
         assert(pm.loaded && pm.compatible);
         assert(!pm.language.empty());
-        assert(contractStore.MasterEntryCount() > 0);
+        assert(contractStore.MasterEntryCount() == 25);
+        assert(contractStore.TranslateMasterDB("unit_data", "100101", 1, out) && out == "Hiyori");
+        assert(!contractStore.TranslateMasterDB("unit_data", "100101", 2, out));
+        assert(!contractStore.TranslateMasterDB("fixture_pair", "7", 2, out));
+        const auto& overlays = contractStore.GetMasterTableOverlays();
+        assert(overlays.size() == 6);
+        for (const auto* hash : {
+                 "v1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                 "v2_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}) {
+            const auto it = overlays.find(hash);
+            assert(it != overlays.end());
+            assert(it->second.table_name == "fixture_pair");
+            assert(it->second.is_composite_pk);
+            const auto* key = it->second.is_composite_pk ? "7_9" : "7";
+            assert(contractStore.TranslateMasterDB(it->second.table_name, key, 2, out));
+            assert(out == "Pecorine");
+        }
         assert(contractStore.ConstTextCount() > 0);
         assert(contractStore.UIPathEntryCount() > 0);
         assert(contractStore.TranslateUIPath("Any/Path", u8"■ご注意■", out));

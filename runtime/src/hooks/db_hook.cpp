@@ -2,6 +2,7 @@
 
 #include "core/config.h"
 #include "core/logger.h"
+#include "core/text_utils.h"
 #include "core/utf.h"
 #include "data/translation_store.h"
 #include "hook/hook_engine.h"
@@ -11,6 +12,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 namespace eris::hooks::db {
 
@@ -83,22 +86,35 @@ void RebuildTableHashMap() {
     }
 }
 
+bool IsPhysicalHash(const std::string& s) {
+    const auto split = s.find('_');
+    constexpr auto letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if (split == std::string::npos || !split || s.size() - split != 65 ||
+        s.find_first_of(letters) != 0) return false;
+    return s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == split &&
+           s.find_first_not_of("0123456789abcdef", split + 1) == std::string::npos;
+}
+
 void RegisterQueryFromSql(Il2CppObject* queryObj, Il2CppString* sql) {
-    if (!queryObj || !sql || sql->length <= 0) return;
-
-    const std::string sqlStr = api::StringToUtf8(sql);
-    const size_t pos = sqlStr.find("v1_");
-    if (pos == std::string::npos || pos + 67 > sqlStr.size()) return;
-
-    const std::string tableHash = sqlStr.substr(pos, 67);
-    auto it = g_tableHashMap.find(tableHash);
-    if (it == g_tableHashMap.end()) return;
-
-    std::lock_guard<std::mutex> lock(g_queryMutex);
-    QueryState st;
-    st.tableName = it->second.tableName;
-    st.isCompositePK = it->second.isCompositePK;
-    g_activeQueries[queryObj] = std::move(st);
+    if (!queryObj) return;
+    const auto hash = sql && sql->length > 0
+        ? text::ExtractTableNameFromSql(api::StringToUtf8(sql)) : std::string{};
+    bool warn = false;
+    {
+        std::lock_guard<std::mutex> lock(g_queryMutex);
+        auto it = g_tableHashMap.find(hash);
+        if (it != g_tableHashMap.end()) {
+            QueryState state;
+            state.tableName = it->second.tableName;
+            state.isCompositePK = it->second.isCompositePK;
+            g_activeQueries[queryObj] = std::move(state);
+        } else {
+            g_activeQueries.erase(queryObj);
+            static std::unordered_set<std::string> misses;
+            warn = misses.size() < 8 && IsPhysicalHash(hash) && misses.insert(hash).second;
+        }
+    }
+    if (warn) log::Warn("Unmapped MasterDB table %s", hash.c_str());
 }
 
 void Hook_Query_Setup(Il2CppObject* self, Il2CppObject* conn, Il2CppString* sql, const void* method) {
@@ -280,7 +296,7 @@ bool Hook_Connection_Open(Il2CppObject* self, Il2CppString* fileName, Il2CppStri
 
 bool Install() {
     RebuildTableHashMap();
-    log::Info("[DB] Loaded %zu master.mdb v1 table hash mappings.", g_tableHashMap.size());
+    log::Info("[DB] Loaded %zu MasterDB table hash mappings.", g_tableHashMap.size());
 
     p_Query_GetInt = reinterpret_cast<QueryGetIntFn>(
         api::GetMethodAddr("LibNative.Runtime.dll", "Sqlite3Plugin", "Query", "GetInt", 1));

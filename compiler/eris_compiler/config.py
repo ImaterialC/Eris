@@ -74,6 +74,7 @@ class BuildOptions:
     fetch_const_text: bool = False
     truth_version: Optional[str] = None
     truth_version_url: Optional[str] = DEFAULT_TRUTH_VERSION_URL
+    extra_master_anchors: Optional[Path] = None
     extra_master_queries: Optional[Path] = None
     story_fallback_mode: Optional[str] = None
     texture_collision_policy: Optional[str] = None

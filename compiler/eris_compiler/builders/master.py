@@ -18,7 +18,7 @@ class MasterBuildResult:
 
 def build_master(
     dumped_master: dict[str, dict[str, dict[str, str]]],
-    queries: dict[str, Any],
+    resolved_hashes: dict[str, Any],
     baseline_hashes: set[str],
     corpus: ParsedCorpus,
     regex_matcher: RegexMatcher,
@@ -33,11 +33,11 @@ def build_master(
         if not isinstance(rows, dict):
             continue
         tbl_out: dict[str, dict[str, str]] = {}
-        for row_key, cells in rows.items():
+        for row_key, cells in sorted(rows.items()):
             if not isinstance(cells, dict):
                 continue
             row_out: dict[str, str] = {}
-            for col_str, jp_text in cells.items():
+            for col_str, jp_text in sorted(cells.items()):
                 if tbl_name == "unit_data" and str(col_str) == "2":
                     continue
                 if not isinstance(jp_text, str) or not jp_text:
@@ -62,17 +62,8 @@ def build_master(
         encoding="utf-8",
     )
 
-    delta_tables: dict[str, dict[str, Any]] = {}
-    for tbl_name, info in sorted(queries.items()):
-        if not isinstance(info, dict):
-            continue
-        v1_hash = str(info.get("hash", "")).strip()
-        if not v1_hash or v1_hash in baseline_hashes:
-            continue
-        delta_tables[v1_hash] = {
-            "table_name": tbl_name,
-            "is_composite_pk": bool(info.get("is_composite", False)),
-        }
+    delta_tables = {t: resolved_hashes[t] for t in sorted(resolved_hashes)
+                    if t not in baseline_hashes}
 
     if delta_tables:
         (out_dir / "master_tables.json").write_text(

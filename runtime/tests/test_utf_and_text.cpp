@@ -84,6 +84,25 @@ int main() {
     const uint8_t badBytes[] = {'N', 'O', 'T', 'U', 'N', 'I', 'T', 'Y'};
     assert(!text::ParseUnityFsHeaderBytes(badBytes, sizeof(badBytes)).valid);
 
+    // 9. Only a single top-level FROM source can identify a MasterDB table.
+    const std::string table = "v2_" + std::string(64, 'b');
+    const std::string decoy = "v1_" + std::string(64, 'a');
+    assert(text::ExtractTableNameFromSql("sElEcT\nvalid_from\nFrOm\t" + table) == table);
+    assert(text::ExtractTableNameFromSql("SELECT * FROM `main`.`" + table + "` AS t WHERE t.id=?;") == table);
+    assert(text::ExtractTableNameFromSql("SELECT 'it''s FROM " + decoy + "' FROM [" + table + "]") == table);
+    assert(text::ExtractTableNameFromSql("SELECT /* FROM " + decoy + " */ x -- FROM " + decoy +
+                                         "\nFROM \"" + table + "\"") == table);
+    assert(text::ExtractTableNameFromSql("SELECT * FROM \"t_\"\"example\"") == "t_\"example");
+    for (const char* sql : {
+             "SELECT valid_from", "SELECT 'FROM v1_decoy'", "SELECT * FROM",
+             "SELECT * FROM a JOIN b ON a.id=b.id", "SELECT * FROM a,b",
+             "WITH t AS (SELECT * FROM a) SELECT * FROM t",
+             "SELECT * FROM a; SELECT * FROM b", "SELECT * FROM (SELECT * FROM a)",
+             "SELECT * FROM \"a", "SELECT * FROM `a", "SELECT * FROM [a",
+             "SELECT * FROM a WHERE label='oops", "SELECT * FROM a /*"}) {
+        assert(text::ExtractTableNameFromSql(sql).empty());
+    }
+
     std::puts("[PASS] test_utf_and_text");
     return 0;
 }

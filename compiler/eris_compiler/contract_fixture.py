@@ -6,11 +6,13 @@ import shutil
 import sqlite3
 import struct
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
 from eris_compiler.config import BuildOptions, PackProfile
 from eris_compiler.extractors import load_master_queries
+from eris_compiler.master_deobfuscator import generate_master_anchors
 from eris_compiler.packager import build_pack
 from eris_compiler.validator import validate_pack
 
@@ -38,6 +40,7 @@ def _write_mini_master_db(db_path: Path) -> None:
     conn = sqlite3.connect(str(db_path))
     try:
         col_defs = ", ".join(f"`{c}` TEXT" for c in cols)
+        col_defs = col_defs.replace(" TEXT", " INTEGER PRIMARY KEY", 1)
         conn.execute(f"CREATE TABLE `{tbl_hash}` ({col_defs})")
         row = ["0"] * len(cols)
         row[0] = "100101"
@@ -49,6 +52,40 @@ def _write_mini_master_db(db_path: Path) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+# Each pair needs two other equal pairs to establish generation overlap.
+_PAIRS = (
+    ("fixture_pair", "a", "b"),
+    ("fixture_control_a", "c", "d"),
+    ("fixture_control_b", "e", "f"),
+)
+
+
+def _rotated_anchors(db_path: Path) -> Path:
+    seed = db_path.with_name("seed.db")
+    queries = db_path.with_name("fixture_queries.json")
+    anchors = db_path.with_name("fixture_anchors.json")
+    definitions = {}
+    with closing(sqlite3.connect(seed)) as original, closing(sqlite3.connect(db_path)) as target:
+        for i, (name, first, second) in enumerate(_PAIRS):
+            old = "t_" + str(i) * 64
+            definitions[name] = dict(hash=old, is_composite=True,
+                                     query=f"SELECT a,b,label FROM {old}")
+            rows = [(7 + i * 100 + j, 9, "ペコリーヌ") for j in range(8)]
+            for db, t, rotated in ((original, old, False),
+                                   (target, "v1_" + first * 64, False),
+                                   (target, "v2_" + second * 64, True)):
+                columns = "label TEXT,b INTEGER,a INTEGER" if rotated else "a INTEGER,b INTEGER,label TEXT"
+                if db is target and i == 0:
+                    columns += ",unused INTEGER"
+                db.execute(f"CREATE TABLE {t} ({columns}, PRIMARY KEY(a,b))")
+                db.executemany(f"INSERT INTO {t}(a,b,label) VALUES (?,?,?)", rows)
+        original.commit()
+        target.commit()
+    queries.write_text(json.dumps(definitions), encoding="utf8")
+    generate_master_anchors(seed, anchors, queries)
+    return anchors
 
 
 def generate_contract_fixture(out_dir: Path, schema_path: Optional[Path] = None) -> list[str]:
@@ -165,11 +202,28 @@ def generate_contract_fixture(out_dir: Path, schema_path: Optional[Path] = None)
         profile=profile,
         dumps_dir=dumps_dir,
         master_db_path=db_path,
+        extra_master_anchors=_rotated_anchors(db_path),
         version_override="0.0.0+fixture",
         emit_unpacked=unpacked_dir,
     )
-    build_pack(opts, verify_font_objects=False)
-    return validate_pack(pack_out, schema_path=schema_path, require_credits=True, verify_font_objects=False)
+    report = build_pack(opts, verify_font_objects=False)
+    errors = validate_pack(pack_out, schema_path=schema_path, require_credits=True, verify_font_objects=False)
+    counts = report["counts"]
+    if (report["delta_master_tables"], counts["master_tables"], counts["master_entries"]) != (6, 4, 25):
+        errors.append("Expected six physical aliases, four logical tables and 25 translated cells")
+    overlay = unpacked_dir / "translations" / "master_tables.json"
+    if not overlay.is_file():
+        errors.append("Missing MasterDB aliases in contract fixture")
+    else:
+        actual = json.loads(overlay.read_text(encoding="utf8"))
+        required = {
+            prefix + digit * 64: {"table_name": name, "is_composite_pk": True}
+            for name, first, second in _PAIRS
+            for prefix, digit in (("v1_", first), ("v2_", second))
+        }
+        if actual != required:
+            errors.append("Unexpected rotated composite aliases in contract fixture")
+    return errors
 
 
 def main() -> int:
