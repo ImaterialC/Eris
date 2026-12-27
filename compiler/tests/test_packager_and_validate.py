@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from eris_compiler.contract_fixture import generate_contract_fixture
+from eris_compiler.extractors import load_master_queries
 from eris_compiler.validator import validate_pack
 
 
@@ -27,6 +31,62 @@ def test_end_to_end_fixture_build_and_validator(tmp_path: Path) -> None:
         assert "eris-pack.json" in names
         assert "stories/index.json" in names
         assert not any(n.startswith("translations/") for n in names)
+        overlay = json.loads(zf.read("master_tables.json"))
+        assert "master_tables.json" in json.loads(zf.read("pack-checksums.core.json"))
+        for alias in ("v1_" + "a" * 64, "v2_" + "b" * 64):
+            assert overlay[alias] == {"table_name": "fixture_pair", "is_composite_pk": True}
+        master = json.loads(zf.read("master.json"))
+        assert master["fixture_pair"]["7_9"] == {"2": "Pecorine"}
+        assert master["unit_data"] == {"100101": {"1": "Hiyori"}}
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("baseline", "baseline physical key"),
+    ("duplicate", "Duplicate MasterDB JSON key"),
+    ("identifier", "Invalid table_name"),
+    ("boolean", "is_composite_pk"),
+    ("inconsistent", "is_composite_pk"),
+    ("misplaced", "once at the core root"),
+])
+def test_invalid_overlay_with_valid_checksums(tmp_path: Path, case: str, reason: str) -> None:
+    assert generate_contract_fixture(tmp_path) == []
+    pack = tmp_path / "pack"
+    manifest_path = pack / "eris-pack.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    tier = manifest["tiers"]["core"]
+    archive = pack / tier["archive"]
+    with zipfile.ZipFile(archive) as src:
+        files = {name: src.read(name) for name in src.namelist()}
+    name = "master_tables.json"
+    overlay = json.loads(files[name])
+    alias = "v1_" + "a" * 64
+    if case == "baseline":
+        queries, _ = load_master_queries()
+        overlay[queries["unit_data"]["hash"]] = {"table_name": "unit_data", "is_composite_pk": False}
+    elif case == "identifier":
+        overlay[alias]["table_name"] = "bad name"
+    elif case == "boolean":
+        overlay[alias]["is_composite_pk"] = 1
+    elif case == "inconsistent":
+        overlay[alias]["is_composite_pk"] = False
+    elif case == "misplaced":
+        name = "nested/master_tables.json"
+    raw = json.dumps(overlay)
+    if case == "duplicate":
+        raw = raw[:-1] + f', "{alias}": {json.dumps(overlay[alias])}}}'
+    files[name] = raw.encode()
+
+    checksums = json.loads(files[tier["checksums_file"]])
+    checksums[name] = hashlib.sha256(files[name]).hexdigest()
+    files[tier["checksums_file"]] = json.dumps(checksums).encode()
+    with zipfile.ZipFile(archive, "w") as dst:
+        for path, data in files.items():
+            dst.writestr(path, data)
+    tier.update(file_count=len(files), size_bytes=archive.stat().st_size,
+                sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+    manifest_path.write_text(json.dumps(manifest), encoding="utf8")
+    errors = validate_pack(pack, schema_path=SCHEMA_PATH)
+    assert len(errors) == 1 and "master_tables.json" in errors[0] and reason in errors[0], errors
 
 
 def test_validator_rejects_tampered_overflow_and_msprites(tmp_path: Path) -> None:

@@ -28,7 +28,7 @@
 ├── pack-checksums.core.json                         # Per-file SHA-256 map for core tier pruning
 ├── pack-checksums.textures.json                     # Per-file SHA-256 map for textures tier (optional)
 ├── master.json                                      # MasterDB table translations (compact UTF-8 JSON)
-├── master_tables.json                               # Optional delta table hash overlays (only if > baseline)
+├── master_tables.json                               # Optional non-baseline physical table aliases
 ├── const_text.json                                  # ConstText int32 ID translations (compact UTF-8 JSON)
 ├── ui_paths.json                                    # Hierarchy UI path overrides + "*" global fallback
 ├── story.json                                       # Lean single-key story fallback dictionary
@@ -96,12 +96,23 @@ A ZIP archive cannot embed its own SHA-256 hash. Therefore:
   ```json
   { "<table_name>": { "<row_key>": { "<col_idx>": "<translated_text>" } } }
   ```
-  - Composite primary key rows join the first two columns as `"<col0>_<col1>"`.
+  - Row keys use the first client SELECT column or `"<col0>_<col1>"` for composite keys. Column indices refer to that logical projection even if SQLite fields move. The client key can differ from the SQLite primary key.
+  - Store each logical cell once across generations. Suppress a slot if source values conflict. The overlay cannot remap column indices between client projections.
   - **`unit_data` column `"2"`** (Japanese kana sort key) MUST be excluded.
-- **`master_tables.json`** (optional, emitted only when new table hashes exist beyond the 1,000 baseline definitions compiled into `liberis.so`):
+- **`master_tables.json`** maps active physical aliases to logical names. Omit it when all mappings are built into `liberis.so`. Otherwise include one nonempty UTF-8 JSON object at the core ZIP root and list it in `pack-checksums.core.json`. Nested copies, case variants and copies in the textures tier are invalid.
+
   ```json
-  { "v1_<64-hex>": { "table_name": "<logical_name>", "is_composite_pk": false } }
+  {
+    "v1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {"table_name":"fixture_pair","is_composite_pk":true},
+    "v2_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {"table_name":"fixture_pair","is_composite_pk":true}
+  }
   ```
+
+  - Each physical key must fully match `[A-Za-z][A-Za-z0-9]*_[0-9a-f]{64}` and must be absent from the 1,000 baseline definitions. Duplicate JSON keys at any depth are invalid.
+  - Each entry contains exactly `table_name` (full ASCII match `[A-Za-z_][A-Za-z0-9_]*`) and `is_composite_pk` (JSON boolean). The flag must agree across aliases and with any baseline definition of the same logical name.
+  - Both aliases above address the same `fixture_pair` rows. A confirmed alias may have no translated cells. Manifest `counts.master_tables` and `counts.master_entries` count translated logical tables and distinct cells. The external build report counts physical overlay keys in `delta_master_tables` and records resolution evidence in `master_extraction`.
+
+See the [compiler rotation guide](../../compiler/README.md#masterdb-rotation) for `refresh-master-anchors`, `--extra-master-anchors` and diagnostic fields. Catalogs and build reports stay outside the payload.
 
 ### 4.2 `const_text.json`
 - Compact UTF-8 JSON mapping stringified `int32` `eTextId` → translated string:

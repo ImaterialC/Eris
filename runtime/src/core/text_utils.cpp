@@ -5,6 +5,118 @@
 
 namespace eris::text {
 
+std::string ExtractTableNameFromSql(std::string_view sql) {
+    if (sql.find('\0') != std::string_view::npos) return {};
+    enum class Phase { Start, Projection, Source, Qualified, Table, Alias, AfterAlias, Tail, Done };
+    Phase phase = Phase::Start;
+    std::string table;
+    size_t depth = 0;
+    bool projected = false, qualified = false;
+    auto wordChar = [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+               (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 128;
+    };
+    for (size_t i = 0; i < sql.size();) {
+        char c = sql[i++];
+        if (std::isspace(static_cast<unsigned char>(c))) continue;
+        if (c == '-' && i < sql.size() && sql[i] == '-') {
+            while (i < sql.size() && sql[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i < sql.size() && sql[i] == '*') {
+            auto end = sql.find("*/", i + 1);
+            if (end == std::string_view::npos) return {};
+            i = end + 2;
+            continue;
+        }
+        if (phase == Phase::Done) return {};
+        std::string value, keyword;
+        bool identifier = false;
+        if (c == '"' || c == '`' || c == '[' || c == '\'') {
+            const char close = c == '[' ? ']' : c;
+            bool closed = false;
+            while (i < sql.size()) {
+                char ch = sql[i++];
+                if (ch == close) {
+                    if (c != '[' && i < sql.size() && sql[i] == close) ++i;
+                    else { closed = true; break; }
+                }
+                value += ch;
+            }
+            if (!closed) return {};
+            identifier = c != '\'' && !value.empty();
+        } else if (wordChar(c)) {
+            const size_t start = i - 1;
+            while (i < sql.size() && wordChar(sql[i])) ++i;
+            value.assign(sql.substr(start, i - start));
+            identifier = !(c >= '0' && c <= '9') && c != '$';
+            keyword = value;
+            for (char& ch : keyword) {
+                if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+            }
+        }
+        if (phase == Phase::Start) {
+            if (keyword != "SELECT") return {};
+            phase = Phase::Projection;
+            continue;
+        }
+        if (keyword == "SELECT" || keyword == "UNION" || keyword == "INTERSECT" ||
+            keyword == "EXCEPT" || keyword == "JOIN") return {};
+        if (c == ';') {
+            if (depth || (phase != Phase::Table && phase != Phase::AfterAlias &&
+                          phase != Phase::Tail)) return {};
+            phase = Phase::Done;
+            continue;
+        }
+        if (c == '(') {
+            if (phase != Phase::Projection && phase != Phase::Tail) return {};
+            if (phase == Phase::Projection) projected = true;
+            ++depth;
+            continue;
+        }
+        if (c == ')') {
+            if (!depth) return {};
+            --depth;
+            continue;
+        }
+        if (depth) continue;
+        if (phase == Phase::Projection) {
+            if (keyword == "FROM") {
+                if (!projected) return {};
+                phase = Phase::Source;
+            } else projected = true;
+            continue;
+        }
+        if (keyword == "FROM") return {};
+        bool clause = keyword == "WHERE" || keyword == "ORDER" || keyword == "GROUP" ||
+                      keyword == "HAVING" || keyword == "LIMIT" || keyword == "WINDOW";
+        if (phase == Phase::Tail) continue;
+        if (phase == Phase::Table && c == '.') {
+            if (qualified) return {};
+            qualified = true;
+            table.clear();
+            phase = Phase::Qualified;
+            continue;
+        }
+        if (clause && (phase == Phase::Table || phase == Phase::AfterAlias)) {
+            phase = Phase::Tail;
+            continue;
+        }
+        if (!identifier || clause || phase == Phase::AfterAlias) return {};
+        if (keyword == "AS") {
+            if (phase != Phase::Table) return {};
+            phase = Phase::Alias;
+        } else if (phase == Phase::Source || phase == Phase::Qualified) {
+            table = value;
+            phase = Phase::Table;
+        } else {
+            phase = Phase::AfterAlias;
+        }
+    }
+    if (depth || phase == Phase::Alias || phase == Phase::Qualified) return {};
+    return table;
+}
+
 namespace {
 
 bool IsHex6ColorTagAt(std::string_view s, size_t pos) {

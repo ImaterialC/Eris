@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 import logging
 import re
-import sqlite3
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
+from eris_compiler import master_deobfuscator as master
 from eris_compiler.guards import COLLATION_TEXT_IDS, contains_japanese
 
 
@@ -53,18 +53,18 @@ def resolve_github_lfs_media_url(url: str) -> Optional[str]:
 
 
 def load_master_queries(extra_path: Optional[Path] = None) -> tuple[dict[str, Any], set[str]]:
-    queries: dict[str, Any] = json.loads(PACKAGED_MASTER_QUERIES_PATH.read_text(encoding="utf-8"))
-    baseline_hashes: set[str] = {
-        str(info["hash"])
-        for info in queries.values()
-        if isinstance(info, dict) and info.get("hash")
-    }
-    if extra_path is not None and extra_path.is_file():
-        extra: dict[str, Any] = json.loads(extra_path.read_text(encoding="utf-8"))
-        for tbl_name, info in extra.items():
-            if isinstance(info, dict):
-                queries[tbl_name] = info
-    return queries, baseline_hashes
+    queries = master.load(PACKAGED_MASTER_QUERIES_PATH)
+    baseline = set(master.definitions(queries))
+    if extra_path is not None:
+        extras = master.load(extra_path)
+        master.definitions(extras)
+        for name, item in extras.items():
+            if name in queries:
+                queries[name]["_extras"] = [item]
+            else:
+                queries[name] = item
+        master.definitions(queries)
+    return queries, baseline
 
 
 def _download_bytes(url: str, timeout: int) -> bytes:
@@ -102,103 +102,26 @@ def fetch_master_db(url: str, dest: Path, timeout: int = 120) -> Path:
     return dest
 
 
-def extract_master_db(
+def extract_master_details(
     db_path: Path,
     queries: dict[str, Any],
+    extra_anchors: Optional[Path] = None,
     out_json: Optional[Path] = None,
-) -> dict[str, dict[str, dict[str, str]]]:
+) -> master.MasterExtractionResult:
     if not is_sqlite_file(db_path):
-        raise ValueError(
-            f"Master DB '{db_path}' is not a valid SQLite 3 database "
-            "(check if a Git LFS pointer file was downloaded instead of the binary)"
-        )
-
-    conn = sqlite3.connect(str(db_path))
-    try:
-        cur = conn.cursor()
-        existing_tables: set[str] = {
-            str(row[0])
-            for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            if row and row[0]
-        }
-
-        master_dump: dict[str, dict[str, dict[str, str]]] = {}
-        hashed_matches = 0
-        plain_matches = 0
-
-        for tbl_name, info in queries.items():
-            if not isinstance(info, dict):
-                continue
-            query = info.get("query")
-            v1_hash = str(info.get("hash", "")).strip()
-            is_comp = bool(info.get("is_composite", False))
-
-            sql_to_run: Optional[str] = None
-            used_plain = False
-            if query and (not v1_hash or v1_hash in existing_tables):
-                sql_to_run = query
-            elif tbl_name in existing_tables:
-                escaped = tbl_name.replace('"', '""')
-                sql_to_run = f'SELECT * FROM "{escaped}"'
-                used_plain = True
-
-            if not sql_to_run:
-                continue
-
-            try:
-                cur.execute(sql_to_run)
-                rows = cur.fetchall()
-            except sqlite3.Error as exc:
-                logger.debug("Skipping master table %s: %s", tbl_name, exc)
-                continue
-
-            if used_plain:
-                plain_matches += 1
-            else:
-                hashed_matches += 1
-
-            tbl_data: dict[str, dict[str, str]] = {}
-            for row in rows:
-                if not row:
-                    continue
-                col0 = row[0]
-                if col0 is None or (isinstance(col0, int) and col0 <= 0):
-                    continue
-                row_key = f"{col0}_{row[1]}" if is_comp and len(row) > 1 else str(col0)
-                cells: dict[str, str] = {}
-                for idx, val in enumerate(row):
-                    if tbl_name == "unit_data" and idx == 2:
-                        continue
-                    if isinstance(val, str) and contains_japanese(val):
-                        cells[str(idx)] = val
-                if cells:
-                    tbl_data[row_key] = cells
-            if tbl_data:
-                master_dump[tbl_name] = tbl_data
-
-        if plain_matches > 0:
-            logger.warning(
-                "Used plain-table SELECT * fallback for %d table(s); ensure column order matches "
-                "runtime master.db (do not pass subset/reordered derived DBs).",
-                plain_matches,
-            )
-        logger.info(
-            "Extracted %d translatable MasterDB tables (hashed=%d, plain=%d, total_sqlite_tables=%d)",
-            len(master_dump),
-            hashed_matches,
-            plain_matches,
-            len(existing_tables),
-        )
-    finally:
-        conn.close()
-
-    if out_json is not None:
+        raise ValueError(f"Master DB '{db_path}' is not a valid SQLite 3 database (check for LFS pointer)")
+    result = master.extract(db_path, queries, extra_anchors)
+    if out_json:
         out_json.parent.mkdir(parents=True, exist_ok=True)
-        out_json.write_text(
-            json.dumps(master_dump, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
-    return master_dump
+        out_json.write_text(json.dumps(result.dumped_master, ensure_ascii=False, separators=(",", ":")),
+                            encoding="utf8")
+    return result
+
+
+def extract_master_db(
+    db_path: Path, queries: dict[str, Any], out_json: Optional[Path] = None
+) -> dict[str, dict[str, dict[str, str]]]:
+    return extract_master_details(db_path, queries, out_json=out_json).dumped_master
 
 
 def extract_const_text_bundle(
