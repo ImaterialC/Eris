@@ -7,13 +7,18 @@
 #include <vector>
 #include <string.h>
 
-#ifdef _WIN32
 #include "platform.h"
-#endif
 
 namespace Il2CppUtils {
+    struct CachedIl2CppString {
+        Il2CppString* str = nullptr;
+        uintptr_t gcHandle = 0;
+    };
+
+    static constexpr size_t kMaxCacheableStringBytes = 256;
+    static constexpr size_t kMaxStringCacheEntries = 2048;
     static std::mutex g_stringCacheMutex;
-    static std::unordered_map<std::string, Il2CppString*> g_stringCache;
+    static std::unordered_map<std::string, CachedIl2CppString> g_stringCache;
 
     Il2CppClass* GetClass(const char* assemblyName, const char* namespaceName, const char* className) {
         if (!Il2Cpp::il2cpp_domain_get || !Il2Cpp::il2cpp_domain_assembly_open || !Il2Cpp::il2cpp_assembly_get_image || !Il2Cpp::il2cpp_class_from_name) {
@@ -157,14 +162,58 @@ namespace Il2CppUtils {
         return utf8;
     }
 
+    void ClearStringCache() {
+        std::vector<uintptr_t> handlesToFree;
+        {
+            std::lock_guard<std::mutex> lock(g_stringCacheMutex);
+            handlesToFree.reserve(g_stringCache.size());
+            for (const auto& kv : g_stringCache) {
+                if (kv.second.gcHandle != 0) {
+                    handlesToFree.push_back(kv.second.gcHandle);
+                }
+            }
+            g_stringCache.clear();
+        }
+        if (Il2Cpp::il2cpp_gchandle_free) {
+            for (uintptr_t h : handlesToFree) {
+                Il2Cpp::il2cpp_gchandle_free(h);
+            }
+        }
+    }
+
     std::string Il2CppStringToUtf8(Il2CppString* str) {
-        if (!str || str->length <= 0) return "";
-        std::u16string u16((const char16_t*)str->chars, str->length);
+        if (!str || (uintptr_t)str < 0x10000) return "";
+        int32_t len = 0;
+        if (!SafeReadInt32(&str->length, &len) || len <= 0 || len > (1 << 20)) return "";
+        const uint16_t* charsPtr = (const uint16_t*)str->chars;
+        uint16_t probe = 0;
+        if (!SafeReadMemory(&charsPtr[0], &probe)) return "";
+        if (len > 1 && !SafeReadMemory(&charsPtr[len - 1], &probe)) return "";
+        for (int32_t off = 2048; off < len - 1; off += 2048) {
+            if (!SafeReadMemory(&charsPtr[off], &probe)) return "";
+        }
+        std::u16string u16((const char16_t*)charsPtr, (size_t)len);
         return Utf16ToUtf8(u16);
     }
 
     Il2CppString* Utf8ToIl2CppString(const std::string& str) {
         if (!Il2Cpp::il2cpp_string_new_utf16) return nullptr;
+
+        const bool canCache = (str.size() <= kMaxCacheableStringBytes &&
+                               Il2Cpp::il2cpp_gchandle_new != nullptr &&
+                               Il2Cpp::il2cpp_gchandle_free != nullptr);
+        if (canCache) {
+            std::lock_guard<std::mutex> lock(g_stringCacheMutex);
+            auto it = g_stringCache.find(str);
+            if (it != g_stringCache.end() && it->second.str != nullptr) {
+                int32_t checkLen = 0;
+                if (SafeReadInt32(&it->second.str->length, &checkLen) && checkLen >= 0) {
+                    return it->second.str;
+                }
+                g_stringCache.erase(it);
+            }
+        }
+
         if (Il2Cpp::il2cpp_thread_attach && Il2Cpp::il2cpp_domain_get) {
             Il2CppDomain* domain = Il2Cpp::il2cpp_domain_get();
             if (domain) {
@@ -172,11 +221,38 @@ namespace Il2CppUtils {
             }
         }
         std::u16string wstr = Utf8ToUtf16(str);
-#ifdef _WIN32
-        return Il2Cpp::il2cpp_string_new_utf16((const wchar_t*)wstr.c_str(), (int32_t)wstr.length());
-#else
-        return Il2Cpp::il2cpp_string_new_utf16((const uint16_t*)wstr.c_str(), (int32_t)wstr.length());
-#endif
+        Il2CppString* created = Il2Cpp::il2cpp_string_new_utf16((const Il2CppChar*)wstr.c_str(), (int32_t)wstr.length());
+        if (!created || !canCache) return created;
+
+        {
+            std::lock_guard<std::mutex> lock(g_stringCacheMutex);
+            if (g_stringCache.size() >= kMaxStringCacheEntries) {
+                return created;
+            }
+        }
+
+        uintptr_t handle = Il2Cpp::il2cpp_gchandle_new((Il2CppObject*)created, true);
+        if (handle == 0) return created;
+
+        uintptr_t duplicateHandle = 0;
+        Il2CppString* result = created;
+        {
+            std::lock_guard<std::mutex> lock(g_stringCacheMutex);
+            auto existing = g_stringCache.find(str);
+            if (existing != g_stringCache.end() && existing->second.str != nullptr) {
+                duplicateHandle = handle;
+                result = existing->second.str;
+            } else if (g_stringCache.size() >= kMaxStringCacheEntries) {
+                duplicateHandle = handle;
+            } else {
+                g_stringCache.emplace(str, CachedIl2CppString{ created, handle });
+            }
+        }
+
+        if (duplicateHandle != 0) {
+            Il2Cpp::il2cpp_gchandle_free(duplicateHandle);
+        }
+        return result;
     }
 
     bool ContainsJapanese(const std::string& text) {
@@ -196,14 +272,14 @@ namespace Il2CppUtils {
         return false;
     }
 
-    static void SafeTouchPage(uintptr_t page) {
 #ifdef _WIN32
+    static void SafeTouchPage(uintptr_t page) {
         if (!Il2Cpp::il2cpp_class_is_valuetype) return;
         __try {
             Il2Cpp::il2cpp_class_is_valuetype((Il2CppClass*)page);
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
-#endif
     }
+#endif
 
     void UnpackClass(Il2CppClass* klass) {
         if (!klass) return;

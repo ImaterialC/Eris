@@ -6,16 +6,23 @@ This guide details the file hierarchy, JSON formats, asset replacement workflows
 
 ## 📁 Directory & File Hierarchy
 
-All translation dictionaries, custom assets, fonts, logs, and configuration files reside inside the `DaringTact/` directory located next to `dxgi.dll` in your game installation:
+All translation dictionaries, custom assets, fonts, logs, and configuration files reside inside the `DaringTact/` directory.
+
+* **On Windows (DMM PC)**: Located directly inside the game folder (next to `dxgi.dll` and `PrincessConnectReDive.exe`).
+* **On Android**: Located in the game's external media directory (`/sdcard/Android/media/jp.co.cygames.princessconnectredive/DaringTact/`), or managed automatically via [**HachiDroid**](https://github.com/HachiFridge/HachiDroid). See [**ANDROID_GUIDE.md**](ANDROID_GUIDE.md).
+
+> [!TIP]
+> **Subdirectory Flexibility**: For clean organization, files can reside in `DaringTact/translations/` (default structure below) or placed directly inside root `DaringTact/` (e.g. `DaringTact/master.json`, `DaringTact/const_text.json`). The mod loader checks both locations automatically.
 
 ```text
 PrincessConnectReDive/
 ├── dxgi.dll                                # Compiled DaringTact proxy mod
 └── DaringTact/                             # Mod root directory
     ├── config.json                         # Mod configuration file
-    ├── daring_tact.log                     # Runtime diagnostic log
+    ├── daringtact.log                      # Runtime diagnostic log (standardized name)
     │
     ├── translations/                       # Active translation dictionaries & custom assets
+    │   ├── version.json                    # Local OTA patch manifest tracked by OtaUpdater
     │   ├── const_text.json                 # Translated eTextId UI strings & format templates
     │   ├── ui_paths.json                   # Translated UI labels by GameObject hierarchy path
     │   ├── text_settings.json              # Granular font sizing, overflow, spacing, and position offsets
@@ -42,24 +49,28 @@ PrincessConnectReDive/
     │   │   └── storytimeline_<id>.json
     │   └── story.json                      # Optional flat key-value fallback for story strings
     │
-    └── Dumps/                              # Auto-dumped game assets & untranslated strings (created on demand)
+    └── Dumps/                              # Auto-dumped assets & untranslated strings (off by default; enable in TL Debug)
         ├── dumped_const_text.json          # Auto-dumped eTextId strings encountered in-game
         ├── dumped_ui_paths.json            # Auto-dumped prefab/scene UI labels by hierarchy path
         ├── dumped_master.json              # Auto-dumped master.mdb records (nested by table -> row -> col)
         ├── dumped_stories/                 # Auto-dumped story timelines (hierarchical Group/Chapter folders)
         │   └── <Group>/<Chapter>/
         │       └── storytimeline_<id>.json
-        └── dumped_textures/                # Auto-dumped UIAtlas sheets, textures & sprite UV manifests
-            ├── Atlas/                      # Auto-dumped UIAtlas sheets (.png) and UV manifests (.json)
-            │   ├── <AtlasName>.png
-            │   └── <AtlasName>.json
-            └── Texture2D/                  # Auto-dumped standalone textures by category prefix
+        └── dumped_textures/                # Auto-dumped UIAtlas sheets, textures & sprite/bundle manifests
+            ├── Atlas/                      # Auto-dumped UIAtlas sheets (.png), UV manifests (.json) & .bundle_meta.json
+            │   └── <AtlasName>/
+            │       ├── <AtlasName>.png
+            │       ├── <AtlasName>.json
+            │       └── <AtlasName>.bundle_meta.json
+            └── Texture2D/                  # Auto-dumped standalone textures & optional .bundle_meta.json
                 ├── banner/                 # Event & quest banners (.png)
                 ├── comic/                  # 4-koma comics (.png)
                 ├── logo/                   # Clan battle & mode logos (.png)
                 ├── icon/                   # Item & character icons (.png)
                 └── misc/                   # Miscellaneous standalone graphics (.png)
 ```
+
+> **Strict JSON Validation & Quarantine (`StrictJsonValidator`)**: All JSON files (`config.json`, translation dictionaries, atlas sprite manifests, `.bundle_meta.json`, and `version.json`) are validated strictly on load (UTF-8 BOM tolerated, max depth `128`). Malformed or corrupted files are logged under `[JsonLinter]` in `daringtact.log`, quarantined on disk with a `.corrupt` extension, and safely skipped (or regenerated cleanly for `config.json`).
 
 ---
 
@@ -74,6 +85,7 @@ Stories and dialogue in Princess Connect! Re:Dive are executed as sequential com
 
 #### How It Works
 * **Pre-Translation & Instant Full Timeline Dumping**: Hooks `StoryManager::StartStory` and `TutorialStoryManager::StartStory`. Dumps all speaker names, dialogue blocks, and interactive branch choices to `DaringTact/Dumps/dumped_stories/<Group>/<Chapter>/storytimeline_<id>.json` (e.g. `10/1001/storytimeline_100101.json`). Both flat and nested folder structures are recursively supported in `translations/stories/`.
+* **Tutorial Story Engine & Memory Isolation**: `TutorialStoryManager` differs in memory layout from `StoryManager` (`+0x198` contains `commandTimeScaleButton` instead of `StoryScene`). DaringTact isolates tutorial story managers to prevent `SIGSEGV` crashes, dynamically parses the tutorial story ID from audio cue commands (`cmd.number == 12` `vo_adv_<storyId>_`) in `storyCommandList` (falling back to `113` for the unvoiced Kokkoro tutorial), and pre-translates multi-`PRINT` dialogue pages before script execution begins.
 * **Paragraph Merging & Redistribution**: Continuation `PRINT` commands (`cmd.number == 6`) within the same dialogue page are automatically merged into single paragraphs for translation and redistributed across commands during playback.
 * **Native Player Name Placeholder (`{0}`)**: Preserves the native `{0}` placeholder in dumped files. The game automatically replaces `{0}` with the player's name (`UserData.UserName`) at runtime (legacy `{playername}` tags are automatically converted to `{0}`).
 * **Backlog (`StoryLogContainer`) Support**: Rebuilds the in-game dialogue and voice backlog so translated speaker names, dialogues, and choices are displayed correctly.
@@ -99,6 +111,8 @@ Create or edit `translations/stories/storytimeline_<id>.json`:
     {
       "name": "キャル",
       "text": "ちょっと、あんた何言ってるのよ！",
+      "orig_name": "キャル",
+      "orig_text": "ちょっと、あんた何言ってるのよ！",
       "trans_name": "Karyl",
       "trans_text": "Hold on, what are you even saying?!"
     }
@@ -108,6 +122,7 @@ Create or edit `translations/stories/storytimeline_<id>.json`:
 
 * **`trans_name`**: The localized character name.
 * **`trans_text`**: The localized dialogue line. Can contain `\n` for line breaks and `{0}` for the player name.
+* **`orig_name` / `orig_text`** *(Optional)*: The source Japanese character name and dialogue line. Used as secondary fallback when `name` or `text` already contains translated English (e.g. extracted bundles).
 * **`choice_data_list`**: Array of localized choice options presented during interactive dialogue prompts.
 
 ---
@@ -150,7 +165,7 @@ Princess Connect! stores game data (character profiles, skill descriptions, equi
   - **`translations/master/<table_name>.json` (Modular Overlay)**: Optional per-table files (`{ "<row_key>": { "<col_idx>": "text" } }`) overlaid on top of `master.json`. This provides full backwards compatibility with earlier translations and allows translators to work on modular files without touching the main dictionary.
 * **De-Obfuscated Queries**: Intercepts `LibNative.Runtime.dll` SQLite queries and maps hashed query statements to human-readable table names (`unit_data`, `skill_data`, `unit_profile`, etc.).
 * **Cross-Table Character Name (`unit_name`) Fallback**: Translating a character's name in `unit_data` (column `1`) automatically propagates to `unit_profile`, `unlock_unit_condition`, `unit_background`, and `story_data` (including Gacha Character Detail popups).
-* **Live In-Memory Hot-Reloading**: Intercepts `ObscuredString::op_Implicit` so clicking **"Reload Translations from Disk"** in the `F1` menu immediately updates cached character profiles, comments, and skills without restarting the game.
+* **Live In-Memory Hot-Reloading**: Intercepts `ObscuredString::op_Implicit` so clicking **"Reload Translations from Disk"** in the in-game menu (`F1` / `DT` badge) immediately updates cached character profiles, comments, and skills without restarting the game.
 * **Unified Auto-Purging Dump**: Encountered database records are dumped into `DaringTact/Dumps/dumped_master.json`. As soon as a row and column are translated in either `master.json` or `translations/master/<table_name>.json`, that key is automatically purged from `dumped_master.json`. Legacy per-table dump files (`dumped_master/*.json`) are also read seamlessly on load to ensure no prior dumps are lost.
 
 #### File Format & Examples
@@ -207,6 +222,7 @@ Used for static UI labels embedded directly in Unity scene prefabs that do not u
   - `Path + ""` (empty string key): Matches all labels under that path regardless of text.
   - `"*"` (global path): Universal text fallback.
 * **Dynamic String Filtering**: Strings originating from `const_text.json`, `master.mdb`, or active story timelines are filtered out so `DaringTact/Dumps/dumped_ui_paths.json` only contains genuine static prefab labels.
+* **In-Game Path Inspection (`Label Inspector` & `Text Debugger`)**: Enable **Enable translation debug settings** in **Status & Info** (Windows) or **Diagnostics** (Android) to inspect live active `UILabel` hierarchy paths (`Scan Active UI Paths`) and trace which dictionary matched or missed each rendered string.
 
 #### File Format & Example
 In `translations/ui_paths.json`:
@@ -240,14 +256,16 @@ Replaces in-game textures, event banners, campaign graphics, gacha splashes, com
 
 #### How It Works
 * **Separated Texture & Atlas Folders**:
-  - `translations/textures/Atlas/`: Put custom atlas sprite sheets (`<AtlasName>.png`) and coordinate override files (`<AtlasName>.json`) here.
+  - `translations/textures/Atlas/`: Put custom atlas sprite sheets (`<AtlasName>.png`), sprite coordinate override files (`<AtlasName>.json`), and optional `.bundle_meta.json` manifests here.
   - `translations/textures/Texture2D/`: Put custom standalone textures (`<TextureName>.png`) here (subdirectories such as `banner/`, `comic/`, `logo/` are recursively supported).
   - `translations/textures/` (root): Legacy flat folder is also scanned as a fallback.
+* **Unified Bundle Stem & Additive Atlas Matching**: Normalizes atlas/bundle stems across Windows and Android (and maps `*_Additive` alpha-split atlases to their base `a/atlasngui_<base>.unity3d` bundle) so custom sheets match consistently across both platforms.
+* **`.bundle_meta.json` & Guard 2 CRC Check**: Dumped textures/atlases record `.bundle_meta.json` (`bundle_name`, `bundle_stem`, `crc`, `crc_hex`, `manifest_hash`), allowing asset replacement and dumper guards to check `Live CRC` / `Manifest CRC` metadata cleanly. All `.json` sprite and bundle metadata files are validated by `StrictJsonValidator` (malformed files are logged under `[JsonLinter]` and renamed to `.corrupt`).
 * **On-Demand Directory Creation**: Folders are created only when files are actively written, preventing empty folder clutter.
 * **Texture & Atlas Interception**: Hooks `UISprite::set_atlas`, `UITexture::set_mainTexture`, and `Material::set_mainTexture`. Replaces textures on the fly.
 * **Asset Lifecycle Protection**: Dynamically instantiated textures are marked `HideFlags.HideAndDontSave` and `DontDestroyOnLoad` so Unity's garbage collector (`Resources.UnloadUnusedAssets`) never unloads them during scene transitions.
 * **Atlas UV & Border Remapping (`<AtlasName>.json`)**: Localized text often differs in size or aspect ratio from the Japanese original. An accompanying `<AtlasName>.json` allows pixel-accurate remapping of sprite bounding boxes, 9-slice borders, and padding.
-* **GPU Blit Auto-Dumper**: Enabling **"Dump Textures & Atlases to Disk"** dumps in-game textures (including non-readable compressed textures via GPU blit) to `DaringTact/Dumps/dumped_textures/Atlas/` and `dumped_textures/Texture2D/<category>/` (categorized into `banner/`, `comic/`, `logo/`, `icon/`, `still/`, etc.). Already-translated files are automatically skipped.
+* **GPU Blit Auto-Dumper**: Disabled by default (`dump_textures: false`). Enabling **"Dump Textures & Atlases to Disk"** (under the gated **Translation Debug** / **TL Debug** tab) dumps encountered textures (including non-readable compressed textures via GPU blit) to `DaringTact/Dumps/dumped_textures/Atlas/` and `dumped_textures/Texture2D/<category>/` (categorized into `banner/`, `comic/`, `logo/`, `icon/`, `still/`, etc.). Already-translated files are automatically skipped.
 
 #### File Format & Example
 To override an atlas named `AtlasTitle`, provide:
@@ -437,10 +455,10 @@ To render custom typography, custom fonts **must** be packaged into a Unity Asse
      }
    }
    ```
-4. Press **`F1`** in-game and ensure **"Enable Custom Font"** is checked, or click **"Reload Translations from Disk"**.
+4. Open the in-game menu (`F1` / `DT` badge), enable **"Enable translation debug settings"** under **Status & Info** (Windows) or **Diagnostics** (Android), ensure **"Custom Font Replacement"** (`enable_custom_font`) is checked under **Translation Debug** / **TL Debug**, and click **"Reload Translations from Disk"** in **Translations**.
 
-### Typewriter Effect & NGUI Synchronization
-Priconne UI components (`Elements.CustomUILabel`) use both the TrueType font pipeline and NGUI's `UIFont` bitmap pipeline. DaringTact synchronizes both pipelines simultaneously without nullifying `mFont`, guaranteeing smooth typewriter effects in story scenes with zero flickering or disappearing text.
+### Typewriter Effect, NGUI Synchronization & Atlas-Repack Safety
+Priconne UI components (`Elements.CustomUILabel`) use both the TrueType font pipeline and NGUI's `UIFont` bitmap pipeline. DaringTact synchronizes both pipelines simultaneously without nullifying `mFont`, guaranteeing smooth typewriter effects in story scenes with zero flickering or disappearing text. For untranslated Japanese text, mixed JP/Latin strings, and active font-atlas rebuilds, DaringTact preserves the label's original Unity `Font` so shared dynamic-font glyph UVs stay intact across frames.
 
 ---
 
@@ -454,7 +472,7 @@ English translations often occupy different horizontal and vertical space than c
 {
   "global": {
     "font_size_scale": 1.0,
-    "overflow": "ShrinkContent"
+    "overflow": ""
   },
   "story_dialogue": {
     "font_size_scale": 0.95,
@@ -499,6 +517,9 @@ English translations often occupy different horizontal and vertical space than c
 | `ellipsis` | `bool` | Enables or disables truncation ellipsis (`...`). |
 
 ### Key Features:
-* **Universal Latin Text Detection**: Labels containing Latin script (`hasLatin == true`) automatically receive global scale settings (e.g. `font_size_scale: 0.85`) across menus, gacha screens, and character profiles alike.
+* **Native Overflow Preservation**: Leaving `"overflow": ""` in `"global"` preserves each label's native NGUI overflow setting (`ResizeFreely`, `ResizeHeight`, `ClampContent`). Avoid forcing `ShrinkContent` globally, as labels configured with `ResizeFreely` have small default dimensions and will shrink to 1px. Optional **Auto-Shrink Single-Line Labels** (`auto_shrink_single_line`, enabled by default) safely shrinks overflowing single-line translated labels inside fixed containers.
+* **Multi-Line Button Relaxation**: When an English translation contains `\n` (e.g. `"Data\nLink"` or `"Back to\nTitle"`), DaringTact automatically relaxes `mMaxLineCount` from 1 to 0 if the button height supports two lines, rendering readable text without manual per-path overrides.
+* **Whitespace & Blank Text Defense**: Hooks reject empty or whitespace-only translation strings across all UI text hooks, guaranteeing that blank values never overwrite valid Japanese text.
+* **Universal Latin Text Detection & Global Font Scale**: Labels displaying translated Latin text (`hasLatin == true`) automatically receive `text_settings.json` scaling as well as the global UI font scale setting (`global_font_scale_pct`: `60%–150%` in `config.json`, `70%–130%` slider under **Translation Debug** / **TL Debug**).
 * **Zero-Drift Preservation**: The pristine original Japanese layout properties and local positions are captured once on encounter. Disabling translations or removing rules restores original dimensions with 100% precision.
-* **Live Main-Thread Hot-Reloading**: Clicking **"Reload Translations from Disk"** in the `F1` menu immediately recalculates on-screen geometry without having to reopen dialogs or menus.
+* **Live Main-Thread Hot-Reloading**: Clicking **"Reload Translations from Disk"** in the in-game menu (`Translations` tab) immediately recalculates on-screen geometry without having to reopen dialogs or menus.

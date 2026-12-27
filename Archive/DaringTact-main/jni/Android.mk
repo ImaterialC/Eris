@@ -12,12 +12,16 @@ include $(CLEAR_VARS)
 LOCAL_MODULE := daringtact
 
 LOCAL_C_INCLUDES := \
+    $(LOCAL_PATH)/include \
     $(LOCAL_PATH)/src \
+    $(LOCAL_PATH)/src/plugin \
     $(LOCAL_PATH)/src/hook \
     $(LOCAL_PATH)/src/hook/dobby/include \
     $(LOCAL_PATH)/src/il2cpp \
     $(LOCAL_PATH)/src/hooks \
-    $(LOCAL_PATH)/src/translation
+    $(LOCAL_PATH)/src/translation \
+    $(LOCAL_PATH)/src/gui \
+    $(LOCAL_PATH)/src/updater
 
 LOCAL_SRC_FILES := \
     src/main.cpp \
@@ -35,11 +39,14 @@ LOCAL_SRC_FILES := \
     src/translation/texture_mgr.cpp \
     src/translation/font_mgr.cpp \
     src/translation/text_setting_mgr.cpp \
-    src/translation/bundle_mgr.cpp
+    src/translation/bundle_mgr.cpp \
+    src/gui/android_gui.cpp \
+    src/plugin/plugin_mgr.cpp \
+    src/updater/ota_updater.cpp
 
 LOCAL_CPPFLAGS := -std=c++17 -Wall -Wextra -Wno-unused-parameter -fvisibility=hidden
 LOCAL_LDFLAGS += -Wl,-z,max-page-size=16384
 LOCAL_STATIC_LIBRARIES := dobby
-LOCAL_LDLIBS := -llog -ldl -lz
+LOCAL_LDLIBS := -llog -ldl -lz -landroid
 
 include $(BUILD_SHARED_LIBRARY)

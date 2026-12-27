@@ -15,6 +15,7 @@ namespace Il2CppUtils {
     std::u16string Utf8ToUtf16(const std::string& utf8);
     std::string Utf16ToUtf8(const std::u16string& utf16);
     Il2CppString* Utf8ToIl2CppString(const std::string& str);
+    void ClearStringCache();
 
     bool ContainsJapanese(const std::string& text);
     void UnpackAll();

@@ -12,7 +12,14 @@ if not defined NDK_PATH if defined ANDROID_NDK_HOME set "NDK_PATH=%ANDROID_NDK_H
 if not defined NDK_PATH if defined NDK_ROOT set "NDK_PATH=%NDK_ROOT%"
 
 if not defined NDK_PATH (
-    if exist "%LOCALAPPDATA%\Android\Sdk\ndk" (
+    if defined ANDROID_HOME (
+        if exist "%ANDROID_HOME%\ndk" (
+            for /d %%d in ("%ANDROID_HOME%\ndk\*") do (
+                if exist "%%d\ndk-build.cmd" set "NDK_PATH=%%d"
+            )
+        )
+    )
+    if not defined NDK_PATH if exist "%LOCALAPPDATA%\Android\Sdk\ndk" (
         for /d %%d in ("%LOCALAPPDATA%\Android\Sdk\ndk\*") do (
             if exist "%%d\ndk-build.cmd" set "NDK_PATH=%%d"
         )
@@ -47,7 +54,7 @@ if not defined NDK_PATH (
 )
 
 echo [DaringTact] Found Android NDK at: %NDK_PATH%
-echo [DaringTact] Building libdaringtact.so (arm64-v8a, x86_64)...
+echo [DaringTact] Building libdaringtact.so (arm64-v8a)...
 
 pushd "%~dp0"
 call "%NDK_PATH%\ndk-build.cmd" -B NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni\Android.mk NDK_APPLICATION_MK=jni\Application.mk
@@ -64,5 +71,4 @@ echo ========================================================
 echo  BUILD SUCCESSFUL!
 echo  Compiled libraries:
 echo    - %~dp0libs\arm64-v8a\libdaringtact.so (Real devices)
-echo    - %~dp0libs\x86_64\libdaringtact.so    (Emulators)
 echo ========================================================

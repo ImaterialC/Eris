@@ -1,9 +1,13 @@
 #include "config.h"
+#include "json_utils.h"
+#include "logger.h"
 #include <fstream>
 #include <sstream>
 #include <iostream>
 #include <algorithm>
 #include <filesystem>
+#include <mutex>
+#include <cstdio>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -14,14 +18,35 @@
 
 namespace Config {
     ModConfig Current;
+    static std::recursive_mutex g_configMutex;
     static std::string g_modDir;
     static std::string g_dumpsDir;
+    static std::vector<std::string> g_pendingLogs;
+
+    static void RecordConfigWarning(const std::string& msg) {
+        g_pendingLogs.push_back(msg);
+        Log("%s", msg.c_str());
+    }
+
+    void FlushPendingLogs() {
+        std::vector<std::string> pending;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_configMutex);
+            pending.swap(g_pendingLogs);
+        }
+        for (const auto& msg : pending) {
+            Log("%s", msg.c_str());
+        }
+    }
 
     void SetModDirectory(const std::string& path) {
+        std::lock_guard<std::recursive_mutex> lock(g_configMutex);
         g_modDir = path;
+        g_dumpsDir.clear();
     }
 
     std::string GetModDirectory() {
+        std::lock_guard<std::recursive_mutex> lock(g_configMutex);
         if (!g_modDir.empty()) return g_modDir;
 
 #ifdef _WIN32
@@ -82,6 +107,7 @@ namespace Config {
     }
 
     std::string GetDumpsDirectory() {
+        std::lock_guard<std::recursive_mutex> lock(g_configMutex);
         if (!g_dumpsDir.empty()) return g_dumpsDir;
 
         std::string modDir = GetModDirectory();
@@ -114,36 +140,22 @@ namespace Config {
         return g_dumpsDir;
     }
 
-    static std::string ExtractValue(const std::string& content, const std::string& key) {
-        size_t pos = content.find("\"" + key + "\"");
-        if (pos == std::string::npos) return "";
-
-        size_t colon = content.find(':', pos);
-        if (colon == std::string::npos) return "";
-
-        size_t start = content.find_first_not_of(" \t\r\n", colon + 1);
-        if (start == std::string::npos) return "";
-
-        size_t end;
-        if (content[start] == '"') {
-            start++;
-            end = content.find('"', start);
-        } else {
-            end = content.find_first_of(",}\r\n", start);
-        }
-
-        if (end == std::string::npos) return "";
-        return content.substr(start, end - start);
-    }
-
     bool Load() {
+        std::lock_guard<std::recursive_mutex> lock(g_configMutex);
 #ifdef _WIN32
         std::string configPath = GetModDirectory() + "\\config.json";
 #else
         std::string configPath = GetModDirectory() + "/config.json";
 #endif
-        std::ifstream file(configPath);
-        if (!file.is_open()) {
+        std::string content;
+        std::string err;
+        JsonUtils::LoadStatus st = JsonUtils::LoadValidatedJsonFile(configPath, content, &err, '{');
+        if (st == JsonUtils::LoadStatus::Invalid) {
+            RecordConfigWarning("[JsonLinter] Rejected malformed JSON '" + configPath + "': " + err + " -> regenerating defaults.");
+            Save();
+            return false;
+        }
+        if (st == JsonUtils::LoadStatus::NotFound) {
 #ifdef _WIN32
             char path[MAX_PATH];
             GetModuleFileNameA(nullptr, path, MAX_PATH);
@@ -152,8 +164,13 @@ namespace Config {
             std::string rootDir = (lastSlash != std::string::npos) ? s.substr(0, lastSlash) : ".";
             std::string legacyPath = rootDir + "\\config.json";
 
-            file.open(legacyPath);
-            if (!file.is_open()) {
+            st = JsonUtils::LoadValidatedJsonFile(legacyPath, content, &err, '{');
+            if (st == JsonUtils::LoadStatus::Invalid) {
+                RecordConfigWarning("[JsonLinter] Rejected malformed JSON '" + legacyPath + "': " + err + " -> regenerating defaults.");
+                Save();
+                return false;
+            }
+            if (st != JsonUtils::LoadStatus::Ok) {
                 Save();
                 return false;
             }
@@ -163,18 +180,14 @@ namespace Config {
 #endif
         }
 
-        std::stringstream ss;
-        ss << file.rdbuf();
-        std::string content = ss.str();
-
         std::string v;
-        v = ExtractValue(content, "fps_unlock");
+        v = JsonUtils::ExtractRawField(content, "fps_unlock");
         if (!v.empty()) Current.fps_unlock = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "target_fps");
+        v = JsonUtils::ExtractRawField(content, "target_fps");
         if (!v.empty()) {
             try {
-                Current.target_fps = std::clamp(std::stoi(v), 30, 60);
+                Current.target_fps = std::clamp(std::stoi(v), 30, 120);
             } catch (...) {
                 Current.target_fps = 60;
             }
@@ -182,79 +195,133 @@ namespace Config {
             Current.target_fps = 60;
         }
 
-        v = ExtractValue(content, "vsync");
+        v = JsonUtils::ExtractRawField(content, "vsync");
         if (!v.empty()) Current.vsync = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "enable_ui_translation");
+        v = JsonUtils::ExtractRawField(content, "enable_ui_translation");
         if (!v.empty()) Current.enable_ui_translation = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "enable_master_translation");
+        v = JsonUtils::ExtractRawField(content, "enable_master_translation");
         if (!v.empty()) Current.enable_master_translation = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "enable_story_translation");
+        v = JsonUtils::ExtractRawField(content, "enable_story_translation");
         if (!v.empty()) Current.enable_story_translation = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "enable_texture_replacement");
+        v = JsonUtils::ExtractRawField(content, "enable_texture_replacement");
         if (!v.empty()) Current.enable_texture_replacement = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "enable_custom_font");
+        v = JsonUtils::ExtractRawField(content, "enable_custom_font");
         if (!v.empty()) Current.enable_custom_font = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "enable_text_settings");
+        v = JsonUtils::ExtractRawField(content, "enable_text_settings");
         if (!v.empty()) Current.enable_text_settings = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "enable_bundle_redirection");
+        v = JsonUtils::ExtractRawField(content, "auto_shrink_single_line");
+        if (!v.empty()) Current.auto_shrink_single_line = (v == "true" || v == "1");
+
+        v = JsonUtils::ExtractRawField(content, "global_font_scale_pct");
+        if (!v.empty()) {
+            try {
+                Current.global_font_scale_pct = std::clamp(std::stoi(v), 60, 150);
+            } catch (...) {
+                Current.global_font_scale_pct = 100;
+            }
+        }
+
+        v = JsonUtils::ExtractRawField(content, "enable_bundle_redirection");
         if (!v.empty()) Current.enable_bundle_redirection = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "dump_missing_strings");
+        v = JsonUtils::ExtractRawField(content, "dump_missing_strings");
         if (!v.empty()) Current.dump_missing_strings = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "dump_textures");
+        v = JsonUtils::ExtractRawField(content, "dump_textures");
         if (!v.empty()) Current.dump_textures = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "allow_window_resize");
+        v = JsonUtils::ExtractRawField(content, "enable_translation_debug");
+        if (!v.empty()) Current.enable_translation_debug = (v == "true" || v == "1");
+
+        v = JsonUtils::ExtractRawField(content, "allow_window_resize");
         if (!v.empty()) Current.allow_window_resize = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "lock_aspect_ratio");
+        v = JsonUtils::ExtractRawField(content, "lock_aspect_ratio");
         if (!v.empty()) Current.lock_aspect_ratio = (v == "true" || v == "1");
 
-        v = ExtractValue(content, "menu_hotkey");
-        if (!v.empty()) Current.menu_hotkey = std::stoi(v);
+        v = JsonUtils::ExtractRawField(content, "enable_corner_gesture");
+        if (!v.empty()) Current.enable_corner_gesture = (v == "true" || v == "1");
+        else Current.enable_corner_gesture = false;
+
+        v = JsonUtils::ExtractRawField(content, "show_floating_badge");
+        if (!v.empty()) Current.show_floating_badge = (v == "true" || v == "1");
+        else Current.show_floating_badge = true;
+
+        v = JsonUtils::ExtractRawField(content, "menu_hotkey");
+        if (!v.empty()) {
+            try {
+                int hk = std::stoi(v);
+                Current.menu_hotkey = (hk > 0 && hk < 256) ? hk : 0x70;
+            } catch (...) {
+                Current.menu_hotkey = 0x70;
+            }
+        }
 
         return true;
     }
 
     bool Save() {
-        Current.target_fps = std::clamp(Current.target_fps, 30, 60);
+        std::lock_guard<std::recursive_mutex> lock(g_configMutex);
+        Current.target_fps = std::clamp(Current.target_fps.load(), 30, 120);
+        Current.global_font_scale_pct = std::clamp(Current.global_font_scale_pct.load(), 60, 150);
 #ifdef _WIN32
         std::string configPath = GetModDirectory() + "\\config.json";
+        std::string tempPath = configPath + ".tmp";
 #else
         std::string configPath = GetModDirectory() + "/config.json";
+        std::string tempPath = configPath + ".tmp";
 #endif
-        
+
         std::error_code ec;
         std::filesystem::create_directories(GetModDirectory(), ec);
 
-        std::ofstream file(configPath);
-        if (!file.is_open()) return false;
+        {
+            std::ofstream file(tempPath);
+            if (!file.is_open()) return false;
 
-        file << "{\n";
-        file << "  \"fps_unlock\": " << (Current.fps_unlock ? "true" : "false") << ",\n";
-        file << "  \"target_fps\": " << Current.target_fps << ",\n";
-        file << "  \"vsync\": " << (Current.vsync ? "true" : "false") << ",\n";
-        file << "  \"enable_ui_translation\": " << (Current.enable_ui_translation ? "true" : "false") << ",\n";
-        file << "  \"enable_master_translation\": " << (Current.enable_master_translation ? "true" : "false") << ",\n";
-        file << "  \"enable_story_translation\": " << (Current.enable_story_translation ? "true" : "false") << ",\n";
-        file << "  \"enable_texture_replacement\": " << (Current.enable_texture_replacement ? "true" : "false") << ",\n";
-        file << "  \"enable_custom_font\": " << (Current.enable_custom_font ? "true" : "false") << ",\n";
-        file << "  \"enable_text_settings\": " << (Current.enable_text_settings ? "true" : "false") << ",\n";
-        file << "  \"enable_bundle_redirection\": " << (Current.enable_bundle_redirection ? "true" : "false") << ",\n";
-        file << "  \"dump_missing_strings\": " << (Current.dump_missing_strings ? "true" : "false") << ",\n";
-        file << "  \"dump_textures\": " << (Current.dump_textures ? "true" : "false") << ",\n";
-        file << "  \"allow_window_resize\": " << (Current.allow_window_resize ? "true" : "false") << ",\n";
-        file << "  \"lock_aspect_ratio\": " << (Current.lock_aspect_ratio ? "true" : "false") << ",\n";
-        file << "  \"menu_hotkey\": " << Current.menu_hotkey << "\n";
-        file << "}\n";
+            file << "{\n";
+            file << "  \"fps_unlock\": " << (Current.fps_unlock.load() ? "true" : "false") << ",\n";
+            file << "  \"target_fps\": " << Current.target_fps.load() << ",\n";
+            file << "  \"vsync\": " << (Current.vsync.load() ? "true" : "false") << ",\n";
+            file << "  \"enable_ui_translation\": " << (Current.enable_ui_translation.load() ? "true" : "false") << ",\n";
+            file << "  \"enable_master_translation\": " << (Current.enable_master_translation.load() ? "true" : "false") << ",\n";
+            file << "  \"enable_story_translation\": " << (Current.enable_story_translation.load() ? "true" : "false") << ",\n";
+            file << "  \"enable_texture_replacement\": " << (Current.enable_texture_replacement.load() ? "true" : "false") << ",\n";
+            file << "  \"enable_custom_font\": " << (Current.enable_custom_font.load() ? "true" : "false") << ",\n";
+            file << "  \"enable_text_settings\": " << (Current.enable_text_settings.load() ? "true" : "false") << ",\n";
+            file << "  \"auto_shrink_single_line\": " << (Current.auto_shrink_single_line.load() ? "true" : "false") << ",\n";
+            file << "  \"global_font_scale_pct\": " << Current.global_font_scale_pct.load() << ",\n";
+            file << "  \"enable_bundle_redirection\": " << (Current.enable_bundle_redirection.load() ? "true" : "false") << ",\n";
+            file << "  \"dump_missing_strings\": " << (Current.dump_missing_strings.load() ? "true" : "false") << ",\n";
+            file << "  \"dump_textures\": " << (Current.dump_textures.load() ? "true" : "false") << ",\n";
+            file << "  \"enable_translation_debug\": " << (Current.enable_translation_debug.load() ? "true" : "false") << ",\n";
+            file << "  \"allow_window_resize\": " << (Current.allow_window_resize.load() ? "true" : "false") << ",\n";
+            file << "  \"lock_aspect_ratio\": " << (Current.lock_aspect_ratio.load() ? "true" : "false") << ",\n";
+            file << "  \"enable_corner_gesture\": " << (Current.enable_corner_gesture.load() ? "true" : "false") << ",\n";
+            file << "  \"show_floating_badge\": " << (Current.show_floating_badge.load() ? "true" : "false") << ",\n";
+            file << "  \"menu_hotkey\": " << Current.menu_hotkey.load() << "\n";
+            file << "}\n";
+            file.flush();
+            if (!file.good()) {
+                std::filesystem::remove(tempPath, ec);
+                return false;
+            }
+        }
+
+        std::filesystem::rename(tempPath, configPath, ec);
+        if (ec) {
+            if (rename(tempPath.c_str(), configPath.c_str()) != 0) {
+                std::filesystem::remove(tempPath, ec);
+                return false;
+            }
+        }
 
         return true;
     }

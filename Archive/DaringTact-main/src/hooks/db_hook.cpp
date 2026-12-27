@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
-#include <shared_mutex>
+#include <atomic>
 #include <mutex>
 
 namespace DBHook {
@@ -53,7 +53,7 @@ namespace DBHook {
 
     // Live hot-reload support: maps cached ObscuredString* instances back to their (tableName, rowKey, colIdx)
     static std::unordered_map<void*, MasterCellOrigin> s_obscuredCells;
-    static std::shared_mutex s_obscuredCellsMutex;
+    static std::mutex s_obscuredCellsMutex;
     static thread_local std::vector<PendingMasterCell> t_pendingRowCells;
     static thread_local int t_inObscuredFromStr = 0;
 
@@ -98,29 +98,44 @@ namespace DBHook {
     static ObscuredStringToStrFn o_ObscuredString_ToString = nullptr;
     static ObscuredStringToStrFn o_ObscuredString_InternalDecrypt = nullptr;
 
-    static void* SafeReadHiddenValue(void* obsPtr) {
-        if (!obsPtr) return nullptr;
-        __try {
-            return *(void**)((uintptr_t)obsPtr + 0x18);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return nullptr;
-        }
+    static inline void* ReadHiddenValue(void* obsPtr) {
+        if (!obsPtr || (uintptr_t)obsPtr < 0x10000) return nullptr;
+        static std::atomic<size_t> s_hiddenValOff{0};
+        static std::once_flag s_hiddenOnce;
+        std::call_once(s_hiddenOnce, [obsPtr]() {
+            size_t off = 0x18;
+            if (Il2Cpp::il2cpp_object_get_class && Il2Cpp::il2cpp_class_get_field_from_name && Il2Cpp::il2cpp_field_get_offset) {
+                Il2CppClass* klass = Il2Cpp::il2cpp_object_get_class((Il2CppObject*)obsPtr);
+                if (klass) {
+                    if (FieldInfo* f = Il2Cpp::il2cpp_class_get_field_from_name(klass, "hiddenValue")) {
+                        off = Il2Cpp::il2cpp_field_get_offset(f);
+                    }
+                }
+            }
+            s_hiddenValOff.store(off, std::memory_order_release);
+        });
+        size_t off = s_hiddenValOff.load(std::memory_order_acquire);
+        void* val = nullptr;
+        return SafeReadPtr((const void*)((uintptr_t)obsPtr + off), &val) ? val : nullptr;
     }
 
-    static Il2CppString* ResolveTrackedObscuredString(void* obsPtr) {
-        if (!obsPtr) return nullptr;
+    static constexpr size_t kObscuredCellsHardCap = 32768;
 
-        void* currentHidden = SafeReadHiddenValue(obsPtr);
+    static Il2CppString* ResolveTrackedObscuredString(void* obsPtr) {
+        if (!obsPtr || (uintptr_t)obsPtr < 0x10000) return nullptr;
+
+        void* currentHidden = ReadHiddenValue(obsPtr);
         if (!currentHidden) return nullptr;
 
         MasterCellOrigin cell;
         {
-            std::shared_lock<std::shared_mutex> lock(s_obscuredCellsMutex);
+            std::lock_guard<std::mutex> lock(s_obscuredCellsMutex);
             auto it = s_obscuredCells.find(obsPtr);
             if (it == s_obscuredCells.end()) {
                 return nullptr;
             }
             if (it->second.expectedHiddenValue != currentHidden) {
+                s_obscuredCells.erase(it);
                 return nullptr;
             }
             cell = it->second;
@@ -138,14 +153,21 @@ namespace DBHook {
     }
 
     static void HandleObscuredStringCreated(Il2CppObject* obs, Il2CppString* str) {
-        if (!obs) return;
+        if (!obs || (uintptr_t)obs < 0x10000) return;
 
         if (str && !t_pendingRowCells.empty()) {
             for (auto it = t_pendingRowCells.begin(); it != t_pendingRowCells.end(); ++it) {
                 if (it->returnedStrPtr == str) {
-                    void* hiddenVal = SafeReadHiddenValue(obs);
+                    void* hiddenVal = ReadHiddenValue(obs);
                     if (hiddenVal) {
-                        std::unique_lock<std::shared_mutex> lock(s_obscuredCellsMutex);
+                        std::lock_guard<std::mutex> lock(s_obscuredCellsMutex);
+                        if (s_obscuredCells.size() >= kObscuredCellsHardCap) {
+                            // Constant-time prune: drop oldest 25% to prevent quadratic traversal
+                            auto eraseIt = s_obscuredCells.begin();
+                            for (size_t i = 0; i < (kObscuredCellsHardCap / 4) && eraseIt != s_obscuredCells.end(); ++i) {
+                                eraseIt = s_obscuredCells.erase(eraseIt);
+                            }
+                        }
                         MasterCellOrigin& cell = s_obscuredCells[obs];
                         cell.expectedHiddenValue = hiddenVal;
                         cell.tableName = it->tableName;
@@ -159,19 +181,14 @@ namespace DBHook {
             }
         }
 
-        // If this address was previously used by an old GC'd ObscuredString, purge the stale entry
-        void* currentHidden = SafeReadHiddenValue(obs);
-        {
-            std::shared_lock<std::shared_mutex> rlock(s_obscuredCellsMutex);
+        // If this address was previously registered with different hidden bytes, update/erase
+        void* currentHidden = ReadHiddenValue(obs);
+        if (currentHidden) {
+            std::lock_guard<std::mutex> lock(s_obscuredCellsMutex);
             auto it = s_obscuredCells.find(obs);
-            if (it == s_obscuredCells.end() || it->second.expectedHiddenValue == currentHidden) {
-                return;
+            if (it != s_obscuredCells.end() && it->second.expectedHiddenValue != currentHidden) {
+                s_obscuredCells.erase(it);
             }
-        }
-        std::unique_lock<std::shared_mutex> wlock(s_obscuredCellsMutex);
-        auto it = s_obscuredCells.find(obs);
-        if (it != s_obscuredCells.end() && it->second.expectedHiddenValue != currentHidden) {
-            s_obscuredCells.erase(it);
         }
     }
 
@@ -232,7 +249,7 @@ namespace DBHook {
     }
 
     static void RegisterQueryFromSql(Il2CppObject* queryObj, Il2CppString* sql) {
-        if (!queryObj || !sql || sql->length <= 0) return;
+        if (!queryObj || !sql) return;
 
         std::string sqlStr = Il2CppUtils::Il2CppStringToUtf8(sql);
         if (sqlStr.empty()) return;
@@ -360,7 +377,11 @@ namespace DBHook {
 
     static Il2CppString* Hook_Query_GetText(Il2CppObject* this_ptr, int32_t idx, const void* method) {
         Il2CppString* result = o_Query_GetText ? o_Query_GetText(this_ptr, idx, method) : nullptr;
-        if (!result || result->length <= 0 || !this_ptr) {
+        if (!result || !this_ptr) {
+            return result;
+        }
+        int32_t resLen = 0;
+        if (!SafeReadInt32(&result->length, &resLen) || resLen <= 0 || resLen > (1 << 20)) {
             return result;
         }
 
@@ -394,7 +415,7 @@ namespace DBHook {
         }
 
         if (needReadCol0 && o_Query_GetInt) {
-            col0 = o_Query_GetInt(this_ptr, 0, nullptr);
+            col0 = o_Query_GetInt(this_ptr, 0, method);
             std::lock_guard<std::mutex> lock(s_queryMutex);
             auto it = s_activeQueries.find(this_ptr);
             if (it != s_activeQueries.end()) {
@@ -407,7 +428,7 @@ namespace DBHook {
         }
 
         if (isCompositePK && needReadCol1 && o_Query_GetInt) {
-            col1 = o_Query_GetInt(this_ptr, 1, nullptr);
+            col1 = o_Query_GetInt(this_ptr, 1, method);
             std::lock_guard<std::mutex> lock(s_queryMutex);
             auto it = s_activeQueries.find(this_ptr);
             if (it != s_activeQueries.end()) {
@@ -467,15 +488,22 @@ namespace DBHook {
     }
 
     static bool Hook_Connection_Open(Il2CppObject* this_ptr, Il2CppString* fileName, Il2CppString* vfsName, Il2CppObject* key, int32_t cipherType, const void* method) {
+        bool isMaster = false;
+        std::string path;
         if (fileName) {
-            std::string path = Il2CppUtils::Il2CppStringToUtf8(fileName);
+            path = Il2CppUtils::Il2CppStringToUtf8(fileName);
             Logger::Log(("[DBHook] DB Connection opening: " + path).c_str());
             if (path.find("master.mdb") != std::string::npos) {
-                std::unique_lock<std::shared_mutex> lock(s_obscuredCellsMutex);
+                isMaster = true;
+                std::lock_guard<std::mutex> lock(s_obscuredCellsMutex);
                 s_obscuredCells.clear();
             }
         }
-        return o_Connection_Open ? o_Connection_Open(this_ptr, fileName, vfsName, key, cipherType, method) : false;
+        bool ok = o_Connection_Open ? o_Connection_Open(this_ptr, fileName, vfsName, key, cipherType, method) : false;
+        if (isMaster) {
+            Logger::Log(("[DBHook] DB Connection opened: " + path + " (success: " + (ok ? "true" : "false") + ")").c_str());
+        }
+        return ok;
     }
 
     static void InstallObscuredStringHooks() {
@@ -511,25 +539,95 @@ namespace DBHook {
                 pFromStr2        = Il2Cpp::il2cpp_method_get_pointer(methods[55]);
                 Logger::Log(("[DBHook] Resolved ObscuredString methods by vtable layout (op_Implicit=" + std::string(n8) + ").").c_str());
             } else {
-                bool isNewVersion = (Il2CppUtils::GetMethodAddr(obsClass, "FOLKHKIMOIO", 1) != nullptr);
-                const char* nameDual     = isNewVersion ? "FOLKHKIMOIO" : "OBFLFPCEPIA";
-                const char* nameFromStr2 = isNewVersion ? "PJGDCBGAJNH" : "GBJKHKANIJO";
-                const char* nameToStr2   = isNewVersion ? "NAMHGBJCOGC" : "DLEODIJLJNG";
-                const char* nameDecrypt  = isNewVersion ? "NAPBKDBEEDK" : "AOOFMDLCKCJ";
+                // Dynamically identify the dual op_Implicit method name across all game updates (Windows & Android)
+                std::string dualName;
+                std::unordered_map<std::string, int> method1ParamCounts;
                 for (const MethodInfo* m : methods) {
                     const char* mName = Il2Cpp::il2cpp_method_get_name(m);
-                    if (mName && strcmp(mName, nameDual) == 0) {
-                        uint32_t pCount = Il2Cpp::il2cpp_method_get_param_count ? Il2Cpp::il2cpp_method_get_param_count(m) : 1;
+                    if (mName && mName[0] != '.') {
+                        uint32_t pCount = Il2Cpp::il2cpp_method_get_param_count ? Il2Cpp::il2cpp_method_get_param_count(m) : 0;
                         if (pCount == 1) {
-                            void* fnPtr = Il2Cpp::il2cpp_method_get_pointer(m);
-                            if (!pToStrStatic1) pToStrStatic1 = fnPtr;
-                            else if (!pFromStr1) pFromStr1 = fnPtr;
+                            method1ParamCounts[mName]++;
                         }
                     }
                 }
-                pFromStr2        = Il2CppUtils::GetMethodAddr(obsClass, nameFromStr2, 1);
-                pToStrStatic2    = Il2CppUtils::GetMethodAddr(obsClass, nameToStr2, 1);
-                pInternalDecrypt = Il2CppUtils::GetMethodAddr(obsClass, nameDecrypt, 0);
+                for (const auto& kv : method1ParamCounts) {
+                    if (kv.second == 2) {
+                        dualName = kv.first;
+                        break;
+                    }
+                }
+                if (dualName.empty()) {
+                    const char* knownDuals[] = { "GAFGLBMEFIJ", "FHOALPFLEEC", "IBLDNFMFHGJ", "FOLKHKIMOIO", "OBFLFPCEPIA" };
+                    for (const char* cand : knownDuals) {
+                        if (Il2CppUtils::GetMethodAddr(obsClass, cand, 1) != nullptr) {
+                            dualName = cand;
+                            break;
+                        }
+                    }
+                }
+
+                if (!dualName.empty()) {
+                    for (const MethodInfo* m : methods) {
+                        const char* mName = Il2Cpp::il2cpp_method_get_name(m);
+                        if (mName && dualName == mName) {
+                            uint32_t pCount = Il2Cpp::il2cpp_method_get_param_count ? Il2Cpp::il2cpp_method_get_param_count(m) : 0;
+                            if (pCount == 1) {
+                                void* fnPtr = Il2Cpp::il2cpp_method_get_pointer(m);
+                                if (!pToStrStatic1) {
+                                    pToStrStatic1 = fnPtr;
+                                } else if (!pFromStr1) {
+                                    pFromStr1 = fnPtr;
+                                }
+                            }
+                        }
+                    }
+                    Logger::Log(("[DBHook] Resolved ObscuredString op_Implicit methods: " + dualName).c_str());
+                }
+
+                // Auxiliary decryption/read methods across versions
+                const char* auxToStr[] = { "MHPHEHPLLDE", "NAMHGBJCOGC", "DLEODIJLJNG", "CPCDGABLIBJ", "JADMICLOLOO" };
+                for (const char* cand : auxToStr) {
+                    void* addr = Il2CppUtils::GetMethodAddr(obsClass, cand, 1);
+                    if (addr && addr != pToStrStatic1 && addr != pFromStr1) {
+                        pToStrStatic2 = addr;
+                        break;
+                    }
+                }
+
+                const char* auxFromStr[] = { "DGEKMPDKIFF", "PJGDCBGAJNH", "GBJKHKANIJO", "FMDPNEJLLIO", "PIKFMKDKFDN" };
+                for (const char* cand : auxFromStr) {
+                    void* addr = Il2CppUtils::GetMethodAddr(obsClass, cand, 1);
+                    if (addr && addr != pToStrStatic1 && addr != pFromStr1) {
+                        pFromStr2 = addr;
+                        break;
+                    }
+                }
+
+                const char* auxDecrypt[] = { "DBHMGMJDCFK", "NAPBKDBEEDK", "AOOFMDLCKCJ", "BJGIOCOBMKN", "PACCGMMDHIH" };
+                for (const char* cand : auxDecrypt) {
+                    void* addr = Il2CppUtils::GetMethodAddr(obsClass, cand, 0);
+                    if (addr) {
+                        pInternalDecrypt = addr;
+                        break;
+                    }
+                }
+            }
+
+            // Verify and ensure pToStrStatic1 takes ObscuredString and pFromStr1 takes System.String
+            if (pToStrStatic1 && pFromStr1 && Il2Cpp::il2cpp_method_get_param && Il2Cpp::il2cpp_type_get_name) {
+                for (const MethodInfo* m : methods) {
+                    if (Il2Cpp::il2cpp_method_get_pointer(m) == pToStrStatic1) {
+                        const Il2CppType* pType = Il2Cpp::il2cpp_method_get_param(m, 0);
+                        if (pType) {
+                            const char* tName = Il2Cpp::il2cpp_type_get_name(pType);
+                            if (tName && strstr(tName, "String") && !strstr(tName, "ObscuredString")) {
+                                std::swap(pToStrStatic1, pFromStr1);
+                            }
+                        }
+                        break;
+                    }
+                }
             }
         }
 
@@ -548,7 +646,7 @@ namespace DBHook {
 
     bool Install() {
         // Populate v1_<hash> -> tableName lookup map from master_tables.inl
-        s_tableHashToInfo.reserve(1024);
+        s_tableHashToInfo.reserve(2048);
         for (size_t i = 0; i < sizeof(MASTER_TABLE_DEFS) / sizeof(MASTER_TABLE_DEFS[0]); ++i) {
             MasterTableInfo info;
             info.tableName = MASTER_TABLE_DEFS[i].table_name;
