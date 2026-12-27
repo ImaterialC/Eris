@@ -38,6 +38,8 @@ val stageSenbei = if (includeSenbei) stageNative("stageSenbeiJni", senbei,
     "senbeiJniLibs/arm64-v8a/libsenbei_jni.so", true,
     "Set -PerisSenbeiJniPath or build with -PerisIncludeSenbei=false.") else null
 
+val bridgeResources = project(":game-bridge").layout.buildDirectory.dir("generated/bridgeResources")
+
 android {
     namespace = "dev.imaterial.cornelia.eris"
     compileSdk = 36
@@ -62,6 +64,8 @@ android {
         isCoreLibraryDesugaringEnabled = true
     }
     sourceSets.named("main") {
+        // Package the bridge as a Java resource. R8 cannot consume a JAR containing DEX.
+        resources.srcDir(bridgeResources.get().asFile)
         assets.srcDir(layout.buildDirectory.dir("generated/erisRuntimeAssets").get().asFile)
         if (includeSenbei) jniLibs.srcDir(layout.buildDirectory.dir("generated/senbeiJniLibs").get().asFile)
     }
@@ -81,12 +85,14 @@ android {
 }
 
 tasks.named("preBuild") {
-    dependsOn(stageRuntime)
+    dependsOn(":game-bridge:stageBridgeDexResource", stageRuntime)
     stageSenbei?.let { dependsOn(it) }
 }
 
 dependencies {
-    implementation(project(":patcher-core"))
+    implementation(project(":patcher-core")) {
+        exclude(module = "game-bridge")
+    }
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
     implementation(libs.compose.material3)
