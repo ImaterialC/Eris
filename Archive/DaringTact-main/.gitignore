@@ -1,0 +1,24 @@
+dump.cs
+dump*.cs
+/dist
+examples/**/dist
+/decrypt
+/libs
+/obj
+*.obj
+*.res
+*.exp
+*.lib
+daringtact.log
+# Legacy name, still cleaned up at session start
+daring_tact.log
+.toggle_menu
+.agents/
+__pycache__/
+*.pyc
+assets/
+translations/
+*.png
+DEAD_ENDS.md
+DaringTact-Tools
+tests/

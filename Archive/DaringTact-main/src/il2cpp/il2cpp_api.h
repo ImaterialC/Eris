@@ -2,6 +2,9 @@
 #include "platform.h"
 #include <stdint.h>
 
+#ifndef _DARINGTACT_IL2CPP_TYPES_DEFINED
+#define _DARINGTACT_IL2CPP_TYPES_DEFINED
+
 typedef void* Il2CppDomain;
 typedef void* Il2CppAssembly;
 typedef void* Il2CppImage;
@@ -16,15 +19,17 @@ struct Il2CppObject {
     void* monitor;
 };
 
+#ifdef _WIN32
+typedef wchar_t Il2CppChar;
+#else
+typedef uint16_t Il2CppChar;
+#endif
+
 struct Il2CppString {
     Il2CppClass* klass;
     void* monitor;
     int32_t length;
-#ifdef _WIN32
-    wchar_t chars[1];
-#else
-    uint16_t chars[1];
-#endif
+    Il2CppChar chars[1];
 };
 
 struct Il2CppArray {
@@ -34,11 +39,12 @@ struct Il2CppArray {
     uintptr_t max_length;
 };
 
+#endif // _DARINGTACT_IL2CPP_TYPES_DEFINED
+
 namespace Il2Cpp {
     bool Init();
     ModuleHandle_t GetGameAssembly();
 
-    // Il2Cpp exports
     extern Il2CppDomain* (*il2cpp_domain_get)();
     extern const Il2CppAssembly* (*il2cpp_domain_assembly_open)(Il2CppDomain* domain, const char* name);
     extern const Il2CppAssembly** (*il2cpp_domain_get_assemblies)(const Il2CppDomain* domain, size_t* size);
@@ -53,11 +59,7 @@ namespace Il2Cpp {
     extern Il2CppClass* (*il2cpp_object_get_class)(Il2CppObject* obj);
     extern void* (*il2cpp_resolve_icall)(const char* name);
     extern Il2CppString* (*il2cpp_string_new)(const char* str);
-#ifdef _WIN32
-    extern Il2CppString* (*il2cpp_string_new_utf16)(const wchar_t* str, int32_t len);
-#else
-    extern Il2CppString* (*il2cpp_string_new_utf16)(const uint16_t* str, int32_t len);
-#endif
+    extern Il2CppString* (*il2cpp_string_new_utf16)(const Il2CppChar* str, int32_t len);
     extern FieldInfo* (*il2cpp_class_get_field_from_name)(Il2CppClass* klass, const char* name);
     extern size_t (*il2cpp_field_get_offset)(FieldInfo* field);
     extern Il2CppThread* (*il2cpp_thread_attach)(Il2CppDomain* domain);
@@ -65,8 +67,17 @@ namespace Il2Cpp {
     extern const char* (*il2cpp_method_get_name)(const MethodInfo* method);
     extern uint32_t (*il2cpp_method_get_param_count)(const MethodInfo* method);
     extern const char* (*il2cpp_method_get_param_name)(const MethodInfo* method, uint32_t index);
+    extern const Il2CppType* (*il2cpp_method_get_param)(const MethodInfo* method, uint32_t index);
+    extern const char* (*il2cpp_type_get_name)(const Il2CppType* type);
+    extern bool (*il2cpp_method_is_instance)(const MethodInfo* method);
     extern uintptr_t (*il2cpp_gchandle_new)(Il2CppObject* obj, bool pinned);
     extern void (*il2cpp_gchandle_free)(uintptr_t gchandle);
     extern void* (*il2cpp_array_new)(Il2CppClass* elementTypeInfo, uintptr_t length);
     extern Il2CppObject* (*il2cpp_object_new)(Il2CppClass* klass);
+    extern Il2CppObject* (*il2cpp_runtime_invoke)(const MethodInfo* method, void* obj, void** params, Il2CppObject** exc);
+    extern void (*il2cpp_field_get_value)(Il2CppObject* obj, FieldInfo* field, void* value);
+    extern void (*il2cpp_field_set_value)(Il2CppObject* obj, FieldInfo* field, void* value);
+    extern void (*il2cpp_field_static_get_value)(FieldInfo* field, void* value);
+    extern void (*il2cpp_field_static_set_value)(FieldInfo* field, void* value);
+    extern void* (*il2cpp_object_unbox)(Il2CppObject* obj);
 }

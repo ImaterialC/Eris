@@ -105,7 +105,7 @@ if errorlevel 1 (
 
 echo [DaringTact] Compiling dxgi.dll with MinHook (x64)...
 
-cl.exe /O2 /std:c++17 /EHsc /MD /W3 /Isrc /Isrc\hook\minhook /Isrc\gui\imgui /Isrc\gui\imgui\backends ^
+cl.exe /O2 /std:c++17 /EHa /MD /W3 /Isrc /Isrc\hook\minhook /Isrc\gui\imgui /Isrc\gui\imgui\backends ^
     src\main.cpp ^
     src\config.cpp ^
     src\proxy\dxgi_proxy.cpp ^
@@ -127,6 +127,8 @@ cl.exe /O2 /std:c++17 /EHsc /MD /W3 /Isrc /Isrc\hook\minhook /Isrc\gui\imgui /Is
     src\translation\font_mgr.cpp ^
     src\translation\text_setting_mgr.cpp ^
     src\translation\bundle_mgr.cpp ^
+    src\updater\ota_updater.cpp ^
+    src\plugin\plugin_mgr.cpp ^
     src\gui\gui.cpp ^
     src\gui\imgui\imgui.cpp ^
     src\gui\imgui\imgui_draw.cpp ^
@@ -136,7 +138,7 @@ cl.exe /O2 /std:c++17 /EHsc /MD /W3 /Isrc /Isrc\hook\minhook /Isrc\gui\imgui /Is
     src\gui\imgui\backends\imgui_impl_dx11.cpp ^
     version.res ^
     /link /DLL /DEF:src\proxy\dxgi.def /OUT:dist\dxgi.dll ^
-    user32.lib gdi32.lib comctl32.lib d3d11.lib dxgi.lib
+    user32.lib gdi32.lib comctl32.lib d3d11.lib dxgi.lib winhttp.lib
 
 if errorlevel 1 (
     echo [ERROR] Compilation failed.

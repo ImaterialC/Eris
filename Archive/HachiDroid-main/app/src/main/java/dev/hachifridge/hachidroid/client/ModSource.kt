@@ -108,7 +108,7 @@ class ModSource(
 
     /**
      * Fetches the newest release asset. Network-bound, and [withContext] keeps that off the main
-     * thread. A Codeberg mirror of the same repository is tried when GitHub refuses.
+     * thread.
      */
     suspend fun download(
         context: Context,
@@ -120,17 +120,25 @@ class ModSource(
         val latest = try {
             GitHubReleases(repo).fetchLatest()
         } catch (ex: Exception) {
-            try {
-                GitHubReleases(repo, baseUrl = "https://codeberg.org/api/v1/repos").fetchLatest()
-            } catch (fallback: Exception) {
-                Log.w(tag, "Release lookup failed for $repo", fallback)
-                return@withContext Outcome.Failed(fallback.message ?: ex.message)
-            }
+            Log.w(tag, "Release lookup failed for $repo", ex)
+            return@withContext Outcome.Failed(ex.message)
         }
 
         val version = latest["tag_name"] as? String ?: ""
         val target = target(context)
-        if (version.isNotEmpty() && version == cachedVersion(context) && target.isFile) {
+        val hasCachedFile = target.isFile && target.length() > 0L
+        var cachedVer = cachedVersion(context)
+        // If the stored preference is blank (e.g. after migration or clearing prefs),
+        // inspect the cached binary's embedded version before deciding to redownload.
+        if (cachedVer.isEmpty() && hasCachedFile) {
+            cachedVer = (validator?.invoke(context, target) as? Validation.Ok)?.detail.orEmpty()
+        }
+        if (version.isNotEmpty() && hasCachedFile && versionsMatch(version, cachedVer)) {
+            versionKey?.let { key ->
+                if (cachedVersion(context).isEmpty()) {
+                    context.dataStore.edit { it[key] = version }
+                }
+            }
             return@withContext Outcome.AlreadyLatest(version)
         }
 
@@ -168,7 +176,7 @@ class ModSource(
                 Log.w(tag, "Checksum mismatch: $digest != $expected")
                 return@withContext Outcome.ChecksumMismatch
             }
-            install(context, staged, version)
+            install(context, staged, detail = version, persistVersion = version.takeIf { it.isNotEmpty() })
         } catch (ex: Exception) {
             Log.w(tag, "Mod library download failed", ex)
             Outcome.Failed(ex.message)
@@ -232,7 +240,10 @@ class ModSource(
 
         return when (val outcome = download(context, onProgress)) {
             is Outcome.Installed -> outcome.detail
-            is Outcome.AlreadyLatest -> outcome.version
+            is Outcome.AlreadyLatest -> {
+                log("Stored mod library (${outcome.version}) is up to date")
+                outcome.version
+            }
             Outcome.RepoMissing -> {
                 log("No mod repository configured")
                 null
@@ -243,16 +254,19 @@ class ModSource(
             }
             Outcome.ChecksumMissing, Outcome.ChecksumMismatch -> {
                 log("The mod library download could not be verified")
-                cachedVersion(context).ifEmpty { null }
+                val cachedFile = target(context)
+                if (cachedFile.isFile && cachedFile.length() > 0L) cachedVersion(context).ifEmpty { libraryName }
+                else null
             }
             is Outcome.Rejected -> {
                 log(outcome.message)
                 null
             }
             is Outcome.Failed -> {
-                val cached = cachedVersion(context)
-                if (cached.isNotEmpty()) {
-                    log("Could not update the mod library, using $cached")
+                val cachedFile = target(context)
+                if (cachedFile.isFile && cachedFile.length() > 0L) {
+                    val cached = cachedVersion(context).ifEmpty { libraryName }
+                    log("Could not check/update mod library, using cached $cached")
                     cached
                 } else {
                     log("Could not download the mod library: ${outcome.reason.orEmpty()}")
@@ -266,7 +280,12 @@ class ModSource(
      * Moves [staged] into place once it passes the library checks. A missing or unusable file is
      * dropped either way, so the folder never holds a half-written library.
      */
-    private suspend fun install(context: Context, staged: File, detail: String): Outcome {
+    private suspend fun install(
+        context: Context,
+        staged: File,
+        detail: String,
+        persistVersion: String? = null
+    ): Outcome {
         if (!staged.isFile || staged.length() == 0L) {
             staged.delete()
             return Outcome.Failed("the library is empty")
@@ -283,6 +302,9 @@ class ModSource(
         }
         val version = (check as? Validation.Ok)?.detail
         val label = version ?: detail
+        // Persist the release tag for remote downloads so the next check compares apples-to-apples
+        // instead of failing against an embedded "-<git-hash>" display version marker.
+        val storedVersion = persistVersion ?: label
 
         val target = prepare(context)
         if (target.exists() && !target.delete()) {
@@ -293,8 +315,26 @@ class ModSource(
             staged.delete()
             return Outcome.Failed("Could not move the library into place")
         }
-        versionKey?.let { key -> context.dataStore.edit { it[key] = label } }
+        versionKey?.let { key -> context.dataStore.edit { it[key] = storedVersion } }
         return Outcome.Installed(label)
+    }
+
+    internal companion object {
+        /**
+         * Matches a remote release tag (e.g. `v0.31.2`) against the cached version string, which
+         * on older installs may carry an embedded `-<git-hash>` suffix (e.g. `v0.31.2-f85d079`).
+         */
+        fun versionsMatch(releaseTag: String, cached: String): Boolean {
+            if (releaseTag.isEmpty() || cached.isEmpty()) return false
+            val normTag = releaseTag.trim().removePrefix("v")
+            val normCached = cached.trim().removePrefix("v")
+            if (normTag == normCached) return true
+            if (normCached.startsWith("$normTag-")) {
+                val suffix = normCached.substring(normTag.length + 1)
+                return suffix.isNotEmpty() && !suffix.contains("dirty")
+            }
+            return false
+        }
     }
 
     /** The library folder only exists once something has been written to it. */
@@ -349,5 +389,6 @@ val AstraeaModSource = ModSource(
     sourceKey = PrefKey.ASTRAEA_MOD_SOURCE,
     uriKey = PrefKey.ASTRAEA_MOD_SO_URI,
     nameKey = PrefKey.ASTRAEA_MOD_SO_NAME,
+    versionKey = PrefKey.DARINGTACT_LIBS_VERSION,
     alternativeAsset = { name -> name.endsWith(".so", ignoreCase = true) && name.contains("daringtact", ignoreCase = true) }
 )

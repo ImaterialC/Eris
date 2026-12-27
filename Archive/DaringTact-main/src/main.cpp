@@ -1,5 +1,7 @@
 #include <stdio.h>
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include "platform.h"
 #include "logger.h"
 #include "il2cpp/il2cpp_api.h"
@@ -7,13 +9,19 @@
 #include "hook/detour.h"
 #include "hooks/hooks.h"
 #include "translation/translation_mgr.h"
+#include "translation/texture_mgr.h"
+#include "updater/ota_updater.h"
 #include "config.h"
+#include "plugin/plugin_mgr.h"
 
 #ifdef _WIN32
 #include "proxy/dxgi_proxy.h"
 #include "gui/gui.h"
 
-static HINSTANCE g_hInstance = nullptr;
+[[maybe_unused]] static HINSTANCE g_hInstance = nullptr;
+#elif defined(__ANDROID__)
+#include "gui/android_gui.h"
+#include <sys/stat.h>
 #endif
 
 static std::atomic<bool> g_bInitialized = false;
@@ -22,9 +30,14 @@ void InitMod() {
     if (g_bInitialized.exchange(true)) return;
 
     Logger::InitSession(Config::GetModDirectory());
+    Config::FlushPendingLogs();
     Log("[DaringTact] InitMod: Starting mod initialization...\n");
 
     Config::Load();
+    OtaUpdater::Init();
+#ifdef __ANDROID__
+    AndroidGUI::Init();
+#endif
     Translation::Init();
 
     ModuleHandle_t hGameAssembly = Il2Cpp::GetGameAssembly();
@@ -43,6 +56,9 @@ void InitMod() {
 
     Log("[DaringTact] Installing hooks...\n");
     Hooks::InstallAll();
+
+    Log("[DaringTact] Initializing plugins...\n");
+    PluginManager::Init();
 
     Log("[DaringTact] Mod successfully initialized!\n");
 }
@@ -72,22 +88,37 @@ static bool IsRunningAsProxy(HINSTANCE hInst) {
     return sameDir;
 }
 
-static DWORD WINAPI PluginInitThread(LPVOID lpParam) {
-    Log("[DaringTact] PluginInitThread: Background worker thread started (TID=%u)\n", GetCurrentThreadId());
+static DWORD WINAPI BootstrapInitThread(LPVOID lpParam) {
+    HINSTANCE hInst = (HINSTANCE)lpParam;
+    Log("[DaringTact] BootstrapInitThread: Started outside Loader Lock (TID=%u)\n", GetCurrentThreadId());
+
+    if (!Proxy::Init()) {
+        Log("[DaringTact] BootstrapInitThread: Proxy::Init FAILED!\n");
+    }
+
+    Config::Load();
+    GUI::InitUser32Hooks();
+
+    if (IsRunningAsProxy(hInst)) {
+        Log("[DaringTact] Running as proxy dxgi.dll; swapchain hooks install via Proxy_CreateDXGIFactory*.\n");
+        return 0;
+    }
+
+    Log("[DaringTact] Running as injected plugin; polling DXGI swapchain hook installation...\n");
     Sleep(50);
 
     bool dxgiHooked = false;
     for (int attempt = 1; attempt <= 30; ++attempt) {
         if (InitDxgiHooks()) {
             dxgiHooked = true;
-            Log("[DaringTact] PluginInitThread: DXGI swapchain hooks installed successfully on attempt %d.\n", attempt);
+            Log("[DaringTact] BootstrapInitThread: DXGI swapchain hooks installed successfully on attempt %d.\n", attempt);
             break;
         }
         Sleep(100);
     }
 
     if (!dxgiHooked) {
-        Log("[DaringTact] PluginInitThread: Warning - Failed to install DXGI swapchain hooks after retries.\n");
+        Log("[DaringTact] BootstrapInitThread: Warning - Failed to install DXGI swapchain hooks after retries.\n");
     }
 
     return 0;
@@ -99,32 +130,26 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             g_hInstance = hinstDLL;
             DisableThreadLibraryCalls(hinstDLL);
 
-            Log("[DaringTact] DllMain: DLL_PROCESS_ATTACH\n");
-
-            if (!Proxy::Init()) {
-                Log("[DaringTact] DllMain: Proxy::Init FAILED!\n");
-                return FALSE;
-            }
-
-            Log("[DaringTact] DllMain: Proxy::Init succeeded.\n");
-
-            Config::Load();
-            GUI::InitUser32Hooks();
-
-            if (IsRunningAsProxy(hinstDLL)) {
-                Log("[DaringTact] Running as proxy dxgi.dll; hooks will install via Proxy_CreateDXGIFactory.\n");
-            } else {
-                Log("[DaringTact] Running as injected plugin; spawning PluginInitThread.\n");
-                HANDLE hThread = CreateThread(nullptr, 0, PluginInitThread, nullptr, 0, nullptr);
-                if (hThread) CloseHandle(hThread);
+            // Defer LoadLibrary, file I/O, and MinHook installation out of OS Loader Lock
+            HANDLE hThread = CreateThread(nullptr, 0, BootstrapInitThread, (LPVOID)hinstDLL, 0, nullptr);
+            if (hThread) {
+                CloseHandle(hThread);
             }
             break;
         }
         case DLL_PROCESS_DETACH: {
-            Log("[DaringTact] DllMain: DLL_PROCESS_DETACH\n");
-            GUI::Shutdown();
-            Hook::DisableAll();
-            Proxy::Shutdown();
+            if (lpvReserved != nullptr) {
+                // Process is terminating: worker threads may already be terminated by OS;
+                // flush any uncontested queued dumps without touching FreeLibrary or MinHook.
+                TextureManager::Shutdown(false);
+            } else {
+                Log("[DaringTact] DllMain: DLL_PROCESS_DETACH (dynamic unload)\n");
+                PluginManager::Shutdown();
+                TextureManager::Shutdown(true);
+                GUI::Shutdown();
+                Hook::DisableAll();
+                Proxy::Shutdown();
+            }
             break;
         }
     }
@@ -170,17 +195,31 @@ static void* AndroidInitWorker(void* arg) {
         Hook::CreateHook(p_init, (void*)Hook_il2cpp_init, (void**)&o_il2cpp_init);
         Log("[DaringTact] Hook on il2cpp_init installed successfully!\n");
 
-        // Fallback safety check: if il2cpp_init had already finished before our hook was placed,
-        // wait 5 seconds and initialize if Hook_il2cpp_init hasn't fired.
-        usleep(5000000); // 5s
+        // Wait up to 30s for Hook_il2cpp_init to fire
+        for (int i = 0; i < 300 && !g_bInitialized.load(); ++i) {
+            usleep(100000); // 100ms
+        }
         if (!g_bInitialized.load()) {
-            Log("[DaringTact] Fallback timer elapsed (il2cpp_init already ran), initializing mod...\n");
+            Log("[DaringTact] Fallback timer elapsed, initializing mod...\n");
             InitMod();
         }
     } else {
-        Log("[DaringTact] Warning: il2cpp_init symbol not found via dlsym, waiting 5s for Unity init...\n");
-        usleep(5000000); // 5s
-        InitMod();
+        Log("[DaringTact] il2cpp_init symbol not found via dlsym, polling VM initialization...\n");
+        typedef bool (*is_vm_thread_fn)(void*);
+        auto p_is_vm = (is_vm_thread_fn)dlsym(handle, "il2cpp_is_vm_thread");
+
+        // Wait up to 30s for Unity IL2CPP to be initialized
+        for (int i = 0; i < 300 && !g_bInitialized.load(); ++i) {
+            if (p_is_vm && p_is_vm(nullptr)) {
+                Log("[DaringTact] Unity VM thread ready detected!\n");
+                break;
+            }
+            usleep(100000); // 100ms
+        }
+        usleep(500000); // Extra 500ms safety buffer for metadata to settle
+        if (!g_bInitialized.load()) {
+            InitMod();
+        }
     }
     return nullptr;
 }
@@ -195,10 +234,11 @@ static void StartAndroidWorker() {
 }
 
 // JNI_OnLoad (for System.loadLibrary("daringtact") or smali injection)
-extern "C" __attribute__((visibility("default"))) int JNI_OnLoad(void* vm, void* reserved) {
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     Log("[DaringTact] JNI_OnLoad triggered.\n");
+    OtaUpdater::SetJavaVM(vm);
     StartAndroidWorker();
-    return 0x00010006; // JNI_VERSION_1_6
+    return JNI_VERSION_1_6;
 }
 
 // Native constructor (runs automatically on dlopen, e.g. via Zygisk / patchelf)

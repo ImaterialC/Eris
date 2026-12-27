@@ -1,4 +1,18 @@
-#include <windows.h>
+#ifndef VS_VERSION_INFO
+#define VS_VERSION_INFO         1
+#endif
+#ifndef VS_FFI_FILEFLAGSMASK
+#define VS_FFI_FILEFLAGSMASK    0x0000003FL
+#endif
+#ifndef VOS_NT_WINDOWS32
+#define VOS_NT_WINDOWS32        0x00040004L
+#endif
+#ifndef VFT_DLL
+#define VFT_DLL                 0x00000002L
+#endif
+#ifndef VFT2_UNKNOWN
+#define VFT2_UNKNOWN            0x00000000L
+#endif
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION     1,0,0,0
@@ -14,7 +28,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription",  "DaringTact - Priconne Translation Framework"
-            VALUE "FileVersion",      "edbff95e3d50a6fe58d71d0e45f26a9381b81c95"
+            VALUE "FileVersion",      "9263b368078cd9754f26b6fa9c3b017cb988274c"
             VALUE "InternalName",     "dxgi.dll"
             VALUE "LegalCopyright",   "Copyright (c) 2026 DaringTact Contributors"
             VALUE "OriginalFilename", "dxgi.dll"

@@ -6,8 +6,10 @@
 #include "il2cpp/il2cpp_utils.h"
 #include "platform.h"
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <mutex>
+#include <shared_mutex>
 
 namespace TextureHook {
     typedef void* (*UISpriteGetMaterialFn)(void* __this, const void* method);
@@ -44,6 +46,7 @@ namespace TextureHook {
     static size_t s_offset_UIAtlas_mMaterial = 0;
 
     struct AtlasEntry {
+        TextureManager::ObjectIdentity identity;
         std::string manifestName;
         std::string atlasName;
         std::string texName;
@@ -53,9 +56,18 @@ namespace TextureHook {
     static std::mutex s_atlasCacheMutex;
     static std::unordered_map<void*, AtlasEntry> s_atlasCache;
 
+    static std::shared_mutex s_unreplacedMutex;
+    static std::unordered_map<void*, TextureManager::ObjectIdentity> s_unreplacedTextures;
+
     void ClearCache() {
-        std::lock_guard<std::mutex> lock(s_atlasCacheMutex);
-        s_atlasCache.clear();
+        {
+            std::lock_guard<std::mutex> lock(s_atlasCacheMutex);
+            s_atlasCache.clear();
+        }
+        {
+            std::unique_lock<std::shared_mutex> lock(s_unreplacedMutex);
+            s_unreplacedTextures.clear();
+        }
     }
 
     // Pure C SEH helpers (no C++ objects declared in functions with __try)
@@ -70,25 +82,27 @@ namespace TextureHook {
     static void* SafeCallGetMaterialField(void* atlas) {
         if (!atlas) return nullptr;
         if (pAtlasGetMaterial) {
-            void* m = pAtlasGetMaterial(atlas, nullptr);
-            if (m) return m;
+            __try {
+                void* m = pAtlasGetMaterial(atlas, nullptr);
+                if (m) return m;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
-        if (s_offset_UIAtlas_mMaterial != 0) {
-            return *(void**)((uintptr_t)atlas + s_offset_UIAtlas_mMaterial);
-        }
-        return *(void**)((uintptr_t)atlas + 0x20);
+        size_t offset = (s_offset_UIAtlas_mMaterial != 0) ? s_offset_UIAtlas_mMaterial : 0x20;
+        void* outMat = nullptr;
+        return SafeReadPtr((const void*)((uintptr_t)atlas + offset), &outMat) ? outMat : nullptr;
     }
 
     static void* SafeGetSpriteAtlas(void* sprite) {
         if (!sprite) return nullptr;
         if (pUISpriteGetAtlas) {
-            void* a = pUISpriteGetAtlas(sprite, nullptr);
-            if (a) return a;
+            __try {
+                void* a = pUISpriteGetAtlas(sprite, nullptr);
+                if (a) return a;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
-        if (s_offset_UISprite_mAtlas != 0) {
-            return *(void**)((uintptr_t)sprite + s_offset_UISprite_mAtlas);
-        }
-        return *(void**)((uintptr_t)sprite + 0x1D0);
+        size_t offset = (s_offset_UISprite_mAtlas != 0) ? s_offset_UISprite_mAtlas : 0x1D0;
+        void* outAtlas = nullptr;
+        return SafeReadPtr((const void*)((uintptr_t)sprite + offset), &outAtlas) ? outAtlas : nullptr;
     }
 
     static void* SafeGetMaterialTexture(MaterialGetTextureFn fn, void* mat) {
@@ -148,6 +162,22 @@ namespace TextureHook {
     static void ProcessAtlas(void* pAtlas, void* pHintMat = nullptr) {
         if (!pAtlas) return;
 
+        TextureManager::ObjectIdentity atlasId = TextureManager::GetObjectIdentity(pAtlas);
+        if (!atlasId.IsValid()) return;
+
+        // Fast path: check if atlas is already inspected (and verify pointer has not been recycled)
+        {
+            std::lock_guard<std::mutex> lock(s_atlasCacheMutex);
+            auto it = s_atlasCache.find(pAtlas);
+            if (it != s_atlasCache.end()) {
+                if (!it->second.identity.Matches(atlasId)) {
+                    s_atlasCache.erase(it);
+                } else if (!it->second.hasReplacement && (!Config::Current.dump_textures || it->second.dumped)) {
+                    return; // Negative hit: already known to have no replacement!
+                }
+            }
+        }
+
         static thread_local bool s_inProcessAtlas = false;
         if (s_inProcessAtlas) return;
         struct ScopeGuard {
@@ -166,23 +196,69 @@ namespace TextureHook {
             curTex = SafeGetMaterialTexture(pMaterialGetMainTexture, pMat);
         }
 
+        if (curTex && TextureManager::IsReplacementTexture(curTex)) {
+            return;
+        }
+
+        std::string texName = curTex ? GetUnityObjectName(curTex) : "";
+        std::string atlasName = GetUnityObjectName(pAtlas);
+        CleanName(texName);
+        CleanName(atlasName);
+
+        void* assetRef = curTex ? curTex : pAtlas;
+        if (curTex) {
+            std::string texRawBdl, atlasRawBdl;
+            uint32_t texCrc = 0, atlasCrc = 0;
+            bool texCustom = false, atlasCustom = false;
+            std::string curTexScope = TextureManager::GetAssetBundleInfo(curTex, &texRawBdl, &texCrc, &texCustom);
+            std::string pAtlasScope = TextureManager::GetAssetBundleInfo(pAtlas, &atlasRawBdl, &atlasCrc, &atlasCustom);
+
+            auto isNonHashed = [](const std::string& scope) {
+                return !scope.empty() && scope.length() != 40;
+            };
+
+            // Never clobber an already-registered origin with a weaker fallback guess.
+            // Prefer curTex's origin for shared/variant atlases (e.g. AtlasQuestMapBase_Additive).
+            if (isNonHashed(curTexScope) && (texCrc != 0 || !isNonHashed(pAtlasScope) || atlasCrc == 0)) {
+                if (pAtlasScope.empty()) {
+                    TextureManager::InheritOrigin(curTex, pAtlas);
+                } else if (texCrc != 0 && atlasCrc == 0) {
+                    TextureManager::RegisterAssetOrigin(pAtlas, !texRawBdl.empty() ? texRawBdl : curTexScope, texCrc, texCustom);
+                }
+            } else if (isNonHashed(pAtlasScope) && (atlasCrc != 0 || !isNonHashed(curTexScope))) {
+                if (curTexScope.empty()) {
+                    TextureManager::InheritOrigin(pAtlas, curTex);
+                } else if (atlasCrc != 0 && texCrc == 0) {
+                    TextureManager::RegisterAssetOrigin(curTex, !atlasRawBdl.empty() ? atlasRawBdl : pAtlasScope, atlasCrc, atlasCustom);
+                }
+            } else {
+                std::string deducedScope;
+                if (!texName.empty()) {
+                    deducedScope = TextureManager::DeduceAssetBundleInfo(curTex, texName, &texRawBdl, &texCrc, &texCustom);
+                }
+                if (!deducedScope.empty()) {
+                    TextureManager::InheritOrigin(curTex, pAtlas);
+                } else {
+                    std::string pAtlasDeduced = TextureManager::DeduceAssetBundleInfo(pAtlas, atlasName, &atlasRawBdl, &atlasCrc, &atlasCustom);
+                    if (!pAtlasDeduced.empty()) {
+                        TextureManager::InheritOrigin(pAtlas, curTex);
+                    }
+                }
+            }
+        }
+
         AtlasEntry entry;
         bool haveEntry = false;
         {
             std::lock_guard<std::mutex> lock(s_atlasCacheMutex);
             auto it = s_atlasCache.find(pAtlas);
-            if (it != s_atlasCache.end()) {
+            if (it != s_atlasCache.end() && it->second.identity.Matches(atlasId)) {
                 entry = it->second;
                 haveEntry = true;
             }
         }
 
         if (!haveEntry) {
-            std::string texName = curTex ? GetUnityObjectName(curTex) : "";
-            std::string atlasName = GetUnityObjectName(pAtlas);
-            CleanName(texName);
-            CleanName(atlasName);
-
             std::string manifestName = !texName.empty() ? texName : atlasName;
             if (manifestName.empty()) return;
 
@@ -190,10 +266,11 @@ namespace TextureHook {
             if (!texName.empty()) TextureManager::RegisterAtlas(texName, curTex);
             if (!atlasName.empty()) TextureManager::RegisterAtlas(atlasName, curTex);
 
-            bool hasRep = TextureManager::HasReplacement(manifestName, true) ||
-                          (!texName.empty() && TextureManager::HasReplacement(texName, true)) ||
-                          (!atlasName.empty() && TextureManager::HasReplacement(atlasName, true));
+            bool hasRep = TextureManager::HasReplacement(manifestName, true, assetRef) ||
+                          (!texName.empty() && TextureManager::HasReplacement(texName, true, assetRef)) ||
+                          (!atlasName.empty() && TextureManager::HasReplacement(atlasName, true, assetRef));
 
+            entry.identity = atlasId;
             entry.manifestName = manifestName;
             entry.atlasName = atlasName;
             entry.texName = texName;
@@ -208,13 +285,13 @@ namespace TextureHook {
         if (Config::Current.enable_texture_replacement && entry.hasReplacement) {
             void* repTex = nullptr;
             if (!entry.texName.empty()) {
-                repTex = TextureManager::GetReplacementTexture(entry.texName, true);
+                repTex = TextureManager::GetReplacementTexture(entry.texName, true, assetRef);
             }
             if (!repTex && !entry.atlasName.empty()) {
-                repTex = TextureManager::GetReplacementTexture(entry.atlasName, true);
+                repTex = TextureManager::GetReplacementTexture(entry.atlasName, true, assetRef);
             }
             if (!repTex && !entry.manifestName.empty()) {
-                repTex = TextureManager::GetReplacementTexture(entry.manifestName, true);
+                repTex = TextureManager::GetReplacementTexture(entry.manifestName, true, assetRef);
             }
 
             if (repTex && repTex != curTex && pMat) {
@@ -246,7 +323,10 @@ namespace TextureHook {
             }
             if (dumpedAtlas) {
                 std::lock_guard<std::mutex> lock(s_atlasCacheMutex);
-                s_atlasCache[pAtlas].dumped = true;
+                auto it = s_atlasCache.find(pAtlas);
+                if (it != s_atlasCache.end() && it->second.identity.Matches(atlasId)) {
+                    it->second.dumped = true;
+                }
             }
         }
     }
@@ -273,7 +353,18 @@ namespace TextureHook {
 
     static void* ProcessTextureWidget(void* __this, void* tex) {
         if (!tex) return tex;
-        if (!TextureManager::IsObjectAlive(tex)) return tex;
+        if (TextureManager::IsReplacementTexture(tex)) return tex;
+
+        TextureManager::ObjectIdentity texId = TextureManager::GetObjectIdentity(tex);
+        if (!texId.IsValid()) return tex;
+
+        {
+            std::shared_lock<std::shared_mutex> lock(s_unreplacedMutex);
+            auto it = s_unreplacedTextures.find(tex);
+            if (it != s_unreplacedTextures.end() && it->second.Matches(texId)) {
+                return tex; // Fast path: verified unreplaced
+            }
+        }
 
         std::string texName = GetUnityObjectName(tex);
         if (texName.empty()) return tex;
@@ -281,27 +372,37 @@ namespace TextureHook {
 
         if (TextureManager::IsAtlas(texName, tex)) {
             if (Config::Current.enable_texture_replacement) {
-                void* repTex = TextureManager::GetReplacementTexture(texName, true);
+                void* repTex = TextureManager::GetReplacementTexture(texName, true, tex);
                 if (repTex) return repTex;
+            }
+            {
+                std::unique_lock<std::shared_mutex> lock(s_unreplacedMutex);
+                s_unreplacedTextures[tex] = texId;
             }
             return tex;
         }
 
         if (Config::Current.enable_texture_replacement) {
-            void* repTex = TextureManager::GetReplacementTexture(texName, false);
+            void* repTex = TextureManager::GetReplacementTexture(texName, false, tex);
             if (repTex) {
                 return repTex;
             }
         }
 
-        if (Config::Current.dump_textures && !TextureManager::HasReplacement(texName, false)) {
+        if (Config::Current.dump_textures && !TextureManager::HasReplacement(texName, false, tex)) {
             TextureManager::DumpTexture(tex, texName, false);
         }
 
+        {
+            std::unique_lock<std::shared_mutex> lock(s_unreplacedMutex);
+            s_unreplacedTextures[tex] = texId;
+        }
         return tex;
     }
 
     static void Hook_UITexture_set_mainTexture(void* __this, void* texture, const void* method) {
+        // Do NOT propagate __this (UITexture widget) bundle origin onto assigned textures:
+        // a widget from one bundle often receives runtime-generated or external textures (e.g. MixTexture).
         if (texture && (Config::Current.enable_texture_replacement || Config::Current.dump_textures)) {
             texture = ProcessTextureWidget(__this, texture);
         }
@@ -323,36 +424,117 @@ namespace TextureHook {
         return tex;
     }
 
-    static void Hook_Material_set_mainTexture(void* __this, void* texture) {
-        if (texture && TextureManager::IsObjectAlive(texture) && (Config::Current.enable_texture_replacement || Config::Current.dump_textures)) {
+    typedef void (*MaterialSetTextureByNameFn)(void* mat, Il2CppString* name, void* value, const void* method);
+    typedef void (*MaterialSetTextureByIdFn)(void* mat, int32_t nameID, void* value, const void* method);
+    typedef void* (*MaterialGetTextureByNameFn)(void* mat, Il2CppString* name, const void* method);
+
+    static MaterialSetTextureByNameFn o_Material_SetTextureByName = nullptr;
+    static MaterialSetTextureByNameFn pMaterialSetTextureByName = nullptr;
+    static MaterialSetTextureByIdFn o_Material_SetTextureById = nullptr;
+    static MaterialGetTextureByNameFn pMaterialGetTextureByName = nullptr;
+
+    static void* SafeCallMaterialGetTextureByName(MaterialGetTextureByNameFn fn, void* mat, Il2CppString* name) {
+        if (!fn || !mat || !name) return nullptr;
+        __try {
+            return fn(mat, name, nullptr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return nullptr;
+        }
+    }
+
+    static void SafeCallMaterialSetTextureByName(MaterialSetTextureByNameFn fn, void* mat, Il2CppString* name, void* tex, const void* method) {
+        if (!fn || !mat || !name) return;
+        __try {
+            fn(mat, name, tex, method);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
+    static void SafeCallMaterialSetTextureById(MaterialSetTextureByIdFn fn, void* mat, int32_t nameID, void* tex, const void* method) {
+        if (!fn || !mat) return;
+        __try {
+            fn(mat, nameID, tex, method);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
+    static void* ResolveMaterialTextureReplacement(void* mat, void* texture) {
+        if (!texture) return texture;
+        if (TextureManager::IsReplacementTexture(texture)) {
+            return texture;
+        }
+
+        // Do NOT propagate Material bundle origin onto assigned textures (e.g. runtime MixTexture)
+        (void)mat;
+
+        if (TextureManager::IsObjectAlive(texture) && (Config::Current.enable_texture_replacement || Config::Current.dump_textures)) {
             std::string texName = GetUnityObjectName(texture);
             if (!texName.empty()) {
                 CleanName(texName);
                 if (TextureManager::IsAtlas(texName, texture)) {
                     if (Config::Current.enable_texture_replacement) {
-                        void* repTex = TextureManager::GetReplacementTexture(texName, true);
+                        void* repTex = TextureManager::GetReplacementTexture(texName, true, texture);
                         if (repTex) {
-                            texture = repTex;
+                            return repTex;
                         }
                     }
                 } else {
                     bool replaced = false;
                     if (Config::Current.enable_texture_replacement) {
-                        void* repTex = TextureManager::GetReplacementTexture(texName, false);
+                        void* repTex = TextureManager::GetReplacementTexture(texName, false, texture);
                         if (repTex) {
                             texture = repTex;
                             replaced = true;
                         }
                     }
-                    if (!replaced && Config::Current.dump_textures && !TextureManager::HasReplacement(texName, false)) {
+                    if (!replaced && Config::Current.dump_textures && !TextureManager::HasReplacement(texName, false, texture)) {
                         TextureManager::DumpTexture(texture, texName, false);
                     }
                 }
             }
         }
+        return texture;
+    }
+
+    static void TryReplaceMaterialAlphaTex(void* mat) {
+        static thread_local bool s_inAlphaCheck = false;
+        if (s_inAlphaCheck || !mat || !Config::Current.enable_texture_replacement) return;
+        MaterialSetTextureByNameFn setFn = o_Material_SetTextureByName ? o_Material_SetTextureByName : pMaterialSetTextureByName;
+        if (!pMaterialGetTextureByName || !setFn) return;
+
+        s_inAlphaCheck = true;
+        Il2CppString* alphaProp = Il2CppUtils::Utf8ToIl2CppString("_AlphaTex");
+        if (alphaProp) {
+            void* curAlpha = SafeCallMaterialGetTextureByName(pMaterialGetTextureByName, mat, alphaProp);
+            if (curAlpha && !TextureManager::IsReplacementTexture(curAlpha)) {
+                void* repAlpha = ResolveMaterialTextureReplacement(mat, curAlpha);
+                if (repAlpha && repAlpha != curAlpha) {
+                    SafeCallMaterialSetTextureByName(setFn, mat, alphaProp, repAlpha, nullptr);
+                }
+            }
+        }
+        s_inAlphaCheck = false;
+    }
+
+    static void Hook_Material_set_mainTexture(void* __this, void* texture) {
+        texture = ResolveMaterialTextureReplacement(__this, texture);
 
         if (o_Material_set_mainTexture) {
             SafeSetMaterialTexture(o_Material_set_mainTexture, __this, texture);
+        }
+
+        TryReplaceMaterialAlphaTex(__this);
+    }
+
+    static void Hook_Material_SetTextureByName(void* __this, Il2CppString* name, void* value, const void* method) {
+        value = ResolveMaterialTextureReplacement(__this, value);
+        if (o_Material_SetTextureByName) {
+            SafeCallMaterialSetTextureByName(o_Material_SetTextureByName, __this, name, value, method);
+        }
+    }
+
+    static void Hook_Material_SetTextureById(void* __this, int32_t nameID, void* value, const void* method) {
+        value = ResolveMaterialTextureReplacement(__this, value);
+        if (o_Material_SetTextureById) {
+            SafeCallMaterialSetTextureById(o_Material_SetTextureById, __this, nameID, value, method);
         }
     }
 
@@ -425,12 +607,60 @@ namespace TextureHook {
             }
         }
 
-        // 4. Hook Material::set_mainTexture
+        // 4. Hook Material::set_mainTexture, Material::SetTexture(string/int) & resolve GetTexture(string)
         void* pMatSet = Il2CppUtils::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "Material", "set_mainTexture", 1);
         if (pMatSet) {
             if (Hook::CreateHook(pMatSet, (void*)Hook_Material_set_mainTexture, (void**)&o_Material_set_mainTexture)) {
                 Logger::Log("[Texture] Hooked Material::set_mainTexture.");
             }
+        }
+
+        Il2CppClass* matKlass = Il2CppUtils::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Material");
+        if (matKlass && Il2Cpp::il2cpp_class_get_methods && Il2Cpp::il2cpp_method_get_name && Il2Cpp::il2cpp_method_get_param_count) {
+            void* iter = nullptr;
+            const MethodInfo* m = nullptr;
+            while ((m = Il2Cpp::il2cpp_class_get_methods(matKlass, &iter)) != nullptr) {
+                const char* mName = Il2Cpp::il2cpp_method_get_name(m);
+                if (!mName) continue;
+                uint32_t pCount = Il2Cpp::il2cpp_method_get_param_count(m);
+                const char* p0Type = nullptr;
+                if (pCount >= 1 && Il2Cpp::il2cpp_method_get_param && Il2Cpp::il2cpp_type_get_name) {
+                    const Il2CppType* t0 = Il2Cpp::il2cpp_method_get_param(m, 0);
+                    if (t0) p0Type = Il2Cpp::il2cpp_type_get_name(t0);
+                }
+                const char* p0Name = (pCount >= 1 && Il2Cpp::il2cpp_method_get_param_name)
+                    ? Il2Cpp::il2cpp_method_get_param_name(m, 0) : nullptr;
+                if (strstr(mName, "Texture")) {
+                    char dbg[256];
+                    snprintf(dbg, sizeof(dbg), "[Texture] Material method: %s (argc=%u, p0Type=%s, p0Name=%s)",
+                             mName, pCount, p0Type ? p0Type : "null", p0Name ? p0Name : "null");
+                    Logger::Log(dbg);
+                }
+                bool isStrParam = (p0Type && (strcmp(p0Type, "System.String") == 0 || strstr(p0Type, "String") != nullptr || strcmp(p0Type, "string") == 0)) ||
+                                  (p0Name && (strcmp(p0Name, "name") == 0 || strcmp(p0Name, "propertyName") == 0));
+                bool isIntParam = (p0Type && (strcmp(p0Type, "System.Int32") == 0 || strstr(p0Type, "Int32") != nullptr || strcmp(p0Type, "int") == 0)) ||
+                                  (p0Name && (strcmp(p0Name, "nameID") == 0 || (strcmp(p0Name, "name") == 0 && !isStrParam)));
+
+                if (strcmp(mName, "GetTexture") == 0 && pCount == 1 && isStrParam && !pMaterialGetTextureByName) {
+                    pMaterialGetTextureByName = (MaterialGetTextureByNameFn)Il2Cpp::il2cpp_method_get_pointer(m);
+                } else if (strcmp(mName, "SetTexture") == 0 && pCount == 2 && isStrParam && !pMaterialSetTextureByName) {
+                    void* addr = Il2Cpp::il2cpp_method_get_pointer(m);
+                    pMaterialSetTextureByName = (MaterialSetTextureByNameFn)addr;
+                    if (addr && Hook::CreateHook(addr, (void*)Hook_Material_SetTextureByName, (void**)&o_Material_SetTextureByName)) {
+                        Logger::Log("[Texture] Hooked Material::SetTexture(string, Texture).");
+                    }
+                } else if ((strcmp(mName, "SetTexture") == 0 || strcmp(mName, "SetTextureImpl") == 0) &&
+                           pCount == 2 && isIntParam && !o_Material_SetTextureById) {
+                    void* addr = Il2Cpp::il2cpp_method_get_pointer(m);
+                    if (addr && Hook::CreateHook(addr, (void*)Hook_Material_SetTextureById, (void**)&o_Material_SetTextureById)) {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg), "[Texture] Hooked Material::%s(int, Texture).", mName);
+                        Logger::Log(msg);
+                    }
+                }
+            }
+        } else {
+            Logger::Log("[Texture] Material class or method reflection unavailable for SetTexture hooks.");
         }
 
         return true;

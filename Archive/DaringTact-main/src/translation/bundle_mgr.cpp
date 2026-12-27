@@ -29,17 +29,32 @@ namespace BundleManager {
         return s;
     }
 
-    static void RegisterFile(const std::string& fullPath, const std::string& relPath) {
+    static bool IsMetadataOrNonAssetFile(const std::string& lowerFilename) {
+        if (lowerFilename.empty() || lowerFilename[0] == '.') return true;
+        if (lowerFilename == "thumbs.db") return true;
+        size_t dot = lowerFilename.rfind('.');
+        if (dot == std::string::npos) return false;
+        std::string ext = lowerFilename.substr(dot);
+        return ext == ".json" || ext == ".txt" || ext == ".md" ||
+               ext == ".tmp"  || ext == ".bak" || ext == ".log" ||
+               ext == ".meta";
+    }
+
+    static bool RegisterFile(const std::string& fullPath, const std::string& relPath) {
         std::string normRel = NormalizeSlashes(relPath);
         std::string lowerRel = ToLower(normRel);
+
+        size_t slash = normRel.find_last_of('/');
+        std::string filename = (slash != std::string::npos) ? normRel.substr(slash + 1) : normRel;
+        std::string lowerFilename = ToLower(filename);
+        if (IsMetadataOrNonAssetFile(lowerFilename)) {
+            return false;
+        }
 
         // 1. Full relative path: e.g. "bundles/storydata_movie_200000103.unity3d"
         g_overrideMap[lowerRel] = fullPath;
 
         // 2. Strip folder prefix: e.g. "storydata_movie_200000103.unity3d"
-        size_t slash = normRel.find_last_of('/');
-        std::string filename = (slash != std::string::npos) ? normRel.substr(slash + 1) : normRel;
-        std::string lowerFilename = ToLower(filename);
         g_overrideMap[lowerFilename] = fullPath;
 
         // 3. Official Cygames logical prefixes:
@@ -69,6 +84,7 @@ namespace BundleManager {
             g_overrideMap["a/" + noExt] = fullPath;
             g_overrideMap["b/" + noExt] = fullPath;
         }
+        return true;
     }
 
     static void ScanDirectoryRecursive(const std::string& rootDir, const std::string& subDir, const std::string& category, size_t& count) {
@@ -91,8 +107,9 @@ namespace BundleManager {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 ScanDirectoryRecursive(rootDir, relPath, category, count);
             } else {
-                RegisterFile(fullPath, category + "/" + NormalizeSlashes(relPath));
-                count++;
+                if (RegisterFile(fullPath, category + "/" + NormalizeSlashes(relPath))) {
+                    count++;
+                }
             }
         } while (FindNextFileA(hFind, &fd));
 
@@ -100,7 +117,6 @@ namespace BundleManager {
     }
 
     bool Init() {
-        g_translationsDir = Config::GetModDirectory() + "/translations";
         Reload();
         return true;
     }
@@ -112,7 +128,11 @@ namespace BundleManager {
         g_movieCount = 0;
         g_audioCount = 0;
 
-        g_translationsDir = Config::GetModDirectory() + "/translations";
+        std::string modDir = Config::GetModDirectory();
+        g_translationsDir = modDir + "/translations";
+        if (GetFileAttributesA(g_translationsDir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            g_translationsDir = modDir;
+        }
         std::string bundlesDir = g_translationsDir + "/bundles";
         std::string moviesDir  = g_translationsDir + "/movies";
         std::string audioDir   = g_translationsDir + "/audio";
@@ -157,14 +177,18 @@ namespace BundleManager {
     }
 
     bool IsCustomPath(const std::string& path) {
-        if (path.empty() || g_translationsDir.empty()) return false;
+        if (path.empty()) return false;
+        std::string transDirCopy;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (g_translationsDir.empty()) return false;
+            transDirCopy = g_translationsDir;
+        }
         std::string normPath = ToLower(NormalizeSlashes(path));
-        std::string normTrans = ToLower(NormalizeSlashes(g_translationsDir));
+        std::string normTrans = ToLower(NormalizeSlashes(transDirCopy));
         return normPath.find(normTrans) != std::string::npos ||
                normPath.find("/daringtact/translations/") != std::string::npos ||
-               normPath.find("\\daringtact\\translations\\") != std::string::npos ||
-               normPath.find("/translations/") != std::string::npos ||
-               normPath.find("\\translations\\") != std::string::npos;
+               normPath.find("/translations/") != std::string::npos;
     }
 
     size_t GetBundleCount() {

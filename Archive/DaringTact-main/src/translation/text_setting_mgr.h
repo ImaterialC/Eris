@@ -57,6 +57,8 @@ namespace TextSettingManager {
     void Reload();
 
     bool GetSetting(const std::string& hierarchyPath, TextSetting& outSetting);
+    void SetOrUpdateSetting(const std::string& hierarchyPath, const TextSetting& setting);
+    bool SaveSettingsToFile();
     std::string GetGlobalFontName();
     bool HasAnySettings();
 }

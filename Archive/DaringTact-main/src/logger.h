@@ -4,23 +4,20 @@
 #include <stdarg.h>
 #include <string>
 #include <time.h>
+#include <mutex>
 
 #include "config.h"
+
+namespace LoggerDetail {
+    inline std::mutex& GetLogMutex() {
+        static std::mutex s_mutex;
+        return s_mutex;
+    }
+}
 
 #ifdef _WIN32
 
 inline void Log(const char* fmt, ...) {
-    static char logPath[MAX_PATH] = { 0 };
-    if (logPath[0] == 0) {
-        char dirPath[MAX_PATH] = { 0 };
-        GetModuleFileNameA(nullptr, dirPath, MAX_PATH);
-        char* lastSlash = strrchr(dirPath, '\\');
-        if (lastSlash) *(lastSlash + 1) = 0;
-        strcat_s(dirPath, "DaringTact");
-        CreateDirectoryA(dirPath, nullptr);
-        snprintf(logPath, sizeof(logPath), "%s\\daring_tact.log", dirPath);
-    }
-
     char buffer[2048];
     va_list va;
     va_start(va, fmt);
@@ -33,6 +30,18 @@ inline void Log(const char* fmt, ...) {
             buffer[len] = '\n';
             buffer[len + 1] = '\0';
         }
+    }
+
+    std::lock_guard<std::mutex> lock(LoggerDetail::GetLogMutex());
+    static char logPath[MAX_PATH] = { 0 };
+    if (logPath[0] == 0) {
+        char dirPath[MAX_PATH] = { 0 };
+        GetModuleFileNameA(nullptr, dirPath, MAX_PATH);
+        char* lastSlash = strrchr(dirPath, '\\');
+        if (lastSlash) *(lastSlash + 1) = 0;
+        strcat_s(dirPath, "DaringTact");
+        CreateDirectoryA(dirPath, nullptr);
+        snprintf(logPath, sizeof(logPath), "%s\\daringtact.log", dirPath);
     }
 
     FILE* f = nullptr;
@@ -59,6 +68,7 @@ inline void Log(const char* fmt, ...) {
 
     std::string modDir = Config::GetModDirectory();
     if (!modDir.empty()) {
+        std::lock_guard<std::mutex> lock(LoggerDetail::GetLogMutex());
         std::string logPath = modDir + "/daringtact.log";
         FILE* f = fopen(logPath.c_str(), "a");
         if (!f) {
@@ -97,28 +107,37 @@ namespace Logger {
     }
 
     inline void InitSession(const std::string& modDir) {
-#ifdef _WIN32
-        // Clear previous session log file
-        std::string logPath = modDir + "\\daring_tact.log";
-        DeleteFileA(logPath.c_str());
+        {
+            std::lock_guard<std::mutex> lock(LoggerDetail::GetLogMutex());
+            // Clear previous session log file
+            std::string logPath = modDir + "/daringtact.log";
+            DeleteFileA(logPath.c_str());
+            // Older builds used a separatory underscore; drop that file too, so a stale session log
+            // can't be mistaken for the current one.
+            DeleteFileA((modDir + "/daring_tact.log").c_str());
+#ifndef _WIN32
+            DeleteFileA("/data/data/jp.co.cygames.princessconnectredive/files/daringtact.log");
+            DeleteFileA("/data/data/jp.co.cygames.princessconnectredive/files/daring_tact.log");
+#endif
+        }
 
         std::string dumpsDir = Config::GetDumpsDirectory();
         DWORD dumpsAttr = GetFileAttributesA(dumpsDir.c_str());
         if (dumpsAttr != INVALID_FILE_ATTRIBUTES && (dumpsAttr & FILE_ATTRIBUTE_DIRECTORY)) {
             // Clear previous session legacy dump files in Dumps/
-            DeleteFileA((dumpsDir + "\\dumped_ui.json").c_str());
-            DeleteFileA((dumpsDir + "\\dumped_ui.txt").c_str());
-            DeleteFileA((dumpsDir + "\\dumped_db.txt").c_str());
-            DeleteFileA((dumpsDir + "\\dumped_story.txt").c_str());
+            DeleteFileA((dumpsDir + "/dumped_ui.json").c_str());
+            DeleteFileA((dumpsDir + "/dumped_ui.txt").c_str());
+            DeleteFileA((dumpsDir + "/dumped_db.txt").c_str());
+            DeleteFileA((dumpsDir + "/dumped_story.txt").c_str());
 
             // Clear dumped_stories directory in dumpsDir
-            std::string dumpedStoriesPath = dumpsDir + "\\dumped_stories";
+            std::string dumpedStoriesPath = dumpsDir + "/dumped_stories";
             WIN32_FIND_DATAA fd;
-            HANDLE hFind = FindFirstFileA((dumpedStoriesPath + "\\*").c_str(), &fd);
+            HANDLE hFind = FindFirstFileA((dumpedStoriesPath + "/*").c_str(), &fd);
             if (hFind != INVALID_HANDLE_VALUE) {
                 do {
                     if (strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0) {
-                        DeleteFileA((dumpedStoriesPath + "\\" + fd.cFileName).c_str());
+                        DeleteFileA((dumpedStoriesPath + "/" + fd.cFileName).c_str());
                     }
                 } while (FindNextFileA(hFind, &fd));
                 FindClose(hFind);
@@ -126,17 +145,11 @@ namespace Logger {
         }
 
         // Also clean legacy translations dump files if present
-        DeleteFileA((modDir + "\\translations\\dumped_ui.json").c_str());
-        DeleteFileA((modDir + "\\translations\\dumped_ui.txt").c_str());
-        DeleteFileA((modDir + "\\translations\\dumped_db.txt").c_str());
-        DeleteFileA((modDir + "\\translations\\dumped_story.txt").c_str());
+        DeleteFileA((modDir + "/translations/dumped_ui.json").c_str());
+        DeleteFileA((modDir + "/translations/dumped_ui.txt").c_str());
+        DeleteFileA((modDir + "/translations/dumped_db.txt").c_str());
+        DeleteFileA((modDir + "/translations/dumped_story.txt").c_str());
 
         ::Log("=== Princess Connect Re:Dive JP - DaringTact Mod Started ===");
-#else
-        std::string logPath = modDir + "/daringtact.log";
-        remove(logPath.c_str());
-        remove("/data/data/jp.co.cygames.princessconnectredive/files/daringtact.log");
-        ::Log("=== Princess Connect Re:Dive JP - DaringTact Mod Started ===");
-#endif
     }
 }

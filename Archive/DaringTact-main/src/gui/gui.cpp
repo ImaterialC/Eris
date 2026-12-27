@@ -6,9 +6,13 @@
 #include "translation/text_setting_mgr.h"
 #include "translation/bundle_mgr.h"
 #include "hooks/graphics_hook.h"
+#include "hooks/story_hook.h"
 #include "hooks/ui_hook.h"
+#include "updater/ota_updater.h"
+#include "il2cpp/il2cpp_utils.h"
 #include "hook/detour.h"
 #include "logger.h"
+#include "plugin/plugin_mgr.h"
 #include "imgui.h"
 #include "backends/imgui_impl_win32.h"
 #include "backends/imgui_impl_dx11.h"
@@ -18,8 +22,7 @@
 #include <dxgi.h>
 #include <string>
 #include <atomic>
-#include <algorithm>
-#include <filesystem>
+#include <mutex>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -36,6 +39,53 @@ namespace GUI {
 
     static std::string s_statusMessage = "";
     static DWORD s_statusMessageTime = 0;
+    static std::atomic<bool> s_isRebindingHotkey{ false };
+    static std::atomic<bool> s_suppressHotkeyUntilRelease{ false };
+
+    static bool IsModifierOnlyVK(int vk) {
+        return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+               vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+               vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+               vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS;
+    }
+
+    static std::string GetVirtualKeyName(int vk) {
+        if (vk >= VK_F1 && vk <= VK_F24) {
+            return "F" + std::to_string(vk - VK_F1 + 1);
+        }
+        switch (vk) {
+            case VK_INSERT: return "Insert";
+            case VK_DELETE: return "Delete";
+            case VK_HOME:   return "Home";
+            case VK_END:    return "End";
+            case VK_PRIOR:  return "PageUp";
+            case VK_NEXT:   return "PageDown";
+            case VK_PAUSE:  return "Pause";
+            case VK_SCROLL: return "ScrollLock";
+            case VK_SNAPSHOT: return "PrintScreen";
+            case VK_TAB:    return "Tab";
+            case VK_RETURN: return "Enter";
+            case VK_SPACE:  return "Space";
+            case VK_BACK:   return "Backspace";
+            case VK_LEFT:   return "Left";
+            case VK_RIGHT:  return "Right";
+            case VK_UP:     return "Up";
+            case VK_DOWN:   return "Down";
+            default: break;
+        }
+        UINT scanCode = MapVirtualKeyA((UINT)vk, MAPVK_VK_TO_VSC);
+        if (scanCode != 0) {
+            LONG lParam = (LONG)(scanCode << 16);
+            if (vk == VK_DIVIDE || vk == VK_NUMLOCK) {
+                lParam |= (1 << 24);
+            }
+            char nameBuf[64] = {};
+            if (GetKeyNameTextA(lParam, nameBuf, sizeof(nameBuf)) > 0 && nameBuf[0] != '\0') {
+                return std::string(nameBuf);
+            }
+        }
+        return "Key 0x" + std::to_string(vk);
+    }
 
     static LRESULT CALLBACK GameWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 
@@ -139,6 +189,8 @@ namespace GUI {
     }
 
     void InitUser32Hooks() {
+        static std::mutex s_user32HookMutex;
+        std::lock_guard<std::mutex> lock(s_user32HookMutex);
         static bool s_installed = false;
         if (s_installed) return;
         s_installed = true;
@@ -185,12 +237,14 @@ namespace GUI {
     }
 
     void ToggleMenu() {
-        static DWORD s_lastToggleTick = 0;
+        static std::atomic<DWORD> s_lastToggleTick{ 0 };
         DWORD now = GetTickCount();
-        if (now - s_lastToggleTick < 200) return; // 200ms debounce
-        s_lastToggleTick = now;
-        g_bIsOpen = !g_bIsOpen.load();
-        Log("[DaringTact] Menu toggled: %s\n", g_bIsOpen.load() ? "OPEN" : "CLOSED");
+        DWORD prev = s_lastToggleTick.load(std::memory_order_relaxed);
+        if (now - prev < 200) return; // 200ms debounce
+        if (!s_lastToggleTick.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
+        bool next = !g_bIsOpen.load(std::memory_order_relaxed);
+        g_bIsOpen.store(next, std::memory_order_relaxed);
+        Log("[DaringTact] Menu toggled: %s\n", next ? "OPEN" : "CLOSED");
     }
 
     static void CreateRenderTarget(IDXGISwapChain* pSwapChain) {
@@ -311,19 +365,46 @@ namespace GUI {
             return 0;
         }
 
-        // Toggle menu hotkey (F1, Insert, or configured menu_hotkey) check
-        if (uMsg == WM_KEYDOWN && ((int)wParam == Config::Current.menu_hotkey || wParam == VK_INSERT || wParam == VK_F1)) {
+        // Hotkey rebinding capture (active only while waiting for a key press in Status & Info)
+        if (s_isRebindingHotkey.load()) {
+            if (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN) {
+                bool isRepeat = (lParam & (1 << 30)) != 0;
+                int vk = (int)wParam;
+                if (!isRepeat) {
+                    if (vk == VK_ESCAPE) {
+                        s_isRebindingHotkey.store(false);
+                        s_suppressHotkeyUntilRelease.store(true);
+                    } else if (vk > 0 && vk < 256 && !IsModifierOnlyVK(vk)) {
+                        Config::Current.menu_hotkey.store(vk);
+                        Config::Save();
+                        s_isRebindingHotkey.store(false);
+                        s_suppressHotkeyUntilRelease.store(true);
+                    }
+                }
+                return 0;
+            }
+            if (uMsg == WM_CHAR || uMsg == WM_SYSCHAR) {
+                return 0;
+            }
+        }
+
+        // Toggle menu hotkey check
+        int configuredHotkey = Config::Current.menu_hotkey.load();
+        if (configuredHotkey <= 0 || configuredHotkey >= 256) configuredHotkey = VK_F1;
+        if ((uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN) && (int)wParam == configuredHotkey) {
             bool isRepeat = (lParam & (1 << 30)) != 0;
-            if (!isRepeat) {
+            if (!isRepeat && !s_suppressHotkeyUntilRelease.load()) {
                 ToggleMenu();
             }
-            return true;
+            return 0;
         }
 
         // Close menu with Escape key if open
         if (g_bIsOpen.load() && uMsg == WM_KEYDOWN && wParam == VK_ESCAPE) {
-            ToggleMenu();
-            return true;
+            if (!s_suppressHotkeyUntilRelease.load()) {
+                ToggleMenu();
+            }
+            return 0;
         }
 
         if (!o_GameWndProc) {
@@ -332,15 +413,15 @@ namespace GUI {
 
         if (g_bIsOpen.load()) {
             if (ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam)) {
-                return true;
+                return 0;
             }
 
             ImGuiIO& io = ImGui::GetIO();
             if (io.WantCaptureMouse && (uMsg >= WM_MOUSEFIRST && uMsg <= WM_MOUSELAST)) {
-                return true;
+                return 0;
             }
             if (io.WantCaptureKeyboard && (uMsg >= WM_KEYFIRST && uMsg <= WM_KEYLAST)) {
-                return true;
+                return 0;
             }
         }
 
@@ -478,12 +559,18 @@ namespace GUI {
         float frameTimeMs = (currentFps > 0.0f) ? (1000.0f / currentFps) : 0.0f;
 
         bool open = g_bIsOpen.load();
-        if (!ImGui::Begin("Princess Connect! Re:Dive - DaringTact Settings [F1]", &open, ImGuiWindowFlags_NoCollapse)) {
+        int curHotkeyVk = Config::Current.menu_hotkey.load();
+        if (curHotkeyVk <= 0 || curHotkeyVk >= 256) curHotkeyVk = VK_F1;
+        std::string curHotkeyName = GetVirtualKeyName(curHotkeyVk);
+        std::string windowTitle = "Princess Connect! Re:Dive - DaringTact Settings [" + curHotkeyName + "]###DaringTactSettingsWindow";
+        if (!ImGui::Begin(windowTitle.c_str(), &open, ImGuiWindowFlags_NoCollapse)) {
             g_bIsOpen.store(open);
+            if (!open) s_isRebindingHotkey.store(false);
             ImGui::End();
             return;
         }
         g_bIsOpen.store(open);
+        if (!open) s_isRebindingHotkey.store(false);
 
         if (ImGui::BeginTabBar("DaringTactTabs")) {
             // TAB 1: GRAPHICS & DISPLAY
@@ -512,7 +599,7 @@ namespace GUI {
                 if (GraphicsHook::IsInBattle()) {
                     ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Status: In Battle (Strict 30/60 FPS enforced for game sync & ban safety)");
                 } else {
-                    ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.0f), "Status: Menus / Story Mode (Active Cap: %d FPS)", Config::Current.target_fps);
+                    ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.0f), "Status: Menus / Story Mode (Active Cap: %d FPS)", Config::Current.target_fps.load());
                 }
 
                 bool vsync = Config::Current.vsync;
@@ -576,46 +663,19 @@ namespace GUI {
             // TAB 2: TRANSLATIONS
             if (ImGui::BeginTabItem("Translations")) {
                 ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Localization Layers");
+                ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Localization Controls");
                 ImGui::Separator();
 
-                bool uiTrans = Config::Current.enable_ui_translation;
-                if (ImGui::Checkbox("Translate UI & Menus (const_text & ui_paths)", &uiTrans)) {
-                    Config::Current.enable_ui_translation = uiTrans;
+                bool allTrans = Config::Current.enable_ui_translation.load() ||
+                                Config::Current.enable_master_translation.load() ||
+                                Config::Current.enable_story_translation.load();
+                if (ImGui::Checkbox("Enable All Translations", &allTrans)) {
+                    Config::Current.enable_ui_translation = allTrans;
+                    Config::Current.enable_master_translation = allTrans;
+                    Config::Current.enable_story_translation = allTrans;
+                    Config::Current.enable_texture_replacement = allTrans;
                     Config::Save();
                     UIHook::RequestRefreshLabels();
-                }
-
-                bool masterTrans = Config::Current.enable_master_translation;
-                if (ImGui::Checkbox("Translate Master DB (Characters, Skills, Items)", &masterTrans)) {
-                    Config::Current.enable_master_translation = masterTrans;
-                    Config::Save();
-                }
-
-                bool storyTrans = Config::Current.enable_story_translation;
-                if (ImGui::Checkbox("Translate Story Dialogue & Choices", &storyTrans)) {
-                    Config::Current.enable_story_translation = storyTrans;
-                    Config::Save();
-                }
-
-                bool texTrans = Config::Current.enable_texture_replacement;
-                if (ImGui::Checkbox("Translate Textures & Atlases (DaringTact/translations/textures)", &texTrans)) {
-                    Config::Current.enable_texture_replacement = texTrans;
-                    Config::Save();
-                }
-
-                bool customFont = Config::Current.enable_custom_font;
-                if (ImGui::Checkbox("Custom Font Replacement (DaringTact/translations/fonts)", &customFont)) {
-                    Config::Current.enable_custom_font = customFont;
-                    Config::Save();
-                    UIHook::SyncUIFonts();
-                }
-
-                bool textSettings = Config::Current.enable_text_settings;
-                if (ImGui::Checkbox("Text Layout & Sizing Overrides (text_settings.json)", &textSettings)) {
-                    Config::Current.enable_text_settings = textSettings;
-                    Config::Save();
-                    UIHook::SyncUIFonts();
                 }
 
                 bool bundleRedir = Config::Current.enable_bundle_redirection;
@@ -624,31 +684,23 @@ namespace GUI {
                     Config::Save();
                 }
 
-                ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Asset Auto-Dumper");
-                ImGui::Separator();
-
-                bool dumpStrings = Config::Current.dump_missing_strings;
-                if (ImGui::Checkbox("Dump Untranslated Strings to Disk", &dumpStrings)) {
-                    Config::Current.dump_missing_strings = dumpStrings;
-                    Config::Save();
-                }
-
-                bool dumpTextures = Config::Current.dump_textures;
-                if (ImGui::Checkbox("Dump Textures & Atlases to Disk (DaringTact/Dumps/dumped_textures/[Atlas|Texture2D])", &dumpTextures)) {
-                    Config::Current.dump_textures = dumpTextures;
+                bool cornerGesture = Config::Current.enable_corner_gesture;
+                if (ImGui::Checkbox("Enable Top-Left Corner 5x Tap Menu Gesture", &cornerGesture)) {
+                    Config::Current.enable_corner_gesture = cornerGesture;
                     Config::Save();
                 }
 
                 ImGui::Spacing();
                 ImGui::Spacing();
                 if (ImGui::Button("Reload Translations from Disk", ImVec2(240, 32))) {
-                    Translation::Reload();
+                    Translation::Reload(); // Also reloads TextureManager
                     FontManager::Reload();
                     TextSettingManager::Reload();
                     BundleManager::Reload();
+                    StoryHook::OnReloadTranslations();
+                    Il2CppUtils::ClearStringCache();
                     UIHook::RequestRefreshLabels();
-                    s_statusMessage = "Translations & layout settings reloaded successfully!";
+                    s_statusMessage = "Translations, textures & layout settings reloaded successfully!";
                     s_statusMessageTime = GetTickCount();
                 }
 
@@ -660,33 +712,59 @@ namespace GUI {
                 ImGui::EndTabItem();
             }
 
-            // TAB 3: STATUS & METRICS
+            // TAB 3: PATCH UPDATES
+            if (ImGui::BeginTabItem("Patch Updates")) {
+                static std::once_flag s_otaInitOnce;
+                std::call_once(s_otaInitOnce, []() { OtaUpdater::Init(); });
+
+                ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Native Translation Pack & Patch Update Notifier");
+                ImGui::Text("Installed Version: %s", OtaUpdater::GetInstalledVersion().c_str());
+                std::string remoteVer = OtaUpdater::GetRemoteVersion();
+                if (!remoteVer.empty()) {
+                    ImGui::Text("Latest Published Version: %s", remoteVer.c_str());
+                }
+                if (OtaUpdater::IsUpdateAvailable()) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "Update Available: %s", OtaUpdater::GetStatusMessage().c_str());
+                } else {
+                    ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.6f, 1.0f), "Status: %s", OtaUpdater::GetStatusMessage().c_str());
+                }
+                ImGui::ProgressBar(OtaUpdater::GetSyncProgressPercent() / 100.0f, ImVec2(-1.0f, 0.0f));
+                ImGui::Separator();
+
+                if (ImGui::Button("Check for Patch Updates", ImVec2(240, 30))) {
+                    OtaUpdater::CheckForPatchUpdateAsync();
+                }
+                ImGui::EndTabItem();
+            }
+
+            // TAB 4: STATUS & INFO
             if (ImGui::BeginTabItem("Status & Info")) {
                 ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Translation Cache Metrics");
+                ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Debug Settings");
                 ImGui::Separator();
-
-                ImGui::BulletText("ConstText IDs Cached: %zu", Translation::GetLoadedConstTextCount());
-                ImGui::BulletText("UI Path Entries Cached: %zu (%zu Paths)", Translation::GetLoadedUIPathCount(), Translation::GetLoadedUIPathNodeCount());
-                ImGui::BulletText("MasterDB Entries Cached: %zu (%zu Tables)", Translation::GetLoadedMasterDBCount(), Translation::GetLoadedMasterDBTableCount());
-                ImGui::BulletText("Story Lines Cached: %zu", Translation::GetLoadedStoryCount());
-                ImGui::BulletText("Story Timelines Loaded: %zu", Translation::GetLoadedStoryTimelineCount());
-                ImGui::BulletText("Custom Textures Loaded: %zu", TextureManager::GetLoadedTextureCount());
-                ImGui::BulletText("Textures Dumped: %zu", TextureManager::GetDumpedTextureCount());
-                ImGui::BulletText("Custom Bundles Loaded: %zu", BundleManager::GetBundleCount());
-                ImGui::BulletText("Custom Movies Loaded: %zu", BundleManager::GetMovieCount());
-                ImGui::BulletText("Custom Audio Loaded: %zu", BundleManager::GetAudioCount());
-                ImGui::BulletText("Active Custom Font: %s", FontManager::HasCustomFont() ? FontManager::GetDefaultFontName().c_str() : "None (Default Game Font)");
-                ImGui::BulletText("Text Layout Settings: %s", TextSettingManager::HasAnySettings() ? "Loaded (DaringTact/translations/text_settings.json)" : "None");
+                bool tlDebug = Config::Current.enable_translation_debug.load();
+                if (ImGui::Checkbox("Enable translation debug settings", &tlDebug)) {
+                    Config::Current.enable_translation_debug = tlDebug;
+                    Config::Save();
+                }
 
                 ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Active Story Timeline");
+                ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Menu Hotkey");
                 ImGui::Separator();
-                int32_t activeStory = Translation::GetActiveStoryId();
-                if (activeStory <= 0) {
-                    ImGui::BulletText("Active Story ID: None (Common)");
+                if (s_isRebindingHotkey.load()) {
+                    ImGui::Button("Press any key... (Esc to cancel)##rebind_hotkey", ImVec2(280, 28));
                 } else {
-                    ImGui::BulletText("Active Story ID: %d (saving to storytimeline_%d.json)", activeStory, activeStory);
+                    std::string btnLabel = "Menu Hotkey: " + curHotkeyName + " (Click to Rebind)##rebind_hotkey";
+                    if (ImGui::Button(btnLabel.c_str(), ImVec2(280, 28))) {
+                        s_isRebindingHotkey.store(true);
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Reset (F1)##reset_hotkey", ImVec2(100, 28))) {
+                    s_isRebindingHotkey.store(false);
+                    s_suppressHotkeyUntilRelease.store(false);
+                    Config::Current.menu_hotkey.store(VK_F1);
+                    Config::Save();
                 }
 
                 ImGui::Spacing();
@@ -694,9 +772,381 @@ namespace GUI {
                 ImGui::Separator();
                 ImGui::Text("DaringTact - Princess Connect! Re:Dive JP Proxy Mod");
                 ImGui::Text("Renderer: DirectX 11 (ImGui Overlay)");
-                ImGui::Text("Press F1 to open/close this settings panel.");
+                ImGui::Text("Press %s (or 4-finger 4x tap / top-left corner 5x tap) to open/close this settings panel.", curHotkeyName.c_str());
 
                 ImGui::EndTabItem();
+            }
+
+            // TAB 5: PLUGINS
+            if (ImGui::BeginTabItem("Plugins")) {
+                ImGui::Spacing();
+                PluginManager::RenderImGui();
+                ImGui::EndTabItem();
+            }
+
+            // HIDDEN DEBUG TABS (Only visible when "Enable translation debug settings" is checked)
+            if (Config::Current.enable_translation_debug.load()) {
+                // TAB 5: TRANSLATION DEBUG
+                if (ImGui::BeginTabItem("Translation Debug")) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Specific Localization Layers");
+                    ImGui::Separator();
+
+                    bool uiTrans = Config::Current.enable_ui_translation;
+                    if (ImGui::Checkbox("Translate UI & Menus (const_text & ui_paths)", &uiTrans)) {
+                        Config::Current.enable_ui_translation = uiTrans;
+                        Config::Save();
+                        UIHook::RequestRefreshLabels();
+                    }
+
+                    bool masterTrans = Config::Current.enable_master_translation;
+                    if (ImGui::Checkbox("Translate Master DB (Characters, Skills, Items)", &masterTrans)) {
+                        Config::Current.enable_master_translation = masterTrans;
+                        Config::Save();
+                    }
+
+                    bool storyTrans = Config::Current.enable_story_translation;
+                    if (ImGui::Checkbox("Translate Story Dialogue & Choices", &storyTrans)) {
+                        Config::Current.enable_story_translation = storyTrans;
+                        Config::Save();
+                    }
+
+                    bool texTrans = Config::Current.enable_texture_replacement;
+                    if (ImGui::Checkbox("Translate Textures & Atlases (DaringTact/translations/textures)", &texTrans)) {
+                        Config::Current.enable_texture_replacement = texTrans;
+                        Config::Save();
+                    }
+
+                    bool customFont = Config::Current.enable_custom_font;
+                    if (ImGui::Checkbox("Custom Font Replacement (DaringTact/translations/fonts)", &customFont)) {
+                        Config::Current.enable_custom_font = customFont;
+                        Config::Save();
+                        UIHook::SyncUIFonts();
+                    }
+
+                    bool textSettings = Config::Current.enable_text_settings;
+                    if (ImGui::Checkbox("Text Layout & Sizing Overrides (text_settings.json)", &textSettings)) {
+                        Config::Current.enable_text_settings = textSettings;
+                        Config::Save();
+                        UIHook::SyncUIFonts();
+                    }
+
+                    bool autoShrink = Config::Current.auto_shrink_single_line;
+                    if (ImGui::Checkbox("Auto-Shrink Single-Line Labels (Prevents Vertical Overlaps)", &autoShrink)) {
+                        Config::Current.auto_shrink_single_line = autoShrink;
+                        Config::Save();
+                        UIHook::RequestRefreshLabels();
+                    }
+
+                    int fontScale = Config::Current.global_font_scale_pct;
+                    if (ImGui::SliderInt("Global UI Font Scale (%)", &fontScale, 70, 130)) {
+                        Config::Current.global_font_scale_pct = fontScale;
+                        Config::Save();
+                        UIHook::RequestRefreshLabels();
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Asset Auto-Dumper");
+                    ImGui::Separator();
+
+                    bool dumpStrings = Config::Current.dump_missing_strings;
+                    if (ImGui::Checkbox("Dump Untranslated Strings to Disk", &dumpStrings)) {
+                        Config::Current.dump_missing_strings = dumpStrings;
+                        Config::Save();
+                    }
+
+                    bool dumpTextures = Config::Current.dump_textures;
+                    if (ImGui::Checkbox("Dump Textures & Atlases to Disk (DaringTact/Dumps/dumped_textures/[Atlas|Texture2D])", &dumpTextures)) {
+                        Config::Current.dump_textures = dumpTextures;
+                        Config::Save();
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Translation Cache Metrics");
+                    ImGui::Separator();
+
+                    ImGui::BulletText("ConstText IDs Cached: %zu", Translation::GetLoadedConstTextCount());
+                    ImGui::BulletText("UI Path Entries Cached: %zu (%zu Paths)", Translation::GetLoadedUIPathCount(), Translation::GetLoadedUIPathNodeCount());
+                    ImGui::BulletText("MasterDB Entries Cached: %zu (%zu Tables)", Translation::GetLoadedMasterDBCount(), Translation::GetLoadedMasterDBTableCount());
+                    ImGui::BulletText("Story Lines Cached: %zu", Translation::GetLoadedStoryCount());
+                    ImGui::BulletText("Story Timelines Loaded: %zu", Translation::GetLoadedStoryTimelineCount());
+                    ImGui::BulletText("Custom Textures Loaded: %zu", TextureManager::GetLoadedTextureCount());
+                    ImGui::BulletText("Textures Dumped: %zu", TextureManager::GetDumpedTextureCount());
+                    ImGui::BulletText("Custom Bundles Loaded: %zu", BundleManager::GetBundleCount());
+                    ImGui::BulletText("Custom Movies Loaded: %zu", BundleManager::GetMovieCount());
+                    ImGui::BulletText("Custom Audio Loaded: %zu", BundleManager::GetAudioCount());
+                    ImGui::BulletText("Active Custom Font: %s", FontManager::HasCustomFont() ? FontManager::GetDefaultFontName().c_str() : "None (Default Game Font)");
+                    ImGui::BulletText("Text Layout Settings: %s", TextSettingManager::HasAnySettings() ? "Loaded (DaringTact/translations/text_settings.json)" : "None");
+
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.35f, 0.80f, 1.0f, 1.0f), "Active Story Timeline");
+                    ImGui::Separator();
+                    int32_t activeStory = Translation::GetActiveStoryId();
+                    if (activeStory <= 0) {
+                        ImGui::BulletText("Active Story ID: None (Common)");
+                    } else {
+                        ImGui::BulletText("Active Story ID: %d (saving to storytimeline_%d.json)", activeStory, activeStory);
+                    }
+
+                    ImGui::EndTabItem();
+                }
+
+                // TAB 6: LIVE LABEL INSPECTOR
+                if (ImGui::BeginTabItem("Label Inspector")) {
+                    static std::vector<UIHook::InspectorLabelEntry> s_winLabels;
+                    static int s_selIdx = 0;
+                    static int s_editFontSize = 24;
+                    static int s_editOverflow = 0;
+                    static int s_editMaxLines = 1;
+                    static float s_editOffsetX = 0.0f;
+                    static float s_editOffsetY = 0.0f;
+
+                    if (ImGui::Button("Scan Active Screen Labels", ImVec2(220, 28))) {
+                        s_winLabels = UIHook::GetRecentInspectorLabels();
+                        s_selIdx = 0;
+                        if (!s_winLabels.empty()) {
+                            s_editFontSize = s_winLabels[0].curFontSize;
+                            s_editOverflow = s_winLabels[0].curOverflow;
+                            s_editMaxLines = s_winLabels[0].curMaxLines;
+                            s_editOffsetX = s_winLabels[0].offsetX;
+                            s_editOffsetY = s_winLabels[0].offsetY;
+                        }
+                    }
+                    ImGui::Separator();
+
+                    if (s_winLabels.empty()) {
+                        ImGui::TextWrapped("Click 'Scan Active Screen Labels' to inspect currently active NGUI labels and tweak their layout overrides.");
+                    } else {
+                        if (s_selIdx >= (int)s_winLabels.size()) s_selIdx = 0;
+                        if (ImGui::SliderInt("Select Label", &s_selIdx, 0, (int)s_winLabels.size() - 1)) {
+                            const auto& item = s_winLabels[s_selIdx];
+                            s_editFontSize = item.curFontSize;
+                            s_editOverflow = item.curOverflow;
+                            s_editMaxLines = item.curMaxLines;
+                            s_editOffsetX = item.offsetX;
+                            s_editOffsetY = item.offsetY;
+                        }
+                        const auto& item = s_winLabels[s_selIdx];
+                        ImGui::TextWrapped("Path: %s", item.hierarchyPath.c_str());
+                        ImGui::TextWrapped("Text: %s", item.currentText.c_str());
+                        ImGui::Text("Box: %dx%d | OrigFont: %d | CurFont: %d", item.width, item.height, item.origFontSize, item.curFontSize);
+
+                        ImGui::SliderInt("Font Size", &s_editFontSize, 8, 80);
+                        ImGui::SliderInt("Overflow (0=Shrink,1=Clamp,2=Free,3=ResizeH)", &s_editOverflow, 0, 3);
+                        ImGui::SliderInt("Max Lines (0=Unlimited)", &s_editMaxLines, 0, 10);
+                        ImGui::SliderFloat("Offset X", &s_editOffsetX, -200.0f, 200.0f);
+                        ImGui::SliderFloat("Offset Y", &s_editOffsetY, -200.0f, 200.0f);
+
+                        if (ImGui::Button("Apply & Save Override to text_settings.json", ImVec2(320, 30))) {
+                            TextSettingManager::TextSetting ts;
+                            TextSettingManager::GetSetting(item.hierarchyPath, ts);
+                            ts.hasFontSize = true; ts.fontSize = s_editFontSize;
+                            ts.hasOverflow = true; ts.overflow = s_editOverflow;
+                            ts.hasMaxLines = true; ts.maxLines = s_editMaxLines;
+                            ts.hasOffsetX = true; ts.offsetX = s_editOffsetX;
+                            ts.hasOffsetY = true; ts.offsetY = s_editOffsetY;
+                            TextSettingManager::SetOrUpdateSetting(item.hierarchyPath, ts);
+                            TextSettingManager::SaveSettingsToFile();
+                            UIHook::RequestRefreshLabels();
+                        }
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                // TAB 7: TEXT DEBUGGER
+                if (ImGui::BeginTabItem("Text Debugger")) {
+                    static int sectionFilter = 0; // 0=All, 1=UI, 2=Story
+                    static int statusFilter = 0;  // 0=All, 1=Matched, 2=Untranslated
+                    static char searchBuf[256] = "";
+                    static uint64_t selectedSeq = 0;
+                    static std::vector<Translation::TextDebugEntry> cachedEntries;
+                    static double lastFetchTime = -10.0;
+
+                    bool captureEnabled = Translation::IsTextDebugEnabled();
+                    if (ImGui::Checkbox("Capture Active", &captureEnabled)) {
+                        Translation::SetTextDebugEnabled(captureEnabled);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Refresh##td")) {
+                        lastFetchTime = -10.0;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Clear##td")) {
+                        Translation::ClearTextDebugHistory();
+                        cachedEntries.clear();
+                        selectedSeq = 0;
+                        lastFetchTime = -10.0;
+                    }
+
+                    ImGui::Text("Section:");
+                    ImGui::SameLine();
+                    ImGui::RadioButton("All##td_sec", &sectionFilter, 0);
+                    ImGui::SameLine();
+                    ImGui::RadioButton("UI##td_sec", &sectionFilter, 1);
+                    ImGui::SameLine();
+                    ImGui::RadioButton("Story##td_sec", &sectionFilter, 2);
+
+                    ImGui::Text("Status: ");
+                    ImGui::SameLine();
+                    ImGui::RadioButton("All##td_st", &statusFilter, 0);
+                    ImGui::SameLine();
+                    ImGui::RadioButton("Matched##td_st", &statusFilter, 1);
+                    ImGui::SameLine();
+                    ImGui::RadioButton("Untranslated##td_st", &statusFilter, 2);
+
+                    ImGui::SetNextItemWidth(-1.0f);
+                    ImGui::InputTextWithHint("##td_search", "Filter by text, file, context, or source type...", searchBuf, sizeof(searchBuf));
+
+                    double now = ImGui::GetTime();
+                    if (now - lastFetchTime >= 0.25) {
+                        const char* secArg = (sectionFilter == 1) ? "UI" : (sectionFilter == 2 ? "Story" : "");
+                        cachedEntries = Translation::GetTextDebugHistory(secArg);
+                        lastFetchTime = now;
+                    }
+
+                    auto toLowerAscii = [](const std::string& s) -> std::string {
+                        std::string out = s;
+                        for (char& ch : out) {
+                            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+                        }
+                        return out;
+                    };
+                    std::string needle = toLowerAscii(searchBuf);
+
+                    auto fileBaseName = [](const std::string& path) -> std::string {
+                        if (path.empty()) return "(none)";
+                        size_t pos = path.find_last_of("/\\");
+                        return (pos == std::string::npos) ? path : path.substr(pos + 1);
+                    };
+
+                    auto makePreview = [](const std::string& s) -> std::string {
+                        std::string out;
+                        out.reserve(64);
+                        for (char ch : s) {
+                            if (ch == '\r' || ch == '\n' || ch == '\t') out.push_back(' ');
+                            else out.push_back(ch);
+                            if (out.size() >= 60) {
+                                out += "...";
+                                break;
+                            }
+                        }
+                        return out;
+                    };
+
+                    std::vector<const Translation::TextDebugEntry*> filtered;
+                    filtered.reserve(cachedEntries.size());
+                    for (auto it = cachedEntries.rbegin(); it != cachedEntries.rend(); ++it) {
+                        if (statusFilter == 1 && !it->matched) continue;
+                        if (statusFilter == 2 && it->matched) continue;
+                        if (!needle.empty()) {
+                            bool hit = toLowerAscii(it->original).find(needle) != std::string::npos ||
+                                       toLowerAscii(it->translated).find(needle) != std::string::npos ||
+                                       toLowerAscii(it->context).find(needle) != std::string::npos ||
+                                       toLowerAscii(it->sourceFile).find(needle) != std::string::npos ||
+                                       toLowerAscii(it->sourceType).find(needle) != std::string::npos;
+                            if (!hit) continue;
+                        }
+                        filtered.push_back(&(*it));
+                    }
+
+                    ImGui::TextDisabled("Showing %zu of %zu captured lookups (newest first)", filtered.size(), cachedEntries.size());
+
+                    const Translation::TextDebugEntry* selectedEntry = nullptr;
+                    ImGui::BeginChild("TextDebugList", ImVec2(0, 175), true);
+                    for (const auto* e : filtered) {
+                        if (e->seq == selectedSeq) {
+                            selectedEntry = e;
+                        }
+                        std::string base = fileBaseName(e->sourceFile);
+                        std::string loc = (e->sourceLine > 0) ? (base + ":" + std::to_string(e->sourceLine)) : base;
+                        const std::string& previewSrc = !e->translated.empty() ? e->translated : e->original;
+                        std::string rowLabel = "[" + e->timestamp + "] [" + e->section + "/" + e->sourceType + "] " +
+                                               loc + " | " + makePreview(previewSrc) + "##td_" + std::to_string(e->seq);
+                        if (!e->matched) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.35f, 1.0f));
+                        }
+                        if (ImGui::Selectable(rowLabel.c_str(), e->seq == selectedSeq)) {
+                            selectedSeq = e->seq;
+                            selectedEntry = e;
+                            if (e->matched && e->sourceLine == 0 && !e->sourceFile.empty()) {
+                                Translation::ResolveDebugEntrySourceLine(e->seq);
+                                lastFetchTime = -10.0;
+                            }
+                        }
+                        if (!e->matched) {
+                            ImGui::PopStyleColor();
+                        }
+                    }
+                    ImGui::EndChild();
+
+                    ImGui::BeginChild("TextDebugDetail", ImVec2(0, 0), true);
+                    if (selectedEntry) {
+                        ImGui::Text("Section: %s   |   Source: %s   |   Status:",
+                                    selectedEntry->section.c_str(), selectedEntry->sourceType.c_str());
+                        ImGui::SameLine();
+                        if (selectedEntry->matched) {
+                            ImGui::TextColored(ImVec4(0.35f, 0.9f, 0.45f, 1.0f), "Matched");
+                        } else {
+                            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "Untranslated");
+                        }
+
+                        std::string fileLineStr = selectedEntry->sourceFile.empty()
+                            ? "(none)"
+                            : (selectedEntry->sourceLine > 0
+                                ? (selectedEntry->sourceFile + ":" + std::to_string(selectedEntry->sourceLine))
+                                : selectedEntry->sourceFile);
+                        ImGui::TextWrapped("File: %s", selectedEntry->sourceFile.empty() ? "(none)" : selectedEntry->sourceFile.c_str());
+                        if (selectedEntry->sourceLine > 0) {
+                            ImGui::Text("Line: %d", selectedEntry->sourceLine);
+                        } else if (!selectedEntry->sourceFile.empty()) {
+                            ImGui::TextDisabled("Line: (not found in file)");
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Resolve Line##td")) {
+                                Translation::ResolveDebugEntrySourceLine(selectedEntry->seq);
+                                lastFetchTime = -10.0;
+                            }
+                        }
+                        if (!selectedEntry->sourceFile.empty()) {
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Copy File:Line##td")) {
+                                ImGui::SetClipboardText(fileLineStr.c_str());
+                            }
+                        }
+
+                        if (!selectedEntry->context.empty()) {
+                            ImGui::TextWrapped("Context: %s", selectedEntry->context.c_str());
+                        }
+
+                        ImGui::Separator();
+                        ImGui::TextDisabled("Original (JP):");
+                        if (!selectedEntry->original.empty()) {
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Copy JP##td")) {
+                                ImGui::SetClipboardText(selectedEntry->original.c_str());
+                            }
+                            ImGui::TextWrapped("%s", selectedEntry->original.c_str());
+                        } else {
+                            ImGui::TextDisabled("(empty / ID-based lookup)");
+                        }
+
+                        ImGui::Separator();
+                        ImGui::TextDisabled("Loaded (EN):");
+                        if (!selectedEntry->translated.empty()) {
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Copy EN##td")) {
+                                ImGui::SetClipboardText(selectedEntry->translated.c_str());
+                            }
+                            ImGui::TextWrapped("%s", selectedEntry->translated.c_str());
+                        } else {
+                            ImGui::TextDisabled("(untranslated)");
+                        }
+                    } else {
+                        ImGui::TextDisabled("Select an entry above to inspect its source file, line number, and text.");
+                    }
+                    ImGui::EndChild();
+
+                    ImGui::EndTabItem();
+                }
             }
 
             ImGui::EndTabBar();
@@ -759,15 +1209,29 @@ namespace GUI {
             Log("[DaringTact] ImGui DirectX 11 + Win32 successfully initialized!\n");
         }
 
-        // Fallback hotkey check via GetAsyncKeyState in case game window WndProc is bypassed
+        // Fallback hotkey check via GetAsyncKeyState only when the game window is in the foreground
         static bool s_hotkeyPrevDown = false;
-        bool hotkeyDown = ((GetAsyncKeyState(Config::Current.menu_hotkey) & 0x8000) != 0) ||
-                          ((GetAsyncKeyState(VK_INSERT) & 0x8000) != 0) ||
-                          ((GetAsyncKeyState(VK_F1) & 0x8000) != 0);
-        if (hotkeyDown && !s_hotkeyPrevDown) {
-            ToggleMenu();
+        if (g_hGameWnd && GetForegroundWindow() == g_hGameWnd) {
+            int configuredKey = Config::Current.menu_hotkey.load();
+            if (configuredKey <= 0 || configuredKey >= 256) configuredKey = VK_F1;
+            bool hotkeyDown = (GetAsyncKeyState(configuredKey) & 0x8000) != 0;
+            bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+            if (s_isRebindingHotkey.load()) {
+                s_hotkeyPrevDown = true;
+            } else if (s_suppressHotkeyUntilRelease.load()) {
+                if (!hotkeyDown && !escDown) {
+                    s_suppressHotkeyUntilRelease.store(false);
+                }
+                s_hotkeyPrevDown = hotkeyDown;
+            } else {
+                if (hotkeyDown && !s_hotkeyPrevDown) {
+                    ToggleMenu();
+                }
+                s_hotkeyPrevDown = hotkeyDown;
+            }
+        } else {
+            s_hotkeyPrevDown = false;
         }
-        s_hotkeyPrevDown = hotkeyDown;
 
         // Periodically verify window style matches allow_window_resize setting
         static int s_styleCheckCounter = 0;

@@ -17,6 +17,7 @@
 namespace FontManager {
     static std::mutex g_fontMutex;
     static std::unordered_map<std::string, void*> g_loadedFonts;
+    static std::vector<uintptr_t> g_fontGCHandles;
     static void* g_defaultFont = nullptr;
     static std::string g_defaultFontName;
     static std::vector<std::string> g_availableFontNames;
@@ -62,14 +63,38 @@ namespace FontManager {
     }
 
 #ifndef _WIN32
-    static sigjmp_buf s_font_jmp;
-    static volatile sig_atomic_t s_in_font_load = 0;
+    static std::mutex s_fontSigMutex;
+    static struct sigaction s_old_segv;
+    static struct sigaction s_old_bus;
+    static thread_local sigjmp_buf t_font_jmp;
+    static thread_local volatile sig_atomic_t t_in_font_load = 0;
+
+    static void ChainPreviousSignalHandler(int sig, siginfo_t* info, void* ucontext) {
+        const struct sigaction& prev = (sig == SIGBUS) ? s_old_bus : s_old_segv;
+        if ((prev.sa_flags & SA_SIGINFO) && prev.sa_sigaction) {
+            prev.sa_sigaction(sig, info, ucontext);
+            return;
+        }
+        if (prev.sa_handler != nullptr && prev.sa_handler != SIG_DFL && prev.sa_handler != SIG_IGN) {
+            prev.sa_handler(sig);
+            return;
+        }
+        if (prev.sa_handler == SIG_IGN) {
+            return;
+        }
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof(dfl));
+        dfl.sa_handler = SIG_DFL;
+        sigaction(sig, &dfl, nullptr);
+        raise(sig);
+    }
 
     static void FontSignalHandler(int sig, siginfo_t* info, void* ucontext) {
-        if (s_in_font_load) {
-            s_in_font_load = 0;
-            siglongjmp(s_font_jmp, 1);
+        if (t_in_font_load) {
+            t_in_font_load = 0;
+            siglongjmp(t_font_jmp, 1);
         }
+        ChainPreviousSignalHandler(sig, info, ucontext);
     }
 #endif
 
@@ -83,22 +108,26 @@ namespace FontManager {
         }
 #else
         if (!fn || !path) return nullptr;
-        struct sigaction sa, old_sa;
+        std::lock_guard<std::mutex> sigLock(s_fontSigMutex);
+        struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = FontSignalHandler;
+        sigemptyset(&sa.sa_mask);
         sa.sa_flags = SA_SIGINFO;
-        sigaction(SIGSEGV, &sa, &old_sa);
+        sigaction(SIGSEGV, &sa, &s_old_segv);
+        sigaction(SIGBUS, &sa, &s_old_bus);
 
         void* result = nullptr;
-        s_in_font_load = 1;
-        if (sigsetjmp(s_font_jmp, 1) == 0) {
+        t_in_font_load = 1;
+        if (sigsetjmp(t_font_jmp, 1) == 0) {
             result = fn(path, nullptr);
         } else {
             Logger::Log("[Font] Caught crash in AssetBundle.LoadFromFile (incompatible platform bundle or uninitialized subsystem).");
             result = nullptr;
         }
-        s_in_font_load = 0;
-        sigaction(SIGSEGV, &old_sa, nullptr);
+        t_in_font_load = 0;
+        sigaction(SIGSEGV, &s_old_segv, nullptr);
+        sigaction(SIGBUS, &s_old_bus, nullptr);
         return result;
 #endif
     }
@@ -113,22 +142,26 @@ namespace FontManager {
         }
 #else
         if (!fn || !bundle) return nullptr;
-        struct sigaction sa, old_sa;
+        std::lock_guard<std::mutex> sigLock(s_fontSigMutex);
+        struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = FontSignalHandler;
+        sigemptyset(&sa.sa_mask);
         sa.sa_flags = SA_SIGINFO;
-        sigaction(SIGSEGV, &sa, &old_sa);
+        sigaction(SIGSEGV, &sa, &s_old_segv);
+        sigaction(SIGBUS, &sa, &s_old_bus);
 
         Il2CppArray* result = nullptr;
-        s_in_font_load = 1;
-        if (sigsetjmp(s_font_jmp, 1) == 0) {
+        t_in_font_load = 1;
+        if (sigsetjmp(t_font_jmp, 1) == 0) {
             result = fn(bundle, nullptr);
         } else {
             Logger::Log("[Font] Caught crash in AssetBundle.LoadAllAssets.");
             result = nullptr;
         }
-        s_in_font_load = 0;
-        sigaction(SIGSEGV, &old_sa, nullptr);
+        t_in_font_load = 0;
+        sigaction(SIGSEGV, &s_old_segv, nullptr);
+        sigaction(SIGBUS, &s_old_bus, nullptr);
         return result;
 #endif
     }
@@ -161,13 +194,9 @@ namespace FontManager {
     }
 
     static bool SafeIsUnityObjectAlive(void* obj) {
-        __try {
-            if (!obj) return false;
-            void* cachedPtr = *(void**)((uintptr_t)obj + 0x10);
-            return cachedPtr != nullptr;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
-        }
+        if (!obj) return false;
+        void* cachedPtr = nullptr;
+        return SafeReadPtr((const void*)((uintptr_t)obj + 0x10), &cachedPtr) && cachedPtr != nullptr;
     }
 
     static void ResolveUnityMethods() {
@@ -223,28 +252,53 @@ namespace FontManager {
         return true;
     }
 
+    static void FreeFontGCHandlesLocked() {
+        if (Il2Cpp::il2cpp_gchandle_free) {
+            for (uintptr_t h : g_fontGCHandles) {
+                if (h != 0) {
+                    Il2Cpp::il2cpp_gchandle_free(h);
+                }
+            }
+        }
+        g_fontGCHandles.clear();
+    }
+
     void Reload() {
         std::lock_guard<std::mutex> lock(g_fontMutex);
-        if (!Config::Current.enable_custom_font) {
-            g_loadedFonts.clear();
-            g_defaultFont = nullptr;
-            g_defaultFontName.clear();
-            g_availableFontNames.clear();
-            return;
-        }
+        FreeFontGCHandlesLocked();
         g_loadedFonts.clear();
         g_defaultFont = nullptr;
         g_defaultFontName.clear();
         g_availableFontNames.clear();
 
-        std::string fontsDir = Config::GetModDirectory() + "/translations/fonts";
+        if (!Config::Current.enable_custom_font) {
+            return;
+        }
 
-        // Scan for AssetBundles (.unity3d, .bundle, .assetbundle) in translations/fonts/ and translations/
+        std::string modDir = Config::GetModDirectory();
+        std::string fontsDir = modDir + "/translations/fonts";
+        if (GetFileAttributesA(fontsDir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            fontsDir = modDir + "/fonts";
+        }
+
+        // Scan for AssetBundles (.unity3d, .bundle, .assetbundle)
         std::vector<std::string> bundleFiles;
-        std::string rootU3d = Config::GetModDirectory() + "/translations/font.unity3d";
-        if (GetFileAttributesA(rootU3d.c_str()) != INVALID_FILE_ATTRIBUTES) bundleFiles.push_back(rootU3d);
-        std::string rootBundle = Config::GetModDirectory() + "/translations/font.bundle";
-        if (GetFileAttributesA(rootBundle.c_str()) != INVALID_FILE_ATTRIBUTES) bundleFiles.push_back(rootBundle);
+        const char* u3dCandidates[] = { "/translations/font.unity3d", "/font.unity3d" };
+        for (const char* cand : u3dCandidates) {
+            std::string p = modDir + cand;
+            if (GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                bundleFiles.push_back(p);
+                break;
+            }
+        }
+        const char* bundleCandidates[] = { "/translations/font.bundle", "/font.bundle" };
+        for (const char* cand : bundleCandidates) {
+            std::string p = modDir + cand;
+            if (GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                bundleFiles.push_back(p);
+                break;
+            }
+        }
 
         std::string bSearch = fontsDir + "/*";
         WIN32_FIND_DATAA bfd;
@@ -276,12 +330,25 @@ namespace FontManager {
 
             if (pAssetBundleLoadAllAssets) {
                 Il2CppArray* assets = SafeCallAssetBundleLoadAllAssets(pAssetBundleLoadAllAssets, bundle);
-                if (assets && assets->max_length > 0) {
+                uintptr_t assetCount = 0;
+                if (assets && SafeReadMemory(&assets->max_length, &assetCount) && assetCount > 0 && assetCount <= 65536) {
                     Il2CppObject** items = (Il2CppObject**)((uintptr_t)assets + sizeof(Il2CppArray));
-                    for (uintptr_t i = 0; i < assets->max_length; ++i) {
-                        Il2CppObject* asset = items[i];
-                        if (!asset || !asset->klass) continue;
-                        if (asset->klass == s_fontClass || Il2Cpp::il2cpp_class_get_parent(asset->klass) == s_fontClass) {
+                    for (uintptr_t i = 0; i < assetCount; ++i) {
+                        Il2CppObject* asset = nullptr;
+                        if (!SafeReadMemory(&items[i], &asset) || !asset) continue;
+                        Il2CppClass* assetKlass = nullptr;
+                        if (!SafeReadMemory(&asset->klass, &assetKlass) || !assetKlass) continue;
+                        bool isFont = (assetKlass == s_fontClass);
+                        if (!isFont && s_fontClass && Il2Cpp::il2cpp_class_get_parent) {
+                            for (Il2CppClass* c = Il2Cpp::il2cpp_class_get_parent(assetKlass); c != nullptr;
+                                 c = Il2Cpp::il2cpp_class_get_parent(c)) {
+                                if (c == s_fontClass) {
+                                    isFont = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (isFont) {
                             std::string fontName;
                             if (pGetObjectName) {
                                 Il2CppString* sName = SafeCallGetObjectName(pGetObjectName, asset);
@@ -294,7 +361,10 @@ namespace FontManager {
 
                             if (pSetHideFlags) SafeCallSetHideFlags(pSetHideFlags, asset, 61);
                             if (pDontDestroyOnLoad) SafeCallDontDestroyOnLoad(pDontDestroyOnLoad, asset);
-                            Il2Cpp::il2cpp_gchandle_new(asset, true);
+                            if (Il2Cpp::il2cpp_gchandle_new) {
+                                uintptr_t h = Il2Cpp::il2cpp_gchandle_new(asset, true);
+                                if (h != 0) g_fontGCHandles.push_back(h);
+                            }
 
                             g_loadedFonts[fontName] = asset;
                             g_availableFontNames.push_back(fontName);
@@ -318,13 +388,6 @@ namespace FontManager {
             }
             if (pAssetBundleUnload) {
                 SafeCallAssetBundleUnload(pAssetBundleUnload, bundle, false);
-            }
-        }
-
-        if (!g_defaultFontName.empty() && !g_defaultFont) {
-            auto it = g_loadedFonts.find(g_defaultFontName);
-            if (it != g_loadedFonts.end()) {
-                g_defaultFont = it->second;
             }
         }
 
