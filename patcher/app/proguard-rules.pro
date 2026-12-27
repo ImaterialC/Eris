@@ -1,0 +1,17 @@
+-keep class dev.imaterial.cornelia.eris.MainActivity { *; }
+-keep class dev.imaterial.cornelia.eris.unpack.SenbeiNative { *; }
+-keep class dev.imaterial.cornelia.eris.installer.ShizukuCmdService { *; }
+-keep interface dev.imaterial.cornelia.eris.installer.IInstallerService { *; }
+-keep class dev.imaterial.cornelia.eris.installer.IInstallerService$* { *; }
+-keep class dev.imaterial.cornelia.eris.installer.PackageInstallerStatusReceiver { *; }
+-keep class dev.imaterial.cornelia.eris.service.PatchingService { *; }
+-keep class dev.imaterial.cornelia.eris.**$$serializer { *; }
+-keep class com.reandroid.** { *; }
+-keep class com.android.apksig.** { *; }
+-keep class org.bouncycastle.** { *; }
+-dontwarn javax.naming.**
+-dontwarn java.lang.management.**
+-dontwarn org.bouncycastle.**
+-dontwarn java.beans.**
+-dontwarn javax.xml.stream.**
+-dontwarn javax.lang.model.**

@@ -89,6 +89,14 @@ object PackManifestParser {
         require(manifest.tiers != null) {
             "Outer eris-pack.json is missing required 'tiers' object"
         }
+        // These names become both download URLs and local files before ZIP extraction.
+        for (tier in listOfNotNull(manifest.tiers.core, manifest.tiers.textures)) {
+            require(Regex("[A-Za-z0-9._-]+[.]zip").matches(tier.archive)) { "Invalid tier archive name" }
+            require(Regex("[A-Za-z0-9._-]+[.]json").matches(tier.checksumsFile) &&
+                tier.checksumsFile !in setOf("eris-pack.json", "installed-state.json")) {
+                "Invalid tier checksums name"
+            }
+        }
         return manifest
     }
 

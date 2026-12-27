@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.Eris" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#221D39</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+    <color name="midnight">#221D39</color>
+</resources>

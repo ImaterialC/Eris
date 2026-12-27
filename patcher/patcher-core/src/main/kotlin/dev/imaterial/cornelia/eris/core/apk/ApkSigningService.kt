@@ -18,7 +18,6 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.SecureRandom
-import java.security.Security
 import java.security.cert.X509Certificate
 import java.util.Date
 import java.util.Locale
@@ -55,11 +54,7 @@ object ApkSigningService {
         val errors: List<String>,
     )
 
-    private fun ensureBcProvider() {
-        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
-        }
-    }
+    private val bcProvider by lazy { BouncyCastleProvider() }
 
     fun generatePkcs12Keystore(
         outFile: File,
@@ -67,7 +62,6 @@ object ApkSigningService {
         alias: String = DEFAULT_ALIAS,
         commonName: String = DEFAULT_CN,
     ): KeystoreConfig {
-        ensureBcProvider()
         val keyGen = KeyPairGenerator.getInstance("RSA")
         keyGen.initialize(2048, SecureRandom())
         val pair = keyGen.generateKeyPair()
@@ -92,9 +86,9 @@ object ApkSigningService {
             subject,
             SubjectPublicKeyInfo.getInstance(pair.public.encoded),
         )
-        val contentSigner = JcaContentSignerBuilder("SHA256withRSA").build(pair.private)
+        val contentSigner = JcaContentSignerBuilder("SHA256withRSA").setProvider(bcProvider).build(pair.private)
         val cert = JcaX509CertificateConverter()
-            .setProvider(BouncyCastleProvider.PROVIDER_NAME)
+            .setProvider(bcProvider)
             .getCertificate(certBuilder.build(contentSigner))
 
         val ks = KeyStore.getInstance("PKCS12")
@@ -110,7 +104,6 @@ object ApkSigningService {
     }
 
     fun loadSigningMaterial(config: KeystoreConfig, signerName: String = DEFAULT_CN): SigningMaterial {
-        ensureBcProvider()
         require(config.file.isFile) { "Keystore not found: ${config.file.absolutePath}" }
 
         val candidateTypes = when (config.file.extension.lowercase(Locale.ROOT)) {
@@ -131,6 +124,16 @@ object ApkSigningService {
                 break
             } catch (t: Throwable) {
                 lastError = t
+            }
+        }
+        // Older Android PKCS12 readers may reject the PBES2 profiles emitted by desktop JDKs.
+        if (loadedKs == null) {
+            try {
+                val fallback = KeyStore.getInstance("PKCS12", bcProvider)
+                FileInputStream(config.file).use { fallback.load(it, storePwd) }
+                loadedKs = fallback
+            } catch (e: Exception) {
+                lastError?.addSuppressed(e)
             }
         }
         val ks = loadedKs ?: throw IllegalArgumentException(

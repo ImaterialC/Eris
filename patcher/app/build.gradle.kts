@@ -1,0 +1,111 @@
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
+}
+
+val includeSenbei = providers.gradleProperty("erisIncludeSenbei").orElse("true").get().toBooleanStrict()
+val runtimePath = providers.gradleProperty("erisRuntimeLibPath")
+val runtime = file(runtimePath.orNull ?: "../../runtime/build-arm64/liberis.so")
+val senbei = file(providers.gradleProperty("erisSenbeiJniPath").orNull
+    ?: "../senbei-bridge/target/aarch64-linux-android/release/libsenbei_jni.so")
+
+// A plain task (not Copy/Sync) also runs its guard when the source is absent.
+fun stageNative(name: String, source: File, output: String, required: Boolean, hint: String) =
+    tasks.register(name) {
+        val target = layout.buildDirectory.file("generated/$output")
+        inputs.files(source)
+        inputs.property("required", required)
+        outputs.file(target)
+        doFirst {
+            val dest = target.get().asFile
+            if (source.isFile) {
+                dest.parentFile.mkdirs()
+                source.copyTo(dest, overwrite = true)
+            } else {
+                check(!dest.exists() || dest.delete())
+                val message = "Missing $source. $hint"
+                if (required) throw GradleException(message)
+                logger.warn(message)
+            }
+        }
+    }
+
+val stageRuntime = stageNative("stageErisRuntimeAsset", runtime,
+    "erisRuntimeAssets/runtime/arm64-v8a/liberis.so", runtimePath.isPresent,
+    "Set -PerisRuntimeLibPath or select a custom runtime in Patcher.")
+val stageSenbei = if (includeSenbei) stageNative("stageSenbeiJni", senbei,
+    "senbeiJniLibs/arm64-v8a/libsenbei_jni.so", true,
+    "Set -PerisSenbeiJniPath or build with -PerisIncludeSenbei=false.") else null
+
+val bridgeResources = project(":game-bridge").layout.buildDirectory.dir("generated/bridgeResources")
+
+android {
+    namespace = "dev.imaterial.cornelia.eris"
+    compileSdk = 36
+    defaultConfig {
+        applicationId = "dev.imaterial.cornelia.eris"
+        minSdk = 24
+        targetSdk = 36
+        versionCode = 1
+        versionName = "0.1.0"
+        ndk.abiFilters += "arm64-v8a"
+        buildConfigField("boolean", "INCLUDE_SENBEI", includeSenbei.toString())
+        buildConfigField("String", "ERIS_RUNTIME_VERSION", "\"0.1.0\"")
+    }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+        aidl = true
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
+    }
+    sourceSets.named("main") {
+        // Package the bridge as a Java resource. R8 cannot consume a JAR containing DEX.
+        resources.srcDir(bridgeResources.get().asFile)
+        assets.srcDir(layout.buildDirectory.dir("generated/erisRuntimeAssets").get().asFile)
+        if (includeSenbei) jniLibs.srcDir(layout.buildDirectory.dir("generated/senbeiJniLibs").get().asFile)
+    }
+    packaging {
+        jniLibs.useLegacyPackaging = false
+        resources.excludes += setOf(
+            "META-INF/BC*.DSA", "META-INF/BC*.SF", "META-INF/BC*.RSA",
+            "META-INF/VERSIONS.MF", "META-INF/DEPENDENCIES", "META-INF/INDEX.LIST",
+            "META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/versions/**/OSGI-INF/**"
+        )
+    }
+    buildTypes.named("release") {
+        isMinifyEnabled = true
+        isShrinkResources = true
+        proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(":game-bridge:stageBridgeDexResource", stageRuntime)
+    stageSenbei?.let { dependsOn(it) }
+}
+
+dependencies {
+    implementation(project(":patcher-core")) {
+        exclude(module = "game-bridge")
+    }
+    implementation(platform(libs.compose.bom))
+    implementation(libs.compose.ui)
+    implementation(libs.compose.material3)
+    implementation(libs.androidx.core)
+    implementation(libs.androidx.activity)
+    implementation(libs.androidx.lifecycle)
+    implementation(libs.androidx.viewmodel)
+    implementation(libs.androidx.documentfile)
+    implementation(libs.kotlinx.serialization.json)
+    implementation(libs.coroutines.android)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
+    implementation(libs.bcprov)
+    implementation(libs.okhttp)
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+}

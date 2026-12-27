@@ -18,6 +18,7 @@ dependencyResolutionManagement {
 rootProject.name = "eris-patcher"
 
 include(
+    ":app",
     ":game-bridge",
     ":patcher-core",
     ":patcher-cli",
