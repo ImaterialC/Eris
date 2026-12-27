@@ -7,7 +7,7 @@ import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from eris_compiler.config import PackProfile
 
@@ -112,6 +112,8 @@ def build_textures(
     profile: PackProfile,
     collision_policy: str = "skip-ambiguous",
     include_alpha_dir: bool = False,
+    include_atlas_stems: Optional[list[str]] = None,
+    include_texture_dirs: Optional[list[str]] = None,
 ) -> TexturesBuildResult:
     """Build normalized textures/Atlas/ and ambiguity-safe textures/Texture2D/."""
     res = TexturesBuildResult()
@@ -123,6 +125,8 @@ def build_textures(
 
     excluded_dirs = {d.lower() for d in profile.exclude_texture_dirs}
     excluded_subs = [s.lower() for s in profile.exclude_texture_substrings]
+    allowed_atlases = {s.strip().lower() for s in (include_atlas_stems or []) if s.strip()}
+    allowed_tex_dirs = {d.strip().lower() for d in (include_texture_dirs or []) if d.strip()}
     emitted_atlas_pngs: set[str] = set()
 
     # 1. Other/atlases/ -> textures/Atlas/ (highest precedence for atlases)
@@ -137,6 +141,8 @@ def build_textures(
             ext = entry.suffix.lower()
             clean_stem, _ = _strip_hash_suffix(entry.stem)
             if not clean_stem:
+                continue
+            if allowed_atlases and clean_stem.lower() not in allowed_atlases:
                 continue
 
             if ext in IMAGE_EXTENSIONS:
@@ -173,6 +179,15 @@ def build_textures(
             filenames.sort()
             rel_dir_parts = Path(dp).relative_to(base_dir).parts
             dirnames[:] = [d for d in dirnames if d.lower() not in excluded_dirs]
+            if label_prefix == "Texture" and not rel_dir_parts and allowed_tex_dirs:
+                dirnames[:] = [
+                    d
+                    for d in dirnames
+                    if d.lower() in allowed_tex_dirs or (d.lower() == "atlas" and not allowed_atlases)
+                ]
+
+            if label_prefix == "Texture" and not rel_dir_parts and allowed_tex_dirs:
+                continue
 
             for fn in filenames:
                 fpath = Path(dp) / fn
@@ -193,6 +208,8 @@ def build_textures(
 
                 # Route Texture/Atlas/*.png strictly to Atlas/ without duplicating Other/atlases/.
                 if label_prefix == "Texture" and rel_dir_parts and rel_dir_parts[0].lower() == "atlas":
+                    if allowed_atlases and clean_stem.lower() not in allowed_atlases:
+                        continue
                     if clean_stem.lower() in emitted_atlas_pngs:
                         res.deduplicated_textures.append({
                             "stem": clean_stem,
@@ -218,7 +235,7 @@ def build_textures(
                 candidates.setdefault(clean_stem, []).append((fpath, rel_posix, display_rel, src_hash))
 
     _collect_from_tree(en_root / "Texture", "Texture")
-    if include_alpha_dir:
+    if include_alpha_dir and not allowed_tex_dirs:
         _collect_from_tree(en_root / "Other" / "Alpha", "Other/Alpha")
 
     for clean_stem, items in sorted(candidates.items()):

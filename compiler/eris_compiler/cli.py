@@ -66,6 +66,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Also copy storydata_<id>.unity3d into bundles/ (default: extract to stories/)",
     )
     p_build.add_argument("--skip-textures", action="store_true", help="Skip building textures tier ZIP")
+    p_build.add_argument(
+        "--full-textures",
+        action="store_true",
+        help="Include all textures, ignoring profile texture_test_mode (for official release builds)",
+    )
     p_build.add_argument("--version", default=None, help="Override pack version string")
     p_build.add_argument("--cache-dir", type=Path, default=None, help="Cache directory for opt-in downloads")
     p_build.add_argument("--emit-unpacked", type=Path, default=None, help="Emit extracted <dir>/translations/ tree")
@@ -129,6 +134,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             include_alpha_dir=args.include_alpha_dir,
             passthrough_story_bundles=args.passthrough_story_bundles,
             skip_textures=args.skip_textures,
+            full_textures=args.full_textures,
             version_override=args.version,
             cache_dir=args.cache_dir,
             emit_unpacked=args.emit_unpacked,

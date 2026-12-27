@@ -89,7 +89,7 @@ def _load_dumped_master(opts: BuildOptions, queries: dict[str, Any], baseline: s
         if not isinstance(loaded, dict):
             raise ValueError("Invalid MasterDB dump")
         logging.warning("Legacy dump has no physical provenance. Rotation discovery requires a DB.")
-        aliases = {t: master.entry(n, flag) for t,(n,flag,_) in master.definitions(queries).items()
+        aliases = {t: master.entry(n, flag) for t, (n, flag, _) in master.definitions(queries).items()
                    if t not in baseline}
         return master.MasterExtractionResult(loaded, aliases, {"legacy_dump": True}), "dumps_dir:dumped_master.json"
     elif opts.fetch_master_db:
@@ -251,6 +251,8 @@ def build_pack(
                 opts.profile,
                 collision_policy=opts.effective_texture_collision_policy,
                 include_alpha_dir=opts.include_alpha_dir,
+                include_atlas_stems=opts.effective_include_atlas_stems,
+                include_texture_dirs=opts.effective_include_texture_dirs,
             )
             tex_counts = {
                 "atlas_pngs": tex_res.atlas_png_count,
@@ -384,6 +386,9 @@ def build_pack(
                 "const_text": const_source,
                 "story_fallback_mode": opts.effective_story_fallback_mode,
                 "texture_collision_policy": opts.effective_texture_collision_policy,
+                "texture_test_mode": opts.effective_texture_test_mode,
+                "include_atlas_stems": opts.effective_include_atlas_stems,
+                "include_texture_dirs": opts.effective_include_texture_dirs,
             },
             "counts": counts,
             "master_extraction": dict(extraction.diagnostics, source=master_source),
