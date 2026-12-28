@@ -109,24 +109,37 @@ bool StoryAsset::Verify() const {
 StoryAssets IndexStoryAssets(const std::string& root) {
     std::error_code ec;
     auto base = fs::canonical(root, ec);
-    if (ec) return {};
+    auto empty = [&](const char* reason) {
+        log::Warn("[Story] 0 Android bundles under %s: %s", root.c_str(), reason);
+        return StoryAssets{};
+    };
+    if (ec) return empty("cannot resolve pack root");
     auto dir = base / "story_bundles" / "android";
-    if (fs::canonical(dir, ec) != dir || ec) return {};
+    if (fs::canonical(dir, ec) != dir || ec || !fs::is_directory(dir, ec))
+        return empty("missing or unsafe story_bundles/android/");
     auto raw = Read(base / "pack-checksums.core.json");
+    if (raw.empty()) return empty("missing, empty or unreadable pack-checksums.core.json");
     auto sums = Parse(raw);
+    if (sums.empty()) return empty("invalid or empty pack-checksums.core.json");
     auto manifest = Sha256(raw);
     auto scripts = Read(dir / "scripts.json");
-    if (scripts.empty() || sums[std::string(prefix) + "scripts.json"] != Sha256(scripts)) return {};
+    if (scripts.empty()) return empty("missing, empty or unreadable scripts.json");
+    auto expected = sums.find(std::string(prefix) + "scripts.json");
+    if (expected == sums.end()) return empty("scripts.json absent from core checksums");
+    if (expected->second != Sha256(scripts)) return empty("scripts.json checksum mismatch");
+    auto entries = Parse(scripts);
+    if (entries.empty()) return empty("invalid or empty scripts.json");
+    size_t invalid = 0, missing = 0, failed = 0;
     StoryAssets result;
     std::unordered_set<int32_t> seen, conflicts;
-    for (auto& [name, digest] : Parse(scripts)) {
+    for (auto& [name, digest] : entries) {
         int32_t id = StoryAssetId(name);
-        if (!id || fs::path(name).extension() != ".unity3d") continue;
+        if (!id || fs::path(name).extension() != ".unity3d") { ++invalid; continue; }
         if (!seen.insert(id).second) conflicts.insert(id);
         auto it = sums.find(prefix + name);
-        if (it == sums.end()) continue;
+        if (it == sums.end()) { ++missing; continue; }
         StoryAsset asset{id, (dir / name).string(), it->second, digest, {}};
-        if (!asset.Verify()) continue;
+        if (!asset.Verify()) { ++failed; continue; }
         asset.manifest = manifest;
         result.emplace(name, asset);
         result.emplace(fs::path(name).stem().string(), asset);
@@ -135,7 +148,11 @@ StoryAssets IndexStoryAssets(const std::string& root) {
         if (conflicts.count(it->second.id)) it = result.erase(it);
         else ++it;
     }
-    log::Info("[Story] Verified %zu Android bundles, %zu conflicting IDs", result.size()/2, conflicts.size());
+    if (invalid || missing || failed || !conflicts.empty())
+        log::Warn("[Story] Android bundles verified=%zu invalid names=%zu missing checksums=%zu "
+                  "file/header/hash failures=%zu conflicting IDs=%zu",
+                  result.size()/2, invalid, missing, failed, conflicts.size());
+    else log::Info("[Story] Verified %zu Android bundles", result.size()/2);
     return result;
 }
 

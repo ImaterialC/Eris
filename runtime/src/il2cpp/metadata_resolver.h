@@ -77,6 +77,9 @@ struct GameLayout {
     FieldOffset list_items;
     FieldOffset list_size;
 
+    FieldOffset storyItems;
+    FieldOffset storySize;
+
     // CommandStruct element struct layout
     size_t storyCmd_numberWidth = 0;
     size_t storyCmd_stride = 0;
@@ -144,6 +147,7 @@ bool IsUnityObjectAlive(const void* obj);
 void* GetUnityCachedPtr(const void* obj);
 
 // Helper: read/write managed List<T> header safely.
+bool ReadStoryListHeader(const void* list, void** items, int32_t* count);
 bool ReadListHeader(const void* listObj, void** outItemsArray, int32_t* outCount);
 
 // Helper: compute array element data pointer (`Il2CppArray + sizeof(Il2CppArray)` = 32 on 64-bit).

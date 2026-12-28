@@ -1,4 +1,5 @@
 #include "data/bundle_index.h"
+#include "data/story_assets.h"
 #include "data/text_settings.h"
 #include "data/translation_store.h"
 
@@ -22,6 +23,29 @@ int main() {
     const fs::path tmpDir = fs::temp_directory_path() / "eris_runtime_store_test";
     std::error_code ec;
     fs::remove_all(tmpDir, ec);
+
+    {
+        const auto root = tmpDir / "asset-test";
+        fs::create_directories(root);
+        const auto android = root / "story_bundles" / "android";
+        const std::string name = "storydata_2000003.unity3d";
+        const std::string bundle = "UnityFS-test";
+        const std::string scripts = R"({"storydata_2000003.unity3d":")" + Sha256("script") + R"("})";
+        assert(IndexStoryAssets(root.string()).empty());
+        WriteFile(android / name, bundle);
+        WriteFile(android / "scripts.json", scripts);
+        assert(IndexStoryAssets(root.string()).empty());
+        WriteFile(root / "pack-checksums.core.json",
+                  R"({"story_bundles/android/scripts.json":")" + Sha256(scripts) +
+                  R"(","story_bundles/android/storydata_2000003.unity3d":")" + Sha256(bundle) + R"("})");
+        auto indexed = IndexStoryAssets(root.string());
+        assert(indexed.size() == 2 && indexed.at(name).id == 2000003);
+        WriteFile(android / "scripts.json", scripts + " ");
+        assert(IndexStoryAssets(root.string()).empty());
+        WriteFile(android / "scripts.json", scripts);
+        WriteFile(android / name, bundle + "!");
+        assert(IndexStoryAssets(root.string()).empty());
+    }
 
     // Prepare miniature multi-script translation pack on disk.
     const fs::path transDir = tmpDir / "translations";
