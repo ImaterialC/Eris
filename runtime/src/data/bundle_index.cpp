@@ -4,6 +4,7 @@
 #include "core/text_utils.h"
 
 #include <filesystem>
+#include "data/story_assets.h"
 
 namespace eris::data {
 
@@ -69,6 +70,9 @@ void BundleIndex::ScanCategory(const std::string& rootDir, const std::string& ca
         if (!it->is_regular_file(entryEc) || entryEc) continue;
 
         const fs::path fullPath = it->path();
+        if (it->is_symlink(entryEc) || entryEc ||
+            StoryAssetId(text::ToLowerAscii(fullPath.filename().string())) ||
+            StoryAssetId(text::ToLowerAscii(fullPath.stem().string()))) continue;
         const fs::path relPath = fs::relative(fullPath, rootDir, entryEc);
         if (entryEc) continue;
 
@@ -79,7 +83,7 @@ void BundleIndex::ScanCategory(const std::string& rootDir, const std::string& ca
 
 void BundleIndex::ScanTranslationsDir(const std::string& translationsDir) {
     Clear();
-    translationsDirNorm_ = text::ToLowerAscii(text::NormalizeSlashes(translationsDir));
+    translationsDirNorm_ = text::NormalizeSlashes(translationsDir);
     while (!translationsDirNorm_.empty() && translationsDirNorm_.back() == '/') {
         translationsDirNorm_.pop_back();
     }
@@ -116,12 +120,26 @@ bool BundleIndex::HasOverride(std::string_view assetNameOrPath, std::string& out
 }
 
 bool BundleIndex::IsCustomPath(std::string_view path) const {
-    if (path.empty()) return false;
-    const std::string lower = text::ToLowerAscii(text::NormalizeSlashes(path));
-    if (!translationsDirNorm_.empty() && lower.find(translationsDirNorm_ + "/") != std::string::npos) {
-        return true;
-    }
-    return lower.find("/eris/translations/") != std::string::npos;
+    if (path.empty() || translationsDirNorm_.empty()) return false;
+    namespace fs = std::filesystem;
+    auto normalized = [](const fs::path& input) {
+        auto p = text::ToLowerAscii(input.lexically_normal().generic_string());
+        for (auto alias : {"/sdcard/", "/storage/self/primary/", "/mnt/sdcard/"}) {
+            if (p.find(alias) == 0) p.replace(0, std::string(alias).size(), "/storage/emulated/0/");
+        }
+        return p;
+    };
+    auto within = [&](const fs::path& root, const fs::path& file) {
+        auto dir = normalized(root), candidate = normalized(file);
+        return candidate == dir || candidate.find(dir + "/") == 0;
+    };
+    fs::path file(text::NormalizeSlashes(path));
+    if (within(translationsDirNorm_, file)) return true;
+    std::error_code ec;
+    auto root = fs::weakly_canonical(translationsDirNorm_, ec);
+    if (ec) return false;
+    auto real = fs::weakly_canonical(file, ec);
+    return !ec && within(root, real);
 }
 
 }  // namespace eris::data

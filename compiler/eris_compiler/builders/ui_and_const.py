@@ -62,6 +62,11 @@ def build_const_text(
             tid = etext_id_names.get(enum_name)
             if tid is None or tid in COLLATION_TEXT_IDS or tid in KANA_ROW_TEXT_IDS:
                 continue
+            source = dumped_const_text.get(str(tid))
+            if dumped_const_text and not source:
+                continue
+            if source and (is_short_or_kana_row(source) or not validate_placeholder_parity(source, tr_val)):
+                continue
             if tr_val and tr_val.strip() and not has_unexpanded_backreferences(tr_val):
                 const_out[str(tid)] = tr_val
                 overrides_applied += 1

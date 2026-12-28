@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from eris_compiler.builders.stories import _collect_story_bundles
+from eris_compiler.story_binary import _read_text_asset_bytes, parse_story_commands
 from eris_compiler.unityfs import inspect_unityfs_file, is_font_bundle_compatible
 
 
@@ -44,9 +48,14 @@ class FontsBuildResult:
 
 @dataclass
 class BundlesBuildResult:
+    targets: dict[str, int] = field(default_factory=dict)
     staged_bundles: list[str] = field(default_factory=list)
     skipped_bundles: list[dict[str, str]] = field(default_factory=list)
     deduplicated_bundles: list[dict[str, str]] = field(default_factory=list)
+
+
+def _targets(env) -> set[int]:
+    return {int(f.target_platform) for f in env.assets}
 
 
 def _inspect_font_objects(bundle_path: Path) -> tuple[bool, list[str], Optional[str]]:
@@ -55,6 +64,10 @@ def _inspect_font_objects(bundle_path: Path) -> tuple[bool, list[str], Optional[
     UnityPy.config.FALLBACK_UNITY_VERSION = "6000.0.0f1"
     try:
         env = UnityPy.load(str(bundle_path))
+        targets = _targets(env)
+        if targets != {13}:
+            digest = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
+            return False, [], f"expected Android target 13, found {sorted(targets)}, sha256={digest}"
     except Exception as exc:
         return False, [], f"UnityPy load failed: {exc}"
 
@@ -140,6 +153,7 @@ def build_bundles(
     en_root: Path,
     out_dir: Path,
     passthrough_story_bundles: bool = False,
+    story_sources: Optional[dict[str, Path]] = None,
 ) -> BundlesBuildResult:
     """Stage storydata_movie_* and deterministically deduplicated lipsyncothers_* into bundles/."""
     result = BundlesBuildResult()
@@ -148,8 +162,40 @@ def build_bundles(
     if bundles_out.is_dir():
         shutil.rmtree(bundles_out)
 
-    if not red_dir.is_dir():
-        return result
+    story_root = out_dir / "story_bundles"
+    if story_root.is_dir():
+        shutil.rmtree(story_root)
+    if passthrough_story_bundles:
+        import UnityPy
+
+        UnityPy.config.FALLBACK_UNITY_VERSION = "6000.0.0f1"
+        sources = story_sources if story_sources is not None else _collect_story_bundles(en_root, [])
+        scripts: dict[str, str] = {}
+        for sid, path in sources.items():
+            try:
+                if not inspect_unityfs_file(path).valid:
+                    raise ValueError("invalid UnityFS header")
+                env = UnityPy.load(str(path))
+                targets = _targets(env)
+                key = ",".join(map(str, sorted(targets))) or "unknown"
+                result.targets[key] = result.targets.get(key, 0) + 1
+                if targets != {13}:
+                    raise ValueError(f"serialized target {key}, expected Android 13")
+                blobs = [_read_text_asset_bytes(obj.read()) for obj in env.objects if obj.type.name == "TextAsset"]
+                if len(blobs) != 1 or not parse_story_commands(blobs[0]):
+                    raise ValueError("expected one readable story TextAsset")
+            except Exception as exc:
+                result.skipped_bundles.append({"file": path.name, "reason": str(exc)})
+                continue
+            dest = story_root / "android" / path.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+            scripts[path.name] = hashlib.sha256(blobs[0]).hexdigest()
+            result.staged_bundles.append(dest.relative_to(out_dir).as_posix())
+        if scripts:
+            (story_root / "android" / "scripts.json").write_text(
+                json.dumps(scripts, sort_keys=True, separators=(",", ":")), encoding="utf-8"
+            )
 
     selected: dict[str, tuple[tuple[int, int, str], Path]] = {}
 
@@ -163,9 +209,7 @@ def build_bundles(
 
             is_movie = lower.startswith("storydata_movie_")
             is_lipsync = lower.startswith("lipsyncothers_")
-            is_story = lower.startswith("storydata_") and not is_movie
-
-            if not (is_movie or is_lipsync or (passthrough_story_bundles and is_story)):
+            if not (is_movie or is_lipsync):
                 continue
 
             fpath = Path(dp) / fn

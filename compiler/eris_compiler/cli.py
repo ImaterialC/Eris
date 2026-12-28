@@ -63,7 +63,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument(
         "--passthrough-story-bundles",
         action="store_true",
-        help="Also copy storydata_<id>.unity3d into bundles/ (default: extract to stories/)",
+        help="Also copy storydata_<id>.unity3d into story_bundles/android/ for target 13, retaining JSON",
     )
     p_build.add_argument("--skip-textures", action="store_true", help="Skip building textures tier ZIP")
     p_build.add_argument(

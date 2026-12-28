@@ -4,6 +4,8 @@
 #include "core/utf.h"
 
 #include <cstring>
+#include <mutex>
+#include <algorithm>
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -41,6 +43,22 @@ void* (*il2cpp_method_get_pointer)(const MethodInfo*) = nullptr;
 const char* (*il2cpp_method_get_name)(const MethodInfo*) = nullptr;
 uint32_t (*il2cpp_method_get_param_count)(const MethodInfo*) = nullptr;
 const char* (*il2cpp_method_get_param_name)(const MethodInfo*, uint32_t) = nullptr;
+decltype(il2cpp_method_get_flags) il2cpp_method_get_flags = nullptr;
+decltype(il2cpp_method_get_param) il2cpp_method_get_param = nullptr;
+decltype(il2cpp_method_get_return_type) il2cpp_method_get_return_type = nullptr;
+decltype(il2cpp_type_get_name) il2cpp_type_get_name = nullptr;
+decltype(il2cpp_free) il2cpp_free = nullptr;
+decltype(il2cpp_type_is_byref) il2cpp_type_is_byref = nullptr;
+decltype(il2cpp_class_is_valuetype) il2cpp_class_is_valuetype = nullptr;
+decltype(il2cpp_class_is_enum) il2cpp_class_is_enum = nullptr;
+decltype(il2cpp_class_get_name) il2cpp_class_get_name = nullptr;
+decltype(il2cpp_field_get_type) il2cpp_field_get_type = nullptr;
+decltype(il2cpp_class_from_type) il2cpp_class_from_type = nullptr;
+decltype(il2cpp_gc_wbarrier_set_field) il2cpp_gc_wbarrier_set_field = nullptr;
+decltype(il2cpp_gchandle_get_target) il2cpp_gchandle_get_target = nullptr;
+decltype(il2cpp_gchandle_new_weakref) il2cpp_gchandle_new_weakref = nullptr;
+decltype(il2cpp_runtime_invoke) il2cpp_runtime_invoke = nullptr;
+decltype(il2cpp_object_unbox) il2cpp_object_unbox = nullptr;
 uintptr_t (*il2cpp_gchandle_new)(Il2CppObject*, bool) = nullptr;
 void (*il2cpp_gchandle_free)(uintptr_t) = nullptr;
 void* (*il2cpp_array_new)(Il2CppClass*, uintptr_t) = nullptr;
@@ -176,6 +194,22 @@ bool Init(void* libil2cppHandle) {
         {"il2cpp_method_get_name",          reinterpret_cast<void**>(&il2cpp_method_get_name),          false},
         {"il2cpp_method_get_param_count",   reinterpret_cast<void**>(&il2cpp_method_get_param_count),   false},
         {"il2cpp_method_get_param_name",    reinterpret_cast<void**>(&il2cpp_method_get_param_name),    false},
+        {"il2cpp_method_get_flags", reinterpret_cast<void**>(&il2cpp_method_get_flags), false},
+        {"il2cpp_method_get_param", reinterpret_cast<void**>(&il2cpp_method_get_param), false},
+        {"il2cpp_method_get_return_type", reinterpret_cast<void**>(&il2cpp_method_get_return_type), false},
+        {"il2cpp_type_get_name", reinterpret_cast<void**>(&il2cpp_type_get_name), false},
+        {"il2cpp_free", reinterpret_cast<void**>(&il2cpp_free), false},
+        {"il2cpp_type_is_byref", reinterpret_cast<void**>(&il2cpp_type_is_byref), false},
+        {"il2cpp_class_is_valuetype", reinterpret_cast<void**>(&il2cpp_class_is_valuetype), false},
+        {"il2cpp_class_is_enum", reinterpret_cast<void**>(&il2cpp_class_is_enum), false},
+        {"il2cpp_class_get_name", reinterpret_cast<void**>(&il2cpp_class_get_name), false},
+        {"il2cpp_field_get_type", reinterpret_cast<void**>(&il2cpp_field_get_type), false},
+        {"il2cpp_class_from_type", reinterpret_cast<void**>(&il2cpp_class_from_type), false},
+        {"il2cpp_gc_wbarrier_set_field", reinterpret_cast<void**>(&il2cpp_gc_wbarrier_set_field), false},
+        {"il2cpp_gchandle_get_target", reinterpret_cast<void**>(&il2cpp_gchandle_get_target), false},
+        {"il2cpp_gchandle_new_weakref", reinterpret_cast<void**>(&il2cpp_gchandle_new_weakref), false},
+        {"il2cpp_runtime_invoke", reinterpret_cast<void**>(&il2cpp_runtime_invoke), false},
+        {"il2cpp_object_unbox", reinterpret_cast<void**>(&il2cpp_object_unbox), false},
         {"il2cpp_gchandle_new",             reinterpret_cast<void**>(&il2cpp_gchandle_new),             false},
         {"il2cpp_gchandle_free",            reinterpret_cast<void**>(&il2cpp_gchandle_free),            false},
         {"il2cpp_array_new",                reinterpret_cast<void**>(&il2cpp_array_new),                false},
@@ -320,6 +354,107 @@ bool StringsEqual(const Il2CppString* a, const Il2CppString* b) {
     if (!a || !b || a->length != b->length) return false;
     if (a->length <= 0) return true;
     return std::memcmp(a->chars, b->chars, static_cast<size_t>(a->length) * sizeof(char16_t)) == 0;
+}
+
+
+std::string TypeName(const void* type) {
+    if (!type || !il2cpp_type_get_name || !il2cpp_free || !il2cpp_type_is_byref) return {};
+    char* name = il2cpp_type_get_name(type);
+    if (!name) return {};
+    std::string value(name);
+    il2cpp_free(name);
+    std::replace(value.begin(), value.end(), '/', '+');
+    if (auto tick = value.find("`1<"); tick != std::string::npos) value.erase(tick, 2);
+    if (il2cpp_type_is_byref(type) && !value.empty() && value.back() != '&') value += '&';
+    return value;
+}
+
+static bool Executable(void* address) {
+    if (!address) return false;
+    return dl_iterate_phdr([](dl_phdr_info* info, size_t, void* p) -> int {
+        if (!info->dlpi_name || !strstr(info->dlpi_name, "libil2cpp.so")) return 0;
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            const auto& ph = info->dlpi_phdr[i];
+            auto start = info->dlpi_addr + ph.p_vaddr;
+            auto pc = reinterpret_cast<uintptr_t>(p);
+            if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) && pc >= start && pc - start < ph.p_memsz)
+                return 1;
+        }
+        return 0;
+    }, address) == 1;
+}
+
+static int Scan(Il2CppClass* owner, const char* name, bool isStatic, const char* result,
+                std::initializer_list<const char*> args, const MethodInfo*& match) {
+    if (!owner || !il2cpp_class_get_methods || !il2cpp_class_get_parent || !il2cpp_method_get_flags ||
+        !il2cpp_method_get_name || !il2cpp_method_get_param_count || !il2cpp_method_get_param ||
+        !il2cpp_method_get_return_type || !il2cpp_class_get_name) {
+        log::Warn("[330] %s unresolved (metadata)", name);
+        return -1;
+    }
+    int count = 0;
+    bool incomplete = false;
+    for (auto c = owner; c; c = il2cpp_class_get_parent(c)) {
+        const bool inherited = match != nullptr;
+        void* cursor = nullptr;
+        while (auto m = il2cpp_class_get_methods(c, &cursor)) {
+            auto n = il2cpp_method_get_name(m);
+            if (!n) { incomplete = true; continue; }
+            if (result ? strcmp(n, name) != 0 : strncmp(n, name, strlen(name)) != 0) continue;
+            ++count;
+            uint32_t impl = 0;
+            bool stat = (il2cpp_method_get_flags(m, &impl) & 0x10) != 0;
+            auto ret = TypeName(il2cpp_method_get_return_type(m));
+            auto argc = il2cpp_method_get_param_count(m);
+            bool exact = !inherited && result && stat == isStatic && ret == result && argc == args.size();
+            bool valid = !ret.empty();
+            std::string sig;
+            for (uint32_t i = 0; i < argc; ++i) {
+                auto t = TypeName(il2cpp_method_get_param(m, i));
+                valid &= !t.empty();
+                if (exact && t != args.begin()[i]) exact = false;
+                if (i) sig += ',';
+                sig += t;
+            }
+            auto addr = GetMethodPointer(m);
+            valid &= Executable(addr);
+            log::Info("[330] %s %s %s.%s(%s) %p %s %s", stat ? "static" : "instance",
+                      ret.c_str(), il2cpp_class_get_name(c), n, sig.c_str(), addr,
+                      il2cpp_method_get_pointer == FallbackMethodGetPointer ? "offset0" : "export",
+                      valid ? "resolved only" : "unresolved");
+            if (!valid && (!result || exact)) incomplete = true;
+            if (exact) {
+                if (match && match != m) incomplete = true;
+                match = m;
+            }
+        }
+    }
+    if (!count) log::Info("[330] %s.%s %s", il2cpp_class_get_name(owner), name,
+                          incomplete ? "unresolved" : "absent");
+    return incomplete ? -1 : count;
+}
+
+int Inventory(Il2CppClass* owner, const char* prefix) {
+    const MethodInfo* unused = nullptr;
+    return Scan(owner, prefix, false, nullptr, {}, unused);
+}
+
+const MethodInfo* Resolve(Il2CppClass* c, const char* name, bool stat, const char* ret,
+                          std::initializer_list<const char*> args) {
+    const MethodInfo* method = nullptr;
+    if (Scan(c, name, stat, ret, args, method) < 0) return nullptr;
+    return method;
+}
+
+void Observed(const char* route, void* owner) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, unsigned> counts;
+    static unsigned sequence = 0;
+    std::lock_guard lock(mutex);
+    unsigned n = ++counts[route];
+    ++sequence;
+    if (n <= 16 || !(n & (n - 1)))
+        log::Info("[330] #%u observed %s count=%u owner=%p", sequence, route, n, owner);
 }
 
 }  // namespace eris::il2cpp::api

@@ -9,6 +9,9 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include "data/story_assets.h"
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -41,6 +44,7 @@ DontDestroyOnLoadFn pDontDestroyOnLoad = nullptr;
 GetObjectNameFn pGetObjectName = nullptr;
 FontGetMaterialFn pFontGetMaterial = nullptr;
 FontHasCharacterFn pFontHasCharacter = nullptr;
+const MethodInfo* loadMethod = nullptr;
 AssetBundleLoadFromFileFn pLoadFromFile = nullptr;
 AssetBundleLoadAllAssetsFn pLoadAllAssets = nullptr;
 AssetBundleUnloadFn pUnload = nullptr;
@@ -69,8 +73,9 @@ void ResolveMethods() {
     }
     if (layout.assetBundleClass) {
         if (!pLoadFromFile) {
-            pLoadFromFile = reinterpret_cast<AssetBundleLoadFromFileFn>(
-                api::GetMethodAddr(layout.assetBundleClass, "LoadFromFile", 1));
+            loadMethod = api::Resolve(layout.assetBundleClass, "LoadFromFile", true,
+                                      "UnityEngine.AssetBundle", {"System.String"});
+            pLoadFromFile = reinterpret_cast<AssetBundleLoadFromFileFn>(api::GetMethodPointer(loadMethod));
         }
         if (!pLoadAllAssets) {
             pLoadAllAssets = reinterpret_cast<AssetBundleLoadAllAssetsFn>(
@@ -98,6 +103,7 @@ bool IsFontClassOrSubclass(Il2CppClass* klass, Il2CppClass* fontClass) {
 }
 
 void EnsureLoaded() {
+    if (!metadata::VersionReady()) return;
     bool expected = false;
     if (g_loaded.compare_exchange_strong(expected, true)) {
         if (config::Snapshot().enable_custom_font) {
@@ -114,6 +120,7 @@ void Init() {
 }
 
 void Reload() {
+    if (!metadata::VersionReady()) return;
     std::lock_guard<std::mutex> lock(g_mutex);
     g_loadedFonts.clear();
     g_availableNames.clear();
@@ -180,7 +187,13 @@ void Reload() {
         Il2CppString* sPath = api::Utf8ToString(pathStr);
         if (!sPath) continue;
 
-        void* bundle = pLoadFromFile(sPath, nullptr);
+        {
+            std::ifstream file(path, std::ios::binary);
+            std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            log::Info("[Font] %s bytes=%zu sha256=%s Unity=%s runtime=%s", pathStr.c_str(),
+                      bytes.size(), data::Sha256(bytes).c_str(), hdr.unity_version.c_str(), runtimeUnityVer.c_str());
+        }
+        void* bundle = pLoadFromFile(sPath, loadMethod);
         if (!bundle) {
             log::Warn("[Font] AssetBundle.LoadFromFile returned null for '%s'.", baseName.c_str());
             continue;

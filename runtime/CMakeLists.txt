@@ -39,6 +39,7 @@ add_library(eris_core STATIC
     src/data/translation_store.cpp
     src/data/text_settings.cpp
     src/data/bundle_index.cpp
+    src/data/story_assets.cpp
 )
 target_include_directories(eris_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src

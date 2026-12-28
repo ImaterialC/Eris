@@ -77,7 +77,8 @@ struct GameLayout {
     FieldOffset list_items;
     FieldOffset list_size;
 
-    // StoryCommandData element struct layout
+    // CommandStruct element struct layout
+    size_t storyCmd_numberWidth = 0;
     size_t storyCmd_stride = 0;
     bool storyCmd_stride_valid = false;
     FieldOffset storyCmd_name;
@@ -129,8 +130,11 @@ namespace metadata {
 void ResolveAll();
 const GameLayout& Layout();
 
-// Dynamically resolves List<T> layout and StoryCommandData element stride from a live instance.
-void EnsureStoryListLayout(void* pCommandList);
+// Dynamically resolves List<T> layout and CommandStruct element stride from a live instance.
+void TickVersion();
+bool VersionReady();
+FieldOffset TypedField(Il2CppClass* owner, const char* name, const char* type);
+bool EnsureStoryListLayout(void* pCommandList);
 
 // Helper: walk inheritance chain for any candidate field name.
 FieldOffset ResolveField(Il2CppClass* klass, std::initializer_list<const char*> candidates);
