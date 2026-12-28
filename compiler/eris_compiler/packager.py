@@ -14,7 +14,7 @@ from eris_compiler import __version__
 from eris_compiler import master_deobfuscator as master
 from eris_compiler.builders.assets import build_bundles, build_fonts
 from eris_compiler.builders.master import build_master
-from eris_compiler.builders.stories import build_stories
+from eris_compiler.builders.stories import _collect_story_bundles, build_stories
 from eris_compiler.builders.textures import build_textures
 from eris_compiler.builders.ui_and_const import build_ui_and_const
 from eris_compiler.config import BuildOptions, detect_git_commit, resolve_translation_root
@@ -111,8 +111,8 @@ def _load_dumped_master(opts: BuildOptions, queries: dict[str, Any], baseline: s
     return result, source
 
 
-def _ensure_const_text_dump(opts: BuildOptions) -> tuple[Optional[Path], str]:
-    """Ensure dumped_const_text.json is available when explicitly supplied/fetched, else non-fatal 'none'."""
+def _ensure_const_text_dump(opts: BuildOptions, evidence: dict[str, Any]) -> tuple[Optional[Path], str]:
+    """Ensure dumped_const_text.json is available when explicitly supplied/fetched, otherwise use no dump."""
     cache_root = opts.cache_dir or (opts.out_dir / ".cache")
     if opts.const_text_bundle and opts.const_text_bundle.is_file():
         out_json = cache_root / "dumped_const_text.json"
@@ -123,21 +123,28 @@ def _ensure_const_text_dump(opts: BuildOptions) -> tuple[Optional[Path], str]:
         return opts.dumps_dir / "dumped_const_text.json", "dumps_dir:dumped_const_text.json"
 
     if opts.fetch_const_text:
-        cached_bundle = cache_root / "consttext_consttext.unity3d"
-        cached_json = cache_root / "dumped_const_text.json"
-        fetched = fetch_const_text_cdn(
-            cached_bundle,
-            truth_version=opts.truth_version,
-            truth_version_url=opts.truth_version_url,
-        )
-        if fetched is not None:
-            try:
-                extract_const_text_bundle(fetched, cached_json)
-                return cached_json, "fetched_cdn"
-            except Exception:
-                pass
-        if cached_json.is_file():
-            return cached_json, "cached_json:dumped_const_text.json"
+        dumps = {}
+        version = opts.truth_version
+        if version and not (version.isascii() and version.isdigit()):
+            raise ValueError("Invalid ConstText TruthVersion")
+        for platform in ("Windows", "Android"):
+            source: dict[str, str] = {}
+            dest = cache_root / "const_text" / (version or "latest") / platform / "consttext_consttext.unity3d"
+            fetched = fetch_const_text_cdn(
+                dest, truth_version=version, truth_version_url=opts.truth_version_url,
+                platform=platform, provenance=source,
+            )
+            if not fetched:
+                raise ValueError(f"Fresh {platform} ConstText bundle required for --fetch-const-text")
+            version = source["truth_version"]
+            evidence[platform] = source
+            dumps[platform] = extract_const_text_bundle(fetched)
+        if not dumps["Windows"] or dumps["Windows"] != dumps["Android"]:
+            raise ValueError("ConstText localizable IDs or source strings differ across platforms")
+        cached_json = cache_root / "const_text" / version / evidence["Windows"]["bundle_sha256"] / "dumped_const_text.json"
+        cached_json.parent.mkdir(parents=True, exist_ok=True)
+        cached_json.write_text(json.dumps(dumps["Windows"], ensure_ascii=False), encoding="utf-8")
+        return cached_json, "fetched_cdn"
 
     return None, "none"
 
@@ -197,7 +204,8 @@ def build_pack(
         # 2. Load Master queries and optional dumps.
         queries, baseline_hashes = load_master_queries(opts.extra_master_queries)
         extraction, master_source = _load_dumped_master(opts, queries, baseline_hashes)
-        const_json_path, const_source = _ensure_const_text_dump(opts)
+        evidence: dict[str, Any] = {}
+        const_json_path, const_source = _ensure_const_text_dump(opts, evidence)
         effective_dumps = _copy_effective_dumps_dir(
             opts.dumps_dir, const_json_path, staging / "dumps"
         )
@@ -209,10 +217,12 @@ def build_pack(
             target_unity_major=opts.profile.target_unity_major,
             verify_font_objects=verify_font_objects,
         )
+        story_sources = _collect_story_bundles(en_root, fonts_res.rerouted_story_bundles)
         bundles_res = build_bundles(
             en_root,
             core_dir,
             passthrough_story_bundles=opts.passthrough_story_bundles,
+            story_sources=story_sources,
         )
 
         # 4. Build MasterDB, Stories, UI/ConstText/TextSettings.
@@ -227,6 +237,7 @@ def build_pack(
             fonts_res.rerouted_story_bundles,
             opts.effective_story_fallback_mode,
             core_dir,
+            story_sources=story_sources,
         )
         ui_res = build_ui_and_const(
             effective_dumps,
@@ -384,6 +395,7 @@ def build_pack(
             "sources": {
                 "master_db": master_source,
                 "const_text": const_source,
+                "const_text_cdn": evidence,
                 "story_fallback_mode": opts.effective_story_fallback_mode,
                 "texture_collision_policy": opts.effective_texture_collision_policy,
                 "texture_test_mode": opts.effective_texture_test_mode,
@@ -399,6 +411,8 @@ def build_pack(
             "staged_bundles_count": len(bundles_res.staged_bundles),
             "skipped_bundles": bundles_res.skipped_bundles,
             "deduplicated_bundles": bundles_res.deduplicated_bundles,
+            "numeric_story_targets": bundles_res.targets,
+            "no_print_stories": story_res.no_print,
             "failed_story_bundles": story_res.failed_bundles,
             "covered_jp_story_lines": story_res.covered_jp_lines,
             "text_id_overrides_applied": ui_res.text_id_overrides_applied,

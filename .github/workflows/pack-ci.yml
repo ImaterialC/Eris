@@ -23,6 +23,11 @@ on:
         description: "ImaterialC/PriconneRe-TL git ref to compile"
         required: false
         default: "master"
+      full_stories:
+        description: "Stage target-13 numeric stories alongside JSON for device verification"
+        required: false
+        type: boolean
+        default: false
       skip_textures:
         description: "Skip textures tier for fast core-only smoke build"
         required: false
@@ -81,12 +86,18 @@ jobs:
           git clone --depth 1 --branch "${{ inputs.retl_ref || 'master' }}" \
             https://github.com/ImaterialC/PriconneRe-TL.git /tmp/PriconneRe-TL
 
+      - name: Resolve JP TruthVersion once
+        run: |
+          version=$(curl --fail --silent --show-error --retry 3 https://redive.estertion.win/last_version_jp.json | jq -er '.TruthVersion | tostring')
+          [[ "$version" =~ ^[0-9]+$ ]]
+          echo "TRUTH_VERSION=$version" >> "$GITHUB_ENV"
+
       - name: Cache master_jp.db
         uses: actions/cache@v4
         with:
           path: /tmp/eris-cache
-          key: eris-master-db-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: eris-master-db-${{ runner.os }}-
+          key: eris-master-db-${{ runner.os }}-${{ env.TRUTH_VERSION }}-${{ github.run_id }}
+          restore-keys: eris-master-db-${{ runner.os }}-${{ env.TRUTH_VERSION }}-
 
       - name: Compile EN translation pack
         run: |
@@ -94,10 +105,14 @@ jobs:
           if [ "${{ inputs.skip_textures }}" = "true" ]; then
             EXTRA_FLAGS="--skip-textures"
           fi
+          if [ "${{ inputs.full_stories }}" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --passthrough-story-bundles"
+          fi
           eris-compile build \
             --profile compiler/profiles/priconne-retl-en.json \
             --retl-dir /tmp/PriconneRe-TL \
             --fetch-master-db \
+            --fetch-const-text --truth-version "$TRUTH_VERSION" \
             --cache-dir /tmp/eris-cache \
             --out dist/pack \
             $EXTRA_FLAGS
@@ -107,6 +122,53 @@ jobs:
           eris-compile validate-pack dist/pack \
             --schema docs/specs/eris-pack.schema.json \
             --verify-font-objects
+
+      - name: Verify ConstText and story payloads in core
+        env:
+          FULL_STORIES: ${{ inputs.full_stories || false }}
+        run: |
+          python - <<'PY'
+          import json, os, zipfile
+          from pathlib import Path
+          from eris_compiler.guards import (
+              COLLATION_TEXT_IDS, KANA_ROW_TEXT_IDS, is_short_or_kana_row, validate_placeholder_parity,
+          )
+          root = Path("dist/pack")
+          report = json.loads((root / "build-report.json").read_bytes())
+          sources = report["sources"]
+          if sources["const_text"] != "fetched_cdn":
+              raise SystemExit("Missing fresh ConstText")
+          for platform in ("Windows", "Android"):
+              meta = sources["const_text_cdn"][platform]
+              if meta["truth_version"] != os.environ["TRUTH_VERSION"] or not all(
+                  len(meta[k]) == 64 for k in ("manifest_sha256", "bundle_sha256")
+              ):
+                  raise SystemExit(f"Invalid {platform} provenance")
+          with zipfile.ZipFile(root / "eris-pack-en-core.zip") as core:
+              entries = json.loads(core.read("const_text.json"))
+              counts = json.loads(core.read("eris-pack.json"))["counts"]
+              if not entries or len(entries) != counts["const_text"] or len(entries) != report["counts"]["const_text"]:
+                  raise SystemExit("Invalid ConstText count")
+              windows = sources["const_text_cdn"]["Windows"]
+              cache = Path("/tmp/eris-cache/const_text") / windows["truth_version"] / windows["bundle_sha256"]
+              originals = json.loads((cache / "dumped_const_text.json").read_bytes())
+              for key, text in entries.items():
+                  source = originals.get(key)
+                  if (int(key) in COLLATION_TEXT_IDS or int(key) in KANA_ROW_TEXT_IDS or not source
+                          or is_short_or_kana_row(source) or not validate_placeholder_parity(source, text)):
+                      raise SystemExit(f"Unsafe ConstText ID {key}")
+              prefix = "story_bundles/android/"
+              siblings = [p for p in core.namelist() if p.startswith("story_bundles/")]
+              if os.environ["FULL_STORIES"] == "true":
+                  scripts = json.loads(core.read(prefix + "scripts.json"))
+                  targets = report["numeric_story_targets"]
+                  expected = {prefix + name for name in scripts} | {prefix + "scripts.json"}
+                  if (not scripts or len(scripts) != targets.get("13") or len(expected) != len(siblings)
+                          or set(siblings) != expected or report["failed_story_bundles"]):
+                      raise SystemExit("Incomplete Android story payload")
+              elif siblings:
+                  raise SystemExit("Unexpected story bundle in lean core")
+          PY
 
       - name: Upload private pack CI artifacts
         uses: actions/upload-artifact@v4

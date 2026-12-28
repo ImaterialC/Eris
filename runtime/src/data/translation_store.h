@@ -97,6 +97,7 @@ public:
                                     size_t blockIndex,
                                     size_t choiceIndex,
                                     std::string& outTransChoice) const;
+    StoryTimeline ActiveStory() const;
     void ClearActiveStory();
     size_t IndexedStoryCount() const;
 

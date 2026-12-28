@@ -388,17 +388,12 @@ bool TranslationStore::LoadStoryIndexJson(std::string_view jsonText,
         std::string keyStr(yyjson_get_str(key), yyjson_get_len(key));
         char* endPtr = nullptr;
         long idLong = std::strtol(keyStr.c_str(), &endPtr, 10);
-        if (endPtr == keyStr.c_str() || idLong <= 0) continue;
-
+        if (endPtr != keyStr.data() + keyStr.size() || idLong <= 0 || idLong > INT32_MAX) continue;
         std::string relPath(yyjson_get_str(val), yyjson_get_len(val));
-        if (relPath.empty()) continue;
-
         std::filesystem::path p(relPath);
-        if (p.is_relative() && !storiesDir.empty()) {
-            storyPathIndex_[static_cast<int32_t>(idLong)] = storiesDir + "/" + relPath;
-        } else {
-            storyPathIndex_[static_cast<int32_t>(idLong)] = std::move(relPath);
-        }
+        if (relPath.empty() || p.is_absolute() || p.has_root_name() ||
+            relPath.find("..") != std::string::npos || relPath.find(char(0)) != std::string::npos) continue;
+        storyPathIndex_[static_cast<int32_t>(idLong)] = (std::filesystem::path(storiesDir) / p).string();
     }
 
     yyjson_doc_free(doc);
@@ -419,12 +414,15 @@ bool TranslationStore::ParseStoryTimelineJson(std::string_view jsonText,
     }
 
     StoryTimeline tl;
+    auto reject = [&]() {
+        if (outError) *outError = "Mismatched story_id or invalid timeline slot";
+        yyjson_doc_free(doc);
+        return false;
+    };
+    auto id = yyjson_obj_get(root, "story_id");
+    if (!yyjson_is_int(id) || fallbackStoryId <= 0 || yyjson_get_sint(id) != fallbackStoryId)
+        return reject();
     tl.story_id = fallbackStoryId;
-    if (yyjson_val* idVal = yyjson_obj_get(root, "story_id")) {
-        if (yyjson_is_int(idVal)) {
-            tl.story_id = static_cast<int32_t>(yyjson_get_sint(idVal));
-        }
-    }
 
     yyjson_val* listVal = yyjson_obj_get(root, "text_block_list");
     if (!listVal || !yyjson_is_arr(listVal)) {
@@ -440,14 +438,21 @@ bool TranslationStore::ParseStoryTimelineJson(std::string_view jsonText,
     size_t max = 0;
     yyjson_val* item = nullptr;
     yyjson_arr_foreach(listVal, idx, max, item) {
-        if (!yyjson_is_obj(item)) continue;
+        if (!yyjson_is_obj(item)) return reject();
+        for (auto key : {"name", "text", "trans_name", "trans_text"}) {
+            auto value = yyjson_obj_get(item, key);
+            if (value && !yyjson_is_str(value)) return reject();
+        }
+        if (!yyjson_obj_get(item, "trans_text") && !yyjson_obj_get(item, "trans_name") &&
+            !yyjson_obj_get(item, "choice_data_list")) return reject();
         StoryBlock blk;
         blk.name = text::FixLiteralEscapes(GetStr(item, "name"));
         blk.text = text::NormalizeStoryNewlines(GetStr(item, "text"));
         blk.trans_name = text::FixLiteralEscapes(GetStr(item, "trans_name"));
         blk.trans_text = text::NormalizeStoryNewlines(GetStr(item, "trans_text"));
 
-        if (yyjson_val* choices = yyjson_obj_get(item, "choice_data_list"); choices && yyjson_is_arr(choices)) {
+        if (yyjson_val* choices = yyjson_obj_get(item, "choice_data_list")) {
+            if (!yyjson_is_arr(choices)) return reject();
             size_t cIdx = 0;
             size_t cMax = 0;
             yyjson_val* cItem = nullptr;
@@ -455,7 +460,7 @@ bool TranslationStore::ParseStoryTimelineJson(std::string_view jsonText,
                 if (yyjson_is_str(cItem)) {
                     blk.choice_data_list.push_back(text::NormalizeStoryNewlines(
                         std::string_view(yyjson_get_str(cItem), yyjson_get_len(cItem))));
-                }
+                } else return reject();
             }
         }
         tl.blocks.push_back(std::move(blk));
@@ -825,6 +830,11 @@ bool TranslationStore::TranslateActiveStoryChoice(int32_t storyId,
     }
     outTransChoice = blk.choice_data_list[choiceIndex];
     return true;
+}
+
+StoryTimeline TranslationStore::ActiveStory() const {
+    std::shared_lock lock(mutex_);
+    return activeStory_;
 }
 
 void TranslationStore::ClearActiveStory() {

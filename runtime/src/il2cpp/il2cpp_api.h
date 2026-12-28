@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <initializer_list>
 #include <string_view>
 
 namespace eris::il2cpp {
@@ -63,6 +64,29 @@ extern void* (*il2cpp_method_get_pointer)(const MethodInfo* method);
 extern const char* (*il2cpp_method_get_name)(const MethodInfo* method);
 extern uint32_t (*il2cpp_method_get_param_count)(const MethodInfo* method);
 extern const char* (*il2cpp_method_get_param_name)(const MethodInfo* method, uint32_t index);
+extern uint32_t (*il2cpp_method_get_flags)(const MethodInfo*, uint32_t*);
+extern const void* (*il2cpp_method_get_param)(const MethodInfo*, uint32_t);
+extern const void* (*il2cpp_method_get_return_type)(const MethodInfo*);
+extern char* (*il2cpp_type_get_name)(const void*);
+extern void (*il2cpp_free)(void*);
+extern bool (*il2cpp_type_is_byref)(const void*);
+extern bool (*il2cpp_class_is_valuetype)(Il2CppClass*);
+extern bool (*il2cpp_class_is_enum)(Il2CppClass*);
+extern const char* (*il2cpp_class_get_name)(Il2CppClass*);
+extern const void* (*il2cpp_field_get_type)(FieldInfo*);
+extern Il2CppClass* (*il2cpp_class_from_type)(const void*);
+extern void (*il2cpp_gc_wbarrier_set_field)(Il2CppObject*, void**, void*);
+extern Il2CppObject* (*il2cpp_gchandle_get_target)(uintptr_t);
+extern uintptr_t (*il2cpp_gchandle_new_weakref)(Il2CppObject*, bool);
+extern Il2CppObject* (*il2cpp_runtime_invoke)(const MethodInfo*, void*, void**, Il2CppObject**);
+extern void* (*il2cpp_object_unbox)(Il2CppObject*);
+
+std::string TypeName(const void* type);
+const MethodInfo* Resolve(Il2CppClass* owner, const char* name, bool isStatic,
+                          const char* result, std::initializer_list<const char*> args);
+// Returns the number of matching names, or -1 for an incomplete inventory.
+int Inventory(Il2CppClass* owner, const char* prefix);
+void Observed(const char* route, void* owner);
 extern uintptr_t (*il2cpp_gchandle_new)(Il2CppObject* obj, bool pinned);
 extern void (*il2cpp_gchandle_free)(uintptr_t gchandle);
 extern void* (*il2cpp_array_new)(Il2CppClass* elementTypeInfo, uintptr_t length);

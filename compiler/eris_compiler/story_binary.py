@@ -147,6 +147,7 @@ def extract_story_from_unity3d(bundle_path: Path, story_id: int) -> Optional[dic
 
     UnityPy.config.FALLBACK_UNITY_VERSION = "6000.0.0f1"
     env = UnityPy.load(str(bundle_path))
+    has_script = False
     for obj in env.objects:
         if obj.type.name != "TextAsset":
             continue
@@ -154,7 +155,12 @@ def extract_story_from_unity3d(bundle_path: Path, story_id: int) -> Optional[dic
         raw_bytes = _read_text_asset_bytes(data)
         if not raw_bytes:
             continue
+        if not parse_story_commands(raw_bytes):
+            continue
+        has_script = True
         decoded = decode_story_blocks(raw_bytes, story_id)
         if decoded:
             return decoded
+    if not has_script:
+        raise ValueError("missing or unreadable story script")
     return None

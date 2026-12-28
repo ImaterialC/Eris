@@ -1,531 +1,462 @@
 #include "hooks/story_hook.h"
-
+#include "hooks/bundle_hook.h"
+#include "hooks/ui_hook.h"
 #include "core/config.h"
 #include "core/logger.h"
 #include "core/text_utils.h"
-#include "core/utf.h"
 #include "data/translation_store.h"
 #include "hook/hook_engine.h"
-#include "hooks/ui_hook.h"
-#include "il2cpp/il2cpp_api.h"
 #include "il2cpp/metadata_resolver.h"
 
+#include <atomic>
+#include <cstring>
 #include <mutex>
-#include <set>
-#include <string>
-#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace eris::hooks::story {
-
 namespace {
-
 using namespace il2cpp;
+using Method = const MethodInfo*;
+using Str = Il2CppString*;
+using VoidFn = void (*)(void*, Method);
+using LoadFn = void* (*)(void*, int32_t, Method);
+using BoolFn = void (*)(void*, bool, Method);
+constexpr auto commands = "System.Collections.Generic.List<Elements.CommandStruct>";
+constexpr auto none = "System.Void";
 
-using VoidThisFn = void (*)(void* self, const void* method);
-using SetPrintTextFn = void (*)(void* self, void* finishAction, const void* method);
-using OpenChoiceButtonFn = void (*)(void* self, Il2CppString* labelText, int32_t tagId,
-                                    int32_t affectParam, bool isAutoChoice, int32_t cmdIdx,
-                                    const void* method);
-using SetupLogDataFn = void (*)(void* self, void* pLogInfo, int32_t logIndex,
-                                void* voiceCb, void* movieCb, bool isLast,
-                                int32_t sfcCharaType, const void* method);
-using GetStoryCaptionTitleFn = Il2CppString* (*)(int32_t storyId, const void* method);
-
-VoidThisFn o_StoryMgr_Start = nullptr;
-VoidThisFn o_StoryMgr_Exit = nullptr;
-VoidThisFn o_TutStoryMgr_Start = nullptr;
-VoidThisFn o_TutStoryMgr_Exit = nullptr;
-VoidThisFn o_Print_SetCommandParam = nullptr;
-VoidThisFn o_Print_ExecCommand = nullptr;
-VoidThisFn o_Print_TutExecCommand = nullptr;
-SetPrintTextFn o_Print_setPrintText = nullptr;
-OpenChoiceButtonFn o_Choice_Open = nullptr;
-SetupLogDataFn o_Log_Setup = nullptr;
-VoidThisFn p_StoryMgr_CreateAllTextLog = nullptr;
-GetStoryCaptionTitleFn p_GetStoryCaptionTitle = nullptr;
-
-struct LogEntry {
-    std::string text;
-    std::string name;
+struct Slot {
+    int command;
+    int arg;
+    void* array;
+    Str* pointer;
+    Str before;
+    std::string value;
+    bool choice;
 };
-
-struct CommandData {
-    Il2CppString* name = nullptr;
-    void* args = nullptr;
-    int32_t category = 0;
-    int32_t number = -1;
+struct Page {
+    std::string speaker, text;
+    std::vector<Slot> names, lines, choices;
 };
-
-struct PageInfo {
-    std::string speaker;
-    std::string text;
-    std::vector<int32_t> printCmdIndices;
-    std::vector<int32_t> choiceCmdIndices;
-    std::vector<std::string> choiceTexts;
+struct Edit {
+    Slot slot;
+    Str after;
+    std::string output;
 };
+struct Generation {
+    int id = 0;
+    void* list = nullptr;
+    void* items = nullptr;
+    int count = 0;
+    bool translate = false;
+    std::vector<Edit> edits;
+    std::vector<Edit> copies;
+    std::vector<uintptr_t> handles;
 
-std::mutex g_stateMutex;
-int32_t g_activeStoryId = 0;
-std::set<int32_t> g_preprocessedStories;
-std::vector<uintptr_t> g_gcHandles;
-std::unordered_map<int32_t, LogEntry> g_logTranslations;
-
-void PinObject(Il2CppObject* obj) {
-    if (!obj || !api::il2cpp_gchandle_new) return;
-    uintptr_t h = api::il2cpp_gchandle_new(obj, false);
-    if (h) {
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        g_gcHandles.push_back(h);
+    bool Pin(void* p) {
+        auto h = api::il2cpp_gchandle_new(static_cast<Il2CppObject*>(p),true);
+        if (h) handles.push_back(h);
+        return h != 0;
     }
+    void Clear() {
+        for (auto& e : copies)
+            if (*e.slot.pointer == e.after)
+                Store(e.slot.array,e.slot.pointer,e.slot.before);
+        copies.clear();
+        for (auto& e : edits)
+            if (*e.slot.pointer == e.after)
+                Store(e.slot.array,e.slot.pointer,e.slot.before);
+        for (auto handle : handles) api::il2cpp_gchandle_free(handle);
+        handles.clear();
+        edits.clear();
+        list = items = nullptr;
+        id = count = 0;
+    }
+    static void Store(void* owner, Str* where, Str value) {
+        api::il2cpp_gc_wbarrier_set_field(static_cast<Il2CppObject*>(owner),
+                                         reinterpret_cast<void**>(where),value);
+    }
+};
+
+// Story lifecycle and command dispatch are main-thread only. Preloads may
+// complete on other threads and receive separate weak list identities.
+Generation current;
+std::atomic<bool> playing{false};
+bool tutorial = false;
+unsigned session = 0;
+void* manager = nullptr;
+Method getScene = nullptr, getId = nullptr;
+FieldOffset tutorialList, printArgs, printIndex;
+Il2CppClass* stringClass = nullptr;
+VoidFn start[2], finish[2], setParams, exec, tutorialExec;
+void (*setText)(void*,void*,Method);
+void (*choice)(void*,Str,int32_t,int32_t,bool,int32_t,Method);
+LoadFn load[4];
+std::mutex preloadMutex;
+struct Preload { uintptr_t weak; int id; };
+std::vector<Preload> preloads;
+std::unordered_set<void*> installed;
+
+template<int I>
+void* Loaded(void* self, int id, Method m) {
+    api::Observed(I%2 ? "loadStoryDataImmidately" : "loadStoryAndLipsyncDataMain",self);
+    auto list = load[I](self,id,m);
+    log::Info("[330] loaded manager=%p id=%d list=%p",self,id,list);
+    if (list && id > 0 && api::il2cpp_gchandle_new_weakref &&
+        api::il2cpp_gchandle_get_target && api::il2cpp_gchandle_free) {
+        std::lock_guard lock(preloadMutex);
+        for (auto it = preloads.begin(); it != preloads.end();) {
+            auto target = api::il2cpp_gchandle_get_target(it->weak);
+            if (target && target != list) { ++it; continue; }
+            api::il2cpp_gchandle_free(it->weak);
+            it = preloads.erase(it);
+        }
+        if (preloads.size() >= 64) {
+            api::il2cpp_gchandle_free(preloads.front().weak);
+            preloads.erase(preloads.begin());
+        }
+        auto handle = api::il2cpp_gchandle_new_weakref(static_cast<Il2CppObject*>(list),false);
+        if (handle) preloads.push_back({handle,id});
+    }
+    return list;
 }
 
-void FreeAllGcHandles() {
-    std::vector<uintptr_t> toFree;
+int ReadId(void* owner, void* list) {
+    int loaded = 0;
     {
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        toFree.swap(g_gcHandles);
+        std::lock_guard lock(preloadMutex);
+        for (const auto& p : preloads)
+            if (api::il2cpp_gchandle_get_target(p.weak) == list) loaded = p.id;
     }
-    if (!api::il2cpp_gchandle_free) return;
-    for (uintptr_t h : toFree) {
-        api::il2cpp_gchandle_free(h);
+    // DialogTutorialAdventure has no confirmed PlayStoryId getter.
+    if (tutorial) return loaded;
+    const auto& l = metadata::Layout();
+    Il2CppObject* error = nullptr;
+    void* scene = nullptr;
+    if (getScene && api::il2cpp_runtime_invoke) {
+        scene = api::il2cpp_runtime_invoke(getScene,owner,nullptr,&error);
+        if (error) scene = nullptr;
     }
-}
-
-int32_t ReadStoryIdFromManager(void* storyMgr) {
-    const auto& L = metadata::Layout();
-    if (!storyMgr || !L.storyMgr_storyScene || !L.storyScene_playStoryId) return 0;
-    void* scene = *L.storyMgr_storyScene.Ptr<void*>(storyMgr);
+    if (!scene && l.storyMgr_storyScene) scene = *l.storyMgr_storyScene.Ptr<void*>(owner);
     if (!scene) return 0;
-    return *L.storyScene_playStoryId.Ptr<int32_t>(scene);
-}
-
-void* GetStoryCommandList(void* storyMgr) {
-    const auto& L = metadata::Layout();
-    if (!storyMgr || !L.storyMgr_commandList) return nullptr;
-    return *L.storyMgr_commandList.Ptr<void*>(storyMgr);
-}
-
-bool ReadCommandData(void* pList, int32_t index, CommandData& out) {
-    const auto& L = metadata::Layout();
-    if (!L.storyCmd_stride_valid || !L.storyCmd_number) return false;
-
-    void* itemsArr = nullptr;
-    int32_t count = 0;
-    if (!metadata::ReadListHeader(pList, &itemsArr, &count) || index < 0 || index >= count) {
-        return false;
+    int id = 0;
+    if (getId && api::il2cpp_runtime_invoke && api::il2cpp_object_unbox) {
+        error = nullptr;
+        auto box = api::il2cpp_runtime_invoke(getId,scene,nullptr,&error);
+        if (box && !error)
+            if (auto value = api::il2cpp_object_unbox(box)) id = *static_cast<int32_t*>(value);
     }
+    if (!id && l.storyScene_playStoryId) id = *l.storyScene_playStoryId.Ptr<int32_t>(scene);
+    return loaded && loaded != id ? 0 : id;
+}
 
-    auto* elem = static_cast<uint8_t*>(metadata::ArrayData(itemsArr)) +
-                 static_cast<size_t>(index) * L.storyCmd_stride;
-    if (L.storyCmd_name)     out.name = *L.storyCmd_name.Ptr<Il2CppString*>(elem);
-    if (L.storyCmd_args)     out.args = *L.storyCmd_args.Ptr<void*>(elem);
-    if (L.storyCmd_category) out.category = *L.storyCmd_category.Ptr<int32_t>(elem);
-    out.number = *L.storyCmd_number.Ptr<int32_t>(elem);
+bool ReadPages(void* array, int count, std::vector<Page>& pages) {
+    const auto& l = metadata::Layout();
+    Page page;
+    auto flush = [&] {
+        if (page.lines.empty()) return;
+        page.text = text::NormalizeStoryNewlines(page.text);
+        page.speaker = text::NormalizeStoryNewlines(page.speaker);
+        if (!page.text.empty() || !page.speaker.empty() || !page.choices.empty())
+            pages.push_back(std::move(page));
+        page = {};
+    };
+    auto data = static_cast<uint8_t*>(metadata::ArrayData(array));
+    for (int i = 0; i < count; ++i) {
+        void* cmd = data + size_t(i)*l.storyCmd_stride;
+        uint32_t number = 0;
+        std::memcpy(&number,l.storyCmd_number.Ptr<uint8_t>(cmd),l.storyCmd_numberWidth);
+        if (number == 7 || number == 10 || number == 104) { flush(); continue; }
+        if (number != 6 && number != 11) continue;
+        auto args = *l.storyCmd_args.Ptr<void*>(cmd);
+        void* items = nullptr;
+        int32_t size = 0;
+        if (!metadata::ReadListHeader(args,&items,&size) || size < (number == 6 ? 2 : 1) ||
+            api::il2cpp_class_get_element_class(static_cast<Il2CppArray*>(items)->klass) != stringClass)
+            return false;
+        auto strings = static_cast<Str*>(metadata::ArrayData(items));
+        auto slot = [&](int n) {
+            return Slot{i,n,items,strings+n,strings[n],api::StringToUtf8(strings[n]),number == 11};
+        };
+        if (!strings[0] || (number == 6 && !strings[1])) return false;
+        if (number == 11) {
+            if (!page.lines.empty()) page.choices.push_back(slot(0));
+            else if (!pages.empty()) pages.back().choices.push_back(slot(0));
+            continue;
+        }
+        auto name = slot(0), line = slot(1);
+        if (!page.lines.empty() && name.value != page.speaker) flush();
+        page.speaker = name.value;
+        if (line.value.find(page.text) == 0) page.text = line.value;
+        else if (page.text.find(line.value) != 0) page.text += "\n" + line.value;
+        page.names.push_back(std::move(name));
+        page.lines.push_back(std::move(line));
+    }
+    flush();
+    return !pages.empty();
+}
+
+bool Aligned(const std::vector<Page>& pages, const data::StoryTimeline& tl, int id) {
+    if (tl.story_id != id || tl.blocks.size() != pages.size()) return false;
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const auto& p = pages[i];
+        const auto& b = tl.blocks[i];
+        if (b.choice_data_list.size() != p.choices.size() ||
+            (!b.name.empty() && b.name != p.speaker) ||
+            (!b.text.empty() && b.text != p.text)) return false;
+    }
     return true;
 }
 
-Il2CppString* ReadArgString(void* argsList, int32_t argIdx) {
-    void* itemsArr = nullptr;
-    int32_t count = 0;
-    if (!metadata::ReadListHeader(argsList, &itemsArr, &count) || argIdx < 0 || argIdx >= count) {
-        return nullptr;
-    }
-    return reinterpret_cast<Il2CppString**>(metadata::ArrayData(itemsArr))[argIdx];
-}
-
-bool WriteArgString(void* argsList, int32_t argIdx, Il2CppString* str) {
-    void* itemsArr = nullptr;
-    int32_t count = 0;
-    if (!str || !metadata::ReadListHeader(argsList, &itemsArr, &count) || argIdx < 0 || argIdx >= count) {
-        return false;
-    }
-    reinterpret_cast<Il2CppString**>(metadata::ArrayData(itemsArr))[argIdx] = str;
-    return true;
-}
-
-void RegisterStoryLabels(void* printObj) {
-    const auto& L = metadata::Layout();
-    if (!printObj) return;
-    void* textLabel = L.print_textLabel ? *L.print_textLabel.Ptr<void*>(printObj) : nullptr;
-    void* nameLabel = L.print_nameLabel ? *L.print_nameLabel.Ptr<void*>(printObj) : nullptr;
-    if (textLabel || nameLabel) {
-        ui::SetStoryLabels(textLabel, nameLabel);
-    }
-}
-
-void PreprocessStoryScript(void* storyMgr, int32_t storyId) {
-    if (!storyMgr || storyId <= 0) return;
-
-    {
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        g_activeStoryId = storyId;
-        g_logTranslations.clear();
-    }
-    FreeAllGcHandles();
-
+bool Apply(const std::vector<Page>& pages, const config::RuntimeConfig& cfg) {
     auto& store = data::TranslationStore::Instance();
-    const auto cfg = config::Snapshot();
-
-    void* pCmdList = GetStoryCommandList(storyMgr);
-    if (!pCmdList) return;
-    metadata::EnsureStoryListLayout(pCmdList);
-
-    void* itemsArr = nullptr;
-    int32_t totalCmds = 0;
-    if (!metadata::ReadListHeader(pCmdList, &itemsArr, &totalCmds) || totalCmds <= 0) {
-        return;
-    }
-
-    const auto& L = metadata::Layout();
-    if (!L.storyCmd_stride_valid || !L.storyCmd_number || !L.storyCmd_args) {
-        log::Warn("[Story] StoryCommandData layout unresolved; falling back to live setPrintText hook.");
-        return;
-    }
-
-    // Parse pages from command list
-    std::vector<PageInfo> pages;
-    PageInfo cur;
-    bool inPage = false;
-
-    for (int32_t i = 0; i < totalCmds; ++i) {
-        CommandData cmd;
-        if (!ReadCommandData(pCmdList, i, cmd)) continue;
-
-        if (cmd.number == 6 /* PRINT */) {
-            const std::string speaker = api::StringToUtf8(ReadArgString(cmd.args, 0));
-            const std::string text = api::StringToUtf8(ReadArgString(cmd.args, 1));
-            if (inPage && cur.speaker == speaker) {
-                if (!text.empty()) {
-                    if (cur.text.empty()) cur.text = text;
-                    else if (text.find(cur.text) == 0) cur.text = text;
-                    else if (cur.text.find(text) != 0) cur.text += "\n" + text;
-                }
-                cur.printCmdIndices.push_back(i);
-            } else {
-                if (inPage && !cur.printCmdIndices.empty()) {
-                    cur.text = text::NormalizeStoryNewlines(cur.text);
-                    pages.push_back(std::move(cur));
-                }
-                cur = PageInfo{};
-                cur.speaker = speaker;
-                cur.text = text;
-                cur.printCmdIndices.push_back(i);
-                inPage = true;
-            }
-        } else if (cmd.number == 11 /* CHOICE */) {
-            if (inPage) {
-                cur.choiceCmdIndices.push_back(i);
-                cur.choiceTexts.push_back(text::NormalizeStoryNewlines(api::StringToUtf8(ReadArgString(cmd.args, 0))));
-            }
-        } else if (cmd.number == 10 || cmd.number == 104 /* TOUCH / TOUCH_TO_START */) {
-            if (inPage && !cur.printCmdIndices.empty()) {
-                cur.text = text::NormalizeStoryNewlines(cur.text);
-                pages.push_back(std::move(cur));
-                cur = PageInfo{};
-                inPage = false;
-            }
+    data::StoryTimeline tl;
+    if (store.LoadStoryTimeline(current.id)) tl = store.ActiveStory();
+    bool aligned = Aligned(pages,tl,current.id);
+    if (!aligned && tl.story_id)
+        log::Warn("[Story] rejected timeline %d, using dictionary only",current.id);
+    std::vector<Edit> staged;
+    std::unordered_set<Str*> destinations;
+    auto translate = [&](const std::string& input, std::string output) {
+        if (output.empty()) store.TranslateStoryFallback(input,output);
+        return output;
+    };
+    auto stage = [&](const Slot& slot, std::string out) {
+        if (out == slot.value) return true;
+        if (!out.empty()) out = text::InheritColorTag(slot.value,out);
+        if (!destinations.insert(slot.pointer).second || !current.Pin(slot.array) ||
+            !current.Pin(slot.before)) return false;
+        Str after = api::Utf8ToString(out);
+        if (!after || !current.Pin(after)) return false;
+        staged.push_back({slot,after,std::move(out)});
+        return true;
+    };
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const auto& p = pages[i];
+        const data::StoryBlock blank;
+        const auto& b = aligned ? tl.blocks[i] : blank;
+        auto name = translate(p.speaker,b.trans_name);
+        auto line = translate(p.text,b.trans_text);
+        if (!name.empty() && name != p.speaker)
+            for (const auto& s : p.names) if (!stage(s,name)) return false;
+        if (!line.empty() && line != p.text) {
+            auto pieces = text::SplitContinuationChunks(line,p.lines.size());
+            if (pieces.size() != p.lines.size()) return false;
+            for (size_t j = 0; j < pieces.size(); ++j)
+                if (!stage(p.lines[j],pieces[j])) return false;
+        } else if (cfg.dump_missing_strings && line.empty()) {
+            store.QueueDumpStoryLine(current.id,p.speaker,p.text);
+        }
+        for (size_t j = 0; j < p.choices.size(); ++j) {
+            const auto& s = p.choices[j];
+            auto output = translate(text::NormalizeStoryNewlines(s.value),aligned ? b.choice_data_list[j] : "");
+            if (!output.empty() && !stage(s,output)) return false;
         }
     }
-    if (inPage && !cur.printCmdIndices.empty()) {
-        cur.text = text::NormalizeStoryNewlines(cur.text);
-        pages.push_back(std::move(cur));
+    void* items = nullptr;
+    int32_t count = 0;
+    if (!metadata::ReadListHeader(current.list,&items,&count) || current.items != items ||
+        current.count != count) return false;
+    for (const auto& e : staged) if (*e.slot.pointer != e.slot.before) return false;
+    current.edits = std::move(staged);
+    for (const auto& e : current.edits) {
+        Generation::Store(e.slot.array,e.slot.pointer,e.after);
+        if (!e.output.empty()) store.RecordTranslatedOutput(e.output);
     }
-
-    // Lazily load ONLY this story's timeline JSON.
-    const bool hasTimeline = cfg.enable_story_translation && store.LoadStoryTimeline(storyId);
-
-    if (hasTimeline) {
-        size_t translatedPages = 0;
-        for (size_t p = 0; p < pages.size(); ++p) {
-            const PageInfo& page = pages[p];
-            std::string transText;
-            std::string transName;
-
-            if (store.GetActiveStoryBlock(storyId, p, transText, transName)) {
-                transText = text::InheritColorTag(page.text, transText);
-                if (!transName.empty()) store.RecordTranslatedOutput(transName);
-                if (!transText.empty()) store.RecordTranslatedOutput(transText);
-
-                Il2CppString* pNewName = !transName.empty() ? api::Utf8ToString(transName) : nullptr;
-                if (pNewName) PinObject(reinterpret_cast<Il2CppObject*>(pNewName));
-
-                const auto chunks = text::SplitContinuationChunks(transText, page.printCmdIndices.size());
-                for (size_t c = 0; c < page.printCmdIndices.size(); ++c) {
-                    CommandData cmd;
-                    if (!ReadCommandData(pCmdList, page.printCmdIndices[c], cmd)) continue;
-                    if (pNewName) WriteArgString(cmd.args, 0, pNewName);
-                    if (c < chunks.size()) {
-                        if (Il2CppString* pChunk = api::Utf8ToString(chunks[c])) {
-                            PinObject(reinterpret_cast<Il2CppObject*>(pChunk));
-                            WriteArgString(cmd.args, 1, pChunk);
-                        }
-                    }
-                }
-
-                const std::string cleanLog = text::StripOuterColorTag(transText);
-                std::lock_guard<std::mutex> lock(g_stateMutex);
-                for (int32_t cIdx : page.printCmdIndices) {
-                    g_logTranslations[cIdx] = LogEntry{cleanLog, transName};
-                }
-                ++translatedPages;
-            }
-
-            for (size_t c = 0; c < page.choiceCmdIndices.size(); ++c) {
-                std::string transChoice;
-                if (store.TranslateActiveStoryChoice(storyId, p, c, transChoice)) {
-                    store.RecordTranslatedOutput(transChoice);
-                    if (Il2CppString* pChoice = api::Utf8ToString(transChoice)) {
-                        PinObject(reinterpret_cast<Il2CppObject*>(pChoice));
-                        CommandData cmd;
-                        if (ReadCommandData(pCmdList, page.choiceCmdIndices[c], cmd)) {
-                            WriteArgString(cmd.args, 0, pChoice);
-                        }
-                    }
-                    std::lock_guard<std::mutex> lock(g_stateMutex);
-                    g_logTranslations[page.choiceCmdIndices[c]] = LogEntry{transChoice, ""};
-                }
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(g_stateMutex);
-            g_preprocessedStories.insert(storyId);
-        }
-
-        if (p_StoryMgr_CreateAllTextLog) {
-            p_StoryMgr_CreateAllTextLog(storyMgr, nullptr);
-        }
-
-        log::Info("[Story] Pre-translated %zu/%zu pages for story %d.", translatedPages, pages.size(), storyId);
-    } else if (cfg.dump_missing_strings) {
-        if (p_GetStoryCaptionTitle) {
-            if (Il2CppString* title = p_GetStoryCaptionTitle(storyId, nullptr)) {
-                log::Debug("[Story] Dumping untranslated story %d ('%s', %zu pages).",
-                           storyId, api::StringToUtf8(title).c_str(), pages.size());
-            }
-        }
-        for (const auto& pg : pages) {
-            if (utf::ContainsJapanese(pg.text)) {
-                store.QueueDumpStoryLine(storyId, pg.speaker, pg.text);
-            }
-        }
-    }
+    log::Info("[Story] session=%u id=%d list=%p aligned=%d pages=%zu edits=%zu",
+              session,current.id,current.list,int(aligned),pages.size(),current.edits.size());
+    return true;
 }
 
-void HandleStoryStart(void* self, VoidThisFn origFn, const void* method) {
-    int32_t storyId = ReadStoryIdFromManager(self);
-    if (storyId > 0) {
-        PreprocessStoryScript(self, storyId);
-    }
-    if (origFn) origFn(self, method);
-    if (storyId <= 0) {
-        storyId = ReadStoryIdFromManager(self);
-        if (storyId > 0) {
-            bool already = false;
-            {
-                std::lock_guard<std::mutex> lock(g_stateMutex);
-                already = g_preprocessedStories.find(storyId) != g_preprocessedStories.end();
-            }
-            if (!already) PreprocessStoryScript(self, storyId);
-        }
-    }
-}
-
-void HandleStoryExit(void* self, VoidThisFn origFn, const void* method) {
-    if (origFn) origFn(self, method);
-    {
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        g_preprocessedStories.erase(g_activeStoryId);
-        g_activeStoryId = 0;
-        g_logTranslations.clear();
-    }
-    FreeAllGcHandles();
+void Clear() {
+    current.Clear();
     data::TranslationStore::Instance().ClearActiveStory();
     ui::ClearStoryLabels();
 }
 
-void Hook_StoryMgr_Start(void* self, const void* method) { HandleStoryStart(self, o_StoryMgr_Start, method); }
-void Hook_StoryMgr_Exit(void* self, const void* method) { HandleStoryExit(self, o_StoryMgr_Exit, method); }
-void Hook_TutStoryMgr_Start(void* self, const void* method) { HandleStoryStart(self, o_TutStoryMgr_Start, method); }
-void Hook_TutStoryMgr_Exit(void* self, const void* method) { HandleStoryExit(self, o_TutStoryMgr_Exit, method); }
-
-void Hook_Print_SetCommandParam(void* self, const void* method) {
-    RegisterStoryLabels(self);
-    if (o_Print_SetCommandParam) o_Print_SetCommandParam(self, method);
+void Ready() {
+    if (!playing || !manager || !stringClass || !api::il2cpp_gchandle_new ||
+        !api::il2cpp_gchandle_free || !api::il2cpp_gc_wbarrier_set_field) return;
+    auto cfg = config::Snapshot();
+    if (current.list && current.translate != cfg.enable_story_translation) Clear();
+    auto offset = tutorial ? tutorialList : metadata::Layout().storyMgr_commandList;
+    if (!offset) return;
+    auto list = *offset.Ptr<void*>(manager);
+    void* items = nullptr;
+    int32_t count = 0;
+    if (!metadata::EnsureStoryListLayout(list) || !metadata::ReadListHeader(list,&items,&count) ||
+        count <= 0 || count > 100000) {
+        if (current.list) Clear();
+        return;
+    }
+    int id = ReadId(manager,list);
+    if (current.list == list && current.items == items && current.count == count && current.id == id) return;
+    Clear();
+    if (id <= 0 || !current.Pin(list) || !current.Pin(items)) { Clear(); return; }
+    current.id = id;
+    current.translate = cfg.enable_story_translation;
+    current.list = list;
+    current.items = items;
+    current.count = count;
+    auto source = bundle::Classify(id,list);
+    if (source != bundle::Source::Original) {
+        log::Info("[Story] session=%u id=%d list=%p %s, no writes",session,id,list,
+                  source == bundle::Source::Replacement ? "selected script" : "uncertain source");
+        return;
+    }
+    std::vector<Page> pages;
+    if (!ReadPages(items,count,pages)) { Clear(); return; }
+    if (!cfg.enable_story_translation) {
+        log::Info("[330] observation only session=%u id=%d list=%p commands=%d pages=%zu",
+                  session,id,list,count,pages.size());
+        return;
+    }
+    if (!Apply(pages,cfg)) Clear();
 }
 
-void Hook_Print_ExecCommand(void* self, const void* method) {
-    RegisterStoryLabels(self);
-    if (o_Print_ExecCommand) o_Print_ExecCommand(self, method);
+template<int I>
+void Start(void* self, Method m) {
+    api::Observed(I ? "Tutorial.StartStory" : "StartStory",self);
+    Clear();
+    unsigned token = ++session;
+    manager = self;
+    tutorial = I != 0;
+    playing = true;
+    Ready();
+    start[I](self,m);
+    if (session == token) Ready();
+}
+template<int I>
+void Exit(void* self, Method m) {
+    api::Observed(I ? "Tutorial.ExitStory" : "ExitStory",self);
+    unsigned token = session;
+    finish[I](self,m);
+    if (manager == self && token == session) {
+        Clear();
+        manager = nullptr;
+        playing = false;
+        ++session;
+    }
 }
 
-void Hook_Print_TutExecCommand(void* self, const void* method) {
-    RegisterStoryLabels(self);
-    if (o_Print_TutExecCommand) o_Print_TutExecCommand(self, method);
+void PreparePrint(void* self) {
+    if (!self || !playing) return;
+    const auto& l = metadata::Layout();
+    auto field = tutorial ? l.print_tutorialStoryManager : l.print_storyManager;
+    if (!field || *field.Ptr<void*>(self) != manager) return;
+    Ready();
+    auto label = [&](FieldOffset f) { return f ? *f.Ptr<void*>(self) : nullptr; };
+    ui::SetStoryLabels(label(l.print_textLabel),label(l.print_nameLabel));
+    // SetCommandParam can receive a copy made before the list was ready.
+    if (!printArgs || !printIndex || current.edits.empty()) return;
+    auto index = *printIndex.Ptr<int32_t>(self);
+    auto args = *printArgs.Ptr<Il2CppArray*>(self);
+    if (!args || args->bounds || api::il2cpp_class_get_element_class(args->klass) != stringClass) return;
+    auto strings = static_cast<Str*>(metadata::ArrayData(args));
+    for (auto& e : current.edits) {
+        if (e.slot.choice || e.slot.command != index || size_t(e.slot.arg) >= args->max_length ||
+            strings[e.slot.arg] != e.slot.before || !current.Pin(args)) continue;
+        auto copy = e;
+        copy.slot.array = args;
+        copy.slot.pointer = strings + e.slot.arg;
+        current.copies.push_back(std::move(copy));
+        Generation::Store(args,strings + e.slot.arg,e.after);
+    }
+}
+void Params(void* self, Method m) {
+    api::Observed("SetCommandParam",self);
+    PreparePrint(self);
+    setParams(self,m);
+}
+void Exec(void* self, Method m) {
+    PreparePrint(self);
+    exec(self,m);
+}
+void TutorialExec(void* self, Method m) {
+    PreparePrint(self);
+    tutorialExec(self,m);
+}
+void Print(void* self, void* callback, Method m) {
+    api::Observed("setPrintText",self);
+    PreparePrint(self);
+    setText(self,callback,m);
+}
+void Choice(void* self, Str value, int tag, int affect, bool automatic, int index, Method m) {
+    api::Observed("OpenChoiceButton",self);
+    Ready();
+    for (const auto& e : current.edits) {
+        if (e.slot.choice && e.slot.command == index && value == e.slot.before) {
+            value = e.after;
+            break;
+        }
+    }
+    choice(self,value,tag,affect,automatic,index,m);
 }
 
-void Hook_Print_setPrintText(void* self, void* finishAction, const void* method) {
-    RegisterStoryLabels(self);
-    const auto& L = metadata::Layout();
-
-    int32_t storyId = 0;
-    bool preprocessed = false;
-    {
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        storyId = g_activeStoryId;
-        preprocessed = g_preprocessedStories.find(storyId) != g_preprocessedStories.end();
-    }
-
-    if (!preprocessed && config::Snapshot().enable_story_translation) {
-        Il2CppString* pText = L.print_text ? *L.print_text.Ptr<Il2CppString*>(self) : nullptr;
-        if ((!pText || pText->length <= 0) && L.print_newTextStr) {
-            pText = *L.print_newTextStr.Ptr<Il2CppString*>(self);
-        }
-        Il2CppString* pName = L.print_nameText ? *L.print_nameText.Ptr<Il2CppString*>(self) : nullptr;
-        if ((!pName || pName->length <= 0) && L.print_newNameStr) {
-            pName = *L.print_newNameStr.Ptr<Il2CppString*>(self);
-        }
-
-        auto& store = data::TranslationStore::Instance();
-        if (pText && pText->length > 0) {
-            const std::string origText = text::NormalizeStoryNewlines(api::StringToUtf8(pText));
-            std::string trText;
-            if (store.TranslateStoryFallback(origText, trText)) {
-                trText = text::InheritColorTag(origText, trText);
-                store.RecordTranslatedOutput(trText);
-                if (Il2CppString* pNew = api::Utf8ToString(trText)) {
-                    PinObject(reinterpret_cast<Il2CppObject*>(pNew));
-                    if (L.print_text) *L.print_text.Ptr<Il2CppString*>(self) = pNew;
-                    if (L.print_newTextStr) *L.print_newTextStr.Ptr<Il2CppString*>(self) = pNew;
-                }
-            }
-        }
-        if (pName && pName->length > 0) {
-            const std::string origName = api::StringToUtf8(pName);
-            std::string trName;
-            if (store.TranslateStoryFallback(origName, trName)) {
-                store.RecordTranslatedOutput(trName);
-                if (Il2CppString* pNew = api::Utf8ToString(trName)) {
-                    PinObject(reinterpret_cast<Il2CppObject*>(pNew));
-                    if (L.print_nameText) *L.print_nameText.Ptr<Il2CppString*>(self) = pNew;
-                    if (L.print_newNameStr) *L.print_newNameStr.Ptr<Il2CppString*>(self) = pNew;
-                }
-            }
-        }
-    }
-
-    if (o_Print_setPrintText) o_Print_setPrintText(self, finishAction, method);
+// Baseline observations only. Native reveal, voice and Auto retain control.
+VoidFn updateAuto, voiceEnd;
+BoolFn clickNext, finishType;
+void Auto(void* self, Method m) {
+    api::Observed("updateAutoPlayStory",self);
+    updateAuto(self,m);
+}
+void EndVoice(void* self, Method m) {
+    api::Observed("StoryCommandVo.OnPlayEnd",self);
+    voiceEnd(self,m);
+}
+void Next(void* self, bool value, Method m) {
+    api::Observed(value ? "onClickNextCommand(true)" : "onClickNextCommand(false)",self);
+    clickNext(self,value,m);
+}
+void Finish(void* self, bool value, Method m) {
+    api::Observed(value ? "FinishTypeWrite(true)" : "FinishTypeWrite(false)",self);
+    finishType(self,value,m);
 }
 
-void Hook_Choice_Open(void* self, Il2CppString* labelText, int32_t tagId,
-                      int32_t affectParam, bool isAutoChoice, int32_t cmdIdx,
-                      const void* method) {
-    bool preprocessed = false;
-    {
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        preprocessed = g_preprocessedStories.find(g_activeStoryId) != g_preprocessedStories.end();
-    }
-
-    if (!preprocessed && labelText && labelText->length > 0 && config::Snapshot().enable_story_translation) {
-        const std::string orig = api::StringToUtf8(labelText);
-        std::string tr;
-        auto& store = data::TranslationStore::Instance();
-        if (store.TranslateStoryFallback(orig, tr)) {
-            store.RecordTranslatedOutput(tr);
-            if (Il2CppString* pNew = api::Utf8ToString(tr)) {
-                PinObject(reinterpret_cast<Il2CppObject*>(pNew));
-                labelText = pNew;
-            }
-        }
-    }
-
-    if (o_Choice_Open) o_Choice_Open(self, labelText, tagId, affectParam, isAutoChoice, cmdIdx, method);
+template<class F>
+bool Bind(Il2CppClass* c, const char* name, F detour, F& original,
+          std::initializer_list<const char*> args = {}, const char* result = none) {
+    auto method = api::Resolve(c,name,false,result,args);
+    auto target = api::GetMethodPointer(method);
+    if (!target || !installed.insert(target).second) return false;
+    return hook::Install(target,reinterpret_cast<void*>(detour),reinterpret_cast<void**>(&original),name);
 }
 
-void Hook_Log_Setup(void* self, void* pLogInfo, int32_t logIndex,
-                    void* voiceCb, void* movieCb, bool isLast,
-                    int32_t sfcCharaType, const void* method) {
-    const auto& L = metadata::Layout();
-    if (pLogInfo && L.logInfo_commandIndex && L.logInfo_text) {
-        const int32_t cmdIdx = *L.logInfo_commandIndex.Ptr<int32_t>(pLogInfo);
-        std::string trText;
-        std::string trName;
-        {
-            std::lock_guard<std::mutex> lock(g_stateMutex);
-            auto it = g_logTranslations.find(cmdIdx);
-            if (it != g_logTranslations.end()) {
-                trText = it->second.text;
-                trName = it->second.name;
-            }
-        }
-
-        auto& store = data::TranslationStore::Instance();
-        if (trText.empty()) {
-            const std::string origText = api::StringToUtf8(*L.logInfo_text.Ptr<Il2CppString*>(pLogInfo));
-            if (!origText.empty()) store.TranslateStoryFallback(origText, trText);
-        }
-        if (trName.empty() && L.logInfo_name) {
-            const std::string origName = api::StringToUtf8(*L.logInfo_name.Ptr<Il2CppString*>(pLogInfo));
-            if (!origName.empty()) store.TranslateStoryFallback(origName, trName);
-        }
-
-        if (!trText.empty()) {
-            trText = text::StripOuterColorTag(trText);
-            if (Il2CppString* pNew = api::Utf8ToString(trText)) {
-                PinObject(reinterpret_cast<Il2CppObject*>(pNew));
-                *L.logInfo_text.Ptr<Il2CppString*>(pLogInfo) = pNew;
-            }
-        }
-        if (!trName.empty() && L.logInfo_name) {
-            if (Il2CppString* pNew = api::Utf8ToString(trName)) {
-                PinObject(reinterpret_cast<Il2CppObject*>(pNew));
-                *L.logInfo_name.Ptr<Il2CppString*>(pLogInfo) = pNew;
-            }
-        }
-    }
-    if (o_Log_Setup) o_Log_Setup(self, pLogInfo, logIndex, voiceCb, movieCb, isLast, sfcCharaType, method);
+template<int I>
+void Lifecycle(Il2CppClass* c) {
+    Bind(c,"loadStoryAndLipsyncDataMain",Loaded<2*I>,load[2*I],{"System.Int32"},commands);
+    Bind(c,"loadStoryDataImmidately",Loaded<2*I+1>,load[2*I+1],{"System.Int32"},commands);
+    if (Bind(c,"ExitStory",Exit<I>,finish[I])) Bind(c,"StartStory",Start<I>,start[I]);
 }
 
 }  // namespace
 
+bool AllowUiFallback() { return !playing.load(); }
+
 bool Install() {
-    p_StoryMgr_CreateAllTextLog = reinterpret_cast<VoidThisFn>(
-        api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "StoryManager", "CreateAllTextLogDictionary", 0));
-    p_GetStoryCaptionTitle = reinterpret_cast<GetStoryCaptionTitleFn>(
-        api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "StoryUtility", "GetStoryChaptionTitle", 1));
-
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "StoryManager", "StartStory", 0),
-                  reinterpret_cast<void*>(&Hook_StoryMgr_Start), reinterpret_cast<void**>(&o_StoryMgr_Start),
-                  "StoryManager.StartStory");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "StoryManager", "ExitStory", 0),
-                  reinterpret_cast<void*>(&Hook_StoryMgr_Exit), reinterpret_cast<void**>(&o_StoryMgr_Exit),
-                  "StoryManager.ExitStory");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "TutorialStoryManager", "StartStory", 0),
-                  reinterpret_cast<void*>(&Hook_TutStoryMgr_Start), reinterpret_cast<void**>(&o_TutStoryMgr_Start),
-                  "TutorialStoryManager.StartStory");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "TutorialStoryManager", "ExitStory", 0),
-                  reinterpret_cast<void*>(&Hook_TutStoryMgr_Exit), reinterpret_cast<void**>(&o_TutStoryMgr_Exit),
-                  "TutorialStoryManager.ExitStory");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "StoryCommandPrint", "SetCommandParam", 0),
-                  reinterpret_cast<void*>(&Hook_Print_SetCommandParam), reinterpret_cast<void**>(&o_Print_SetCommandParam),
-                  "StoryCommandPrint.SetCommandParam");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "StoryCommandPrint", "ExecCommand", 0),
-                  reinterpret_cast<void*>(&Hook_Print_ExecCommand), reinterpret_cast<void**>(&o_Print_ExecCommand),
-                  "StoryCommandPrint.ExecCommand");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "StoryCommandPrint", "TutorialExecCommand", 0),
-                  reinterpret_cast<void*>(&Hook_Print_TutExecCommand), reinterpret_cast<void**>(&o_Print_TutExecCommand),
-                  "StoryCommandPrint.TutorialExecCommand");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "StoryCommandPrint", "setPrintText", 1),
-                  reinterpret_cast<void*>(&Hook_Print_setPrintText), reinterpret_cast<void**>(&o_Print_setPrintText),
-                  "StoryCommandPrint.setPrintText");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "StoryChoiceController", "OpenChoiceButton", 5),
-                  reinterpret_cast<void*>(&Hook_Choice_Open), reinterpret_cast<void**>(&o_Choice_Open),
-                  "StoryChoiceController.OpenChoiceButton");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "StoryLogContainer", "SetupLogData", 6),
-                  reinterpret_cast<void*>(&Hook_Log_Setup), reinterpret_cast<void**>(&o_Log_Setup),
-                  "StoryLogContainer.SetupLogData");
-
+    auto game = [](const char* name) { return api::GetClass("Assembly-CSharp.dll","Elements",name); };
+    auto normal = game("StoryManager"), tut = game("TutorialStoryManager");
+    auto scene = game("StoryScene"), print = game("StoryCommandPrint");
+    stringClass = api::GetClass("mscorlib.dll","System","String");
+    getScene = api::Resolve(normal,"get_StoryScene",false,"Elements.StoryScene",{});
+    getId = api::Resolve(scene,"get_PlayStoryId",false,"System.Int32",{});
+    tutorialList = metadata::TypedField(tut,"storyCommandList",commands);
+    printIndex = metadata::TypedField(print,"index","System.Int32");
+    printArgs = metadata::TypedField(print,"args","System.String[]");
+    Lifecycle<0>(normal);
+    Lifecycle<1>(tut);
+    Bind(print,"SetCommandParam",Params,setParams);
+    Bind(print,"ExecCommand",Exec,exec);
+    Bind(print,"TutorialExecCommand",TutorialExec,tutorialExec);
+    Bind(print,"setPrintText",Print,setText,{"EventDelegate+Callback"});
+    Bind(game("StoryChoiceController"),"OpenChoiceButton",Choice,choice,
+         {"System.String","System.Int32","System.Int32","System.Boolean","System.Int32"});
+    // SetupLogData receives a value type. No ARM64 detour until its ABI is proven.
+    api::Inventory(game("StoryLogContainer"),"SetupLogData");
+    Bind(scene,"updateAutoPlayStory",Auto,updateAuto);
+    Bind(scene,"onClickNextCommand",Next,clickNext,{"System.Boolean"});
+    Bind(print,"FinishTypeWrite",Finish,finishType,{"System.Boolean"});
+    Bind(game("StoryCommandVo"),"OnPlayEnd",EndVoice,voiceEnd);
     return true;
 }
 

@@ -23,6 +23,7 @@ class StoryBuildResult:
     timeline_count: int
     story_dict_count: int
     covered_jp_lines: int
+    no_print: list[str] = field(default_factory=list)
     failed_bundles: list[str] = field(default_factory=list)
 
 
@@ -65,6 +66,12 @@ def _collect_story_bundles(
         if sid not in candidates:
             candidates[sid] = ((2, fpath.as_posix().lower()), fpath)
 
+    identities: set[int] = set()
+    for sid in candidates:
+        value = int(sid)
+        if not sid.isascii() or not 0 < value <= 2147483647 or value in identities:
+            raise ValueError(f"Invalid or ambiguous numeric story filename for ID {sid}")
+        identities.add(value)
     return {sid: path for sid, (_, path) in sorted(candidates.items())}
 
 
@@ -116,7 +123,7 @@ def _match_dumped_timeline(
 
     for blk in blocks_in:
         if not isinstance(blk, dict):
-            continue
+            return None
         jp_name = normalize_playername(str(blk.get("name", "")))
         jp_text = normalize_story_newlines(normalize_playername(str(blk.get("text", ""))))
         jp_choices = blk.get("choice_data_list") if isinstance(blk.get("choice_data_list"), list) else []
@@ -189,6 +196,7 @@ def build_stories(
     rerouted_font_stories: list[Path],
     story_fallback_mode: str,
     out_dir: Path,
+    story_sources: Optional[dict[str, Path]] = None,
 ) -> StoryBuildResult:
     """Compile story timelines into stories/ + stories/index.json and lean single-key story.json."""
     stories_out_dir = out_dir / "stories"
@@ -196,7 +204,8 @@ def build_stories(
         shutil.rmtree(stories_out_dir)
     stories_out_dir.mkdir(parents=True, exist_ok=True)
 
-    redirected = _collect_story_bundles(en_root, rerouted_font_stories)
+    redirected = story_sources if story_sources is not None else _collect_story_bundles(en_root, rerouted_font_stories)
+    no_print: list[str] = []
     story_index: dict[str, str] = {}
     written_ids: set[int] = set()
     covered_jp: set[str] = set()
@@ -263,6 +272,8 @@ def build_stories(
             continue
         if extracted is not None:
             _write_timeline(sid_str, extracted)
+        else:
+            no_print.append(bpath.name)
 
     ordered_index = {k: story_index[k] for k in sorted(story_index.keys(), key=lambda x: int(x))}
     (stories_out_dir / "index.json").write_text(
@@ -295,4 +306,5 @@ def build_stories(
         story_dict_count=len(story_dict),
         covered_jp_lines=len(covered_jp),
         failed_bundles=failed_bundles,
+        no_print=no_print,
     )

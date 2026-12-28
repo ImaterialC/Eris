@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -138,11 +139,16 @@ def extract_const_text_bundle(
         if obj.type.name != "MonoBehaviour":
             continue
         try:
-            mb = obj.read()
+            records = obj.read_typetree().get("dataArray")
         except Exception:
-            continue
-        if hasattr(mb, "dataArray") and len(mb.dataArray) > 0:
-            data_array = mb.dataArray
+            records = None
+        if not records:
+            try:
+                records = getattr(obj.read(), "dataArray", None)
+            except Exception:
+                continue
+        if records:
+            data_array = records
             break
 
     if data_array is None:
@@ -150,15 +156,17 @@ def extract_const_text_bundle(
 
     dump: dict[str, str] = {}
     for rec in data_array:
-        text_id = getattr(rec, "TextId", None)
-        text_str = getattr(rec, "TextString", None)
+        text_id = rec.get("TextId") if isinstance(rec, dict) else getattr(rec, "TextId", None)
+        text_str = rec.get("TextString") if isinstance(rec, dict) else getattr(rec, "TextString", None)
         if text_id is None or not isinstance(text_str, str) or not text_str:
             continue
         if int(text_id) in COLLATION_TEXT_IDS:
             continue
         if not contains_japanese(text_str):
             continue
-        dump[str(int(text_id))] = text_str
+        key = str(int(text_id))
+        if dump.setdefault(key, text_str) != text_str:
+            raise ValueError(f"Conflicting ConstText records for ID {key}")
 
     if out_json is not None:
         out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -173,9 +181,10 @@ def fetch_const_text_cdn(
     dest_bundle: Path,
     truth_version: Optional[str] = None,
     truth_version_url: Optional[str] = None,
-    timeout: int = 15,
+    timeout: int = 20,
+    *, platform: str = "Windows", provenance: Optional[dict[str, str]] = None,
 ) -> Optional[Path]:
-    """Opt-in, strictly non-fatal CDN fetch for consttext_consttext.unity3d."""
+    """Versioned CDN fetch for consttext_consttext.unity3d."""
     try:
         ver = truth_version
         if not ver and truth_version_url:
@@ -187,55 +196,32 @@ def fetch_const_text_cdn(
             logger.warning("ConstText CDN fetch skipped: no TruthVersion available.")
             return None
 
-        manifest_base = (
-            f"http://prd-priconne-redive.akamaized.net/dl/Resources/{ver}/Jpn/AssetBundles/Windows/manifest"
-        )
-        m_req = urllib.request.Request(
-            f"{manifest_base}/manifest_assetmanifest",
-            headers={"User-Agent": "eris-compiler/0.1"},
-        )
-        with urllib.request.urlopen(m_req, timeout=timeout) as resp:
-            root_lines = resp.read().decode("utf-8", errors="replace").splitlines()
-
-        candidate_manifests: list[str] = []
-        for line in root_lines:
-            name = line.split(",")[0].strip()
-            if "consttext" in name.lower() or name.endswith("assetmanifest"):
-                candidate_manifests.append(name)
-
-        # Prefer manifest names explicitly mentioning consttext first.
-        candidate_manifests.sort(key=lambda s: (0 if "consttext" in s.lower() else 1, s))
-
-        cdn_hash: Optional[str] = None
-        for mname in candidate_manifests:
-            rel = mname if mname.startswith("manifest/") else f"manifest/{mname}"
-            url = f"http://prd-priconne-redive.akamaized.net/dl/Resources/{ver}/Jpn/AssetBundles/Windows/{rel}"
-            try:
-                sub_req = urllib.request.Request(url, headers={"User-Agent": "eris-compiler/0.1"})
-                with urllib.request.urlopen(sub_req, timeout=timeout) as resp:
-                    for line in resp.read().decode("utf-8", errors="replace").splitlines():
-                        parts = line.split(",")
-                        if len(parts) >= 3 and "consttext_consttext.unity3d" in parts[0]:
-                            cdn_hash = parts[2].strip()
-                            break
-            except Exception:
-                continue
-            if cdn_hash:
-                break
-
-        if not cdn_hash:
-            logger.warning("ConstText bundle entry not found in CDN manifests (TruthVersion=%s).", ver)
-            return None
-
-        bundle_url = (
-            f"http://prd-priconne-redive.akamaized.net/dl/pool/AssetBundles/{cdn_hash[:2]}/{cdn_hash}"
-        )
+        if not re.fullmatch(r"[0-9]+", ver) or platform not in {"Windows", "Android"}:
+            raise ValueError("invalid TruthVersion or platform")
+        cdn = "https://prd-priconne-redive.akamaized.net/dl"
+        base = f"{cdn}/Resources/{ver}/Jpn/AssetBundles/{platform}/manifest"
+        with urllib.request.urlopen(f"{base}/consttext2_assetmanifest", timeout=timeout) as resp:
+            manifest = resp.read()
+        rows = [row.split(",") for row in manifest.decode("utf-8-sig").splitlines()]
+        matches = [r for r in rows if r[0].split("/")[-1] == "consttext_consttext.unity3d"]
+        if len(matches) != 1 or len(matches[0]) < 5:
+            raise ValueError("expected one ConstText entry")
+        _, md5, token, _, size, *_ = matches[0]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{2,128}", token):
+            raise ValueError("invalid ConstText pool token")
+        bundle_url = f"{cdn}/pool/AssetBundles/{token[:2]}/{token}"
         dest_bundle.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest_bundle.with_suffix(dest_bundle.suffix + ".tmp")
         b_req = urllib.request.Request(bundle_url, headers={"User-Agent": "eris-compiler/0.1"})
         with urllib.request.urlopen(b_req, timeout=timeout) as resp:
-            tmp.write_bytes(resp.read())
+            data = resp.read()
+        if len(data) != int(size) or hashlib.md5(data, usedforsecurity=False).hexdigest() != md5.lower():
+            raise ValueError("ConstText content differs from manifest")
+        tmp.write_bytes(data)
         tmp.replace(dest_bundle)
+        if provenance is not None:
+            provenance.update(truth_version=ver, manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+                              bundle_sha256=hashlib.sha256(data).hexdigest())
         logger.info("Downloaded consttext_consttext.unity3d -> %s", dest_bundle)
         return dest_bundle
     except Exception as exc:

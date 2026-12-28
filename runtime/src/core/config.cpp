@@ -217,6 +217,7 @@ bool ParseJson(const std::string& jsonText, RuntimeConfig& outCfg, std::string* 
     ReadBool(root, "enable_master_translation", cfg.enable_master_translation);
     ReadBool(root, "enable_ui_translation", cfg.enable_ui_translation);
     ReadBool(root, "enable_story_translation", cfg.enable_story_translation);
+    ReadBool(root, "enable_story_bundle_swap", cfg.enable_story_bundle_swap);
     ReadBool(root, "enable_texture_replacement", cfg.enable_texture_replacement);
     ReadBool(root, "enable_custom_font", cfg.enable_custom_font);
     ReadBool(root, "enable_text_settings", cfg.enable_text_settings);
@@ -247,6 +248,7 @@ std::string SerializeJson(const RuntimeConfig& cfg) {
     yyjson_mut_obj_add_bool(doc, root, "enable_master_translation", cfg.enable_master_translation);
     yyjson_mut_obj_add_bool(doc, root, "enable_ui_translation", cfg.enable_ui_translation);
     yyjson_mut_obj_add_bool(doc, root, "enable_story_translation", cfg.enable_story_translation);
+    yyjson_mut_obj_add_bool(doc, root, "enable_story_bundle_swap", cfg.enable_story_bundle_swap);
     yyjson_mut_obj_add_bool(doc, root, "enable_texture_replacement", cfg.enable_texture_replacement);
     yyjson_mut_obj_add_bool(doc, root, "enable_custom_font", cfg.enable_custom_font);
     yyjson_mut_obj_add_bool(doc, root, "enable_text_settings", cfg.enable_text_settings);

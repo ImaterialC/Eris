@@ -3,6 +3,7 @@
 #include "core/logger.h"
 
 #include <cstring>
+#include <atomic>
 #include <string>
 
 namespace eris::il2cpp::metadata {
@@ -50,35 +51,9 @@ FieldOffset FindFieldBySubstring(Il2CppClass* klass, std::initializer_list<const
     return {};
 }
 
-std::string QueryUnityVersion() {
-    if (!api::il2cpp_resolve_icall) return "";
-    using GetVerFn = Il2CppString* (*)();
-    auto fn = reinterpret_cast<GetVerFn>(api::il2cpp_resolve_icall("UnityEngine.Application::get_unityVersion()"));
-    if (!fn) return "";
-    Il2CppString* s = fn();
-    return api::StringToUtf8(s);
-}
-
-size_t ResolveElementStride(Il2CppClass* elemKlass) {
-    if (!elemKlass) return 0;
-    if (api::il2cpp_class_array_element_size) {
-        const int32_t sz = api::il2cpp_class_array_element_size(elemKlass);
-        if (sz > 0) return static_cast<size_t>(sz);
-    }
-    if (api::il2cpp_class_value_size) {
-        uint32_t align = 0;
-        const int32_t sz = api::il2cpp_class_value_size(elemKlass, &align);
-        if (sz > 0) return static_cast<size_t>(sz);
-    }
-    if (api::il2cpp_class_instance_size) {
-        const uint32_t inst = api::il2cpp_class_instance_size(elemKlass);
-        if (inst > sizeof(Il2CppObject)) {
-            return static_cast<size_t>(inst - sizeof(Il2CppObject));
-        }
-    }
-    return 0;
-}
-
+std::atomic<bool> versionReady{false};
+const MethodInfo* getVersion = nullptr;
+const MethodInfo* getFrame = nullptr;
 }  // namespace
 
 FieldOffset ResolveField(Il2CppClass* klass, std::initializer_list<const char*> candidates) {
@@ -100,9 +75,13 @@ FieldOffset ResolveField(Il2CppClass* klass, std::initializer_list<const char*> 
 
 void ResolveAll() {
     g_layout = GameLayout{};
-    g_unityVersionStr = QueryUnityVersion();
-    g_layout.unityVersionCstr = g_unityVersionStr.c_str();
-    log::Info("[Meta] Runtime Unity version: '%s'", g_unityVersionStr.empty() ? "(unknown)" : g_unityVersionStr.c_str());
+    versionReady.store(false);
+    g_unityVersionStr.clear();
+    auto unity = [](const char* name) {
+        return api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", name);
+    };
+    getVersion = api::Resolve(unity("Application"), "get_unityVersion", true, "System.String", {});
+    getFrame = api::Resolve(unity("Time"), "get_frameCount", true, "System.Int32", {});
 
     // Cached Unity classes
     g_layout.customUILabelClass = api::GetClass("Assembly-CSharp.dll", "Elements", "CustomUILabel");
@@ -172,38 +151,24 @@ void ResolveAll() {
 
     // Story classes
     Il2CppClass* storyMgrKlass = api::GetClass("Assembly-CSharp.dll", "Elements", "StoryManager");
-    g_layout.storyMgr_commandList = TrackField(storyMgrKlass, "StoryManager.storyCommandList",
-                                               {"storyCommandList", "mStoryCommandList"});
-    g_layout.storyMgr_storyScene = TrackField(storyMgrKlass, "StoryManager.storyScene",
-                                              {"storyScene", "_storyScene", "mStoryScene"});
-
-    Il2CppClass* storySceneKlass = api::GetClass("Assembly-CSharp.dll", "Elements", "StoryScene");
-    g_layout.storyScene_playStoryId = TrackField(storySceneKlass, "StoryScene.PlayStoryId",
-                                                 {"<PlayStoryId>k__BackingField", "PlayStoryId", "playStoryId"});
+    g_layout.storyMgr_commandList = TypedField(storyMgrKlass, "storyCommandList",
+        "System.Collections.Generic.List<Elements.CommandStruct>");
+    g_layout.storyMgr_storyScene = TypedField(storyMgrKlass, "<StoryScene>k__BackingField", "Elements.StoryScene");
+    for (auto name : {"storyScene", "_storyScene", "mStoryScene"})
+        if (!g_layout.storyMgr_storyScene)
+            g_layout.storyMgr_storyScene = TypedField(storyMgrKlass, name, "Elements.StoryScene");
+    auto scene = api::GetClass("Assembly-CSharp.dll", "Elements", "StoryScene");
+    g_layout.storyScene_playStoryId = TypedField(scene, "<PlayStoryId>k__BackingField", "System.Int32");
 
     Il2CppClass* printKlass = api::GetClass("Assembly-CSharp.dll", "Elements", "StoryCommandPrint");
-    g_layout.print_storyManager = TrackField(printKlass, "StoryCommandPrint.storyManager", {"storyManager"});
-    g_layout.print_tutorialStoryManager = TrackField(printKlass, "StoryCommandPrint.tutorialStoryManager", {"tutorialStoryManager"});
-    g_layout.print_textLabel = TrackField(printKlass, "StoryCommandPrint.textLabel", {"textLabel"});
-    g_layout.print_nameLabel = TrackField(printKlass, "StoryCommandPrint.nameLabel", {"nameLabel"});
+    g_layout.print_storyManager = TypedField(printKlass, "storyManager", "Elements.StoryManager");
+    g_layout.print_tutorialStoryManager = TypedField(printKlass, "tutorialStoryManager", "Elements.TutorialStoryManager");
+    g_layout.print_textLabel = TypedField(printKlass, "textLabel", "Elements.CustomUILabel");
+    g_layout.print_nameLabel = TypedField(printKlass, "nameLabel", "Elements.CustomUILabel");
     g_layout.print_nameText = TrackField(printKlass, "StoryCommandPrint.NameText", {"<NameText>k__BackingField", "NameText"});
     g_layout.print_text = TrackField(printKlass, "StoryCommandPrint.Text", {"<Text>k__BackingField", "Text"});
     g_layout.print_newNameStr = TrackField(printKlass, "StoryCommandPrint.newNameStr", {"newNameStr"});
     g_layout.print_newTextStr = TrackField(printKlass, "StoryCommandPrint.newTextStr", {"newTextStr"});
-
-    // StoryCommandData element struct metadata
-    Il2CppClass* cmdDataKlass = api::GetClass("Assembly-CSharp.dll", "Elements", "StoryCommandData");
-    if (!cmdDataKlass) {
-        cmdDataKlass = api::GetClass("Assembly-CSharp.dll", "", "StoryCommandData");
-    }
-    if (cmdDataKlass) {
-        g_layout.storyCmd_stride = ResolveElementStride(cmdDataKlass);
-        g_layout.storyCmd_stride_valid = (g_layout.storyCmd_stride > 0);
-        g_layout.storyCmd_name = TrackField(cmdDataKlass, "StoryCommandData.name", {"name", "Name", "commandName"});
-        g_layout.storyCmd_args = TrackField(cmdDataKlass, "StoryCommandData.args", {"args", "Args", "commandArgs"});
-        g_layout.storyCmd_category = TrackField(cmdDataKlass, "StoryCommandData.category", {"category", "Category"});
-        g_layout.storyCmd_number = TrackField(cmdDataKlass, "StoryCommandData.number", {"number", "Number", "commandNumber"});
-    }
 
     // StoryLogInfo (StoryLogContainer inner or Elements namespace)
     Il2CppClass* logInfoKlass = api::GetClass("Assembly-CSharp.dll", "Elements", "StoryLogInfo");
@@ -257,34 +222,96 @@ const GameLayout& Layout() {
     return g_layout;
 }
 
-void EnsureStoryListLayout(void* pCommandList) {
-    if (!pCommandList || !api::il2cpp_object_get_class) return;
-    Il2CppClass* listKlass = api::il2cpp_object_get_class(static_cast<Il2CppObject*>(pCommandList));
-    if (!listKlass) return;
+bool VersionReady() { return versionReady.load(); }
 
-    if (!g_layout.list_items) {
-        g_layout.list_items = ResolveField(listKlass, {"_items"});
-    }
-    if (!g_layout.list_size) {
-        g_layout.list_size = ResolveField(listKlass, {"_size"});
-    }
-
-    if (!g_layout.storyCmd_stride_valid && g_layout.list_items && api::il2cpp_class_get_element_class) {
-        void* itemsArr = *g_layout.list_items.Ptr<void*>(pCommandList);
-        if (itemsArr) {
-            Il2CppClass* arrKlass = api::il2cpp_object_get_class(static_cast<Il2CppObject*>(itemsArr));
-            Il2CppClass* elemKlass = arrKlass ? api::il2cpp_class_get_element_class(arrKlass) : nullptr;
-            if (elemKlass) {
-                g_layout.storyCmd_stride = ResolveElementStride(elemKlass);
-                g_layout.storyCmd_stride_valid = (g_layout.storyCmd_stride > 0);
-                if (!g_layout.storyCmd_name) g_layout.storyCmd_name = ResolveField(elemKlass, {"name", "Name", "commandName"});
-                if (!g_layout.storyCmd_args) g_layout.storyCmd_args = ResolveField(elemKlass, {"args", "Args", "commandArgs"});
-                if (!g_layout.storyCmd_category) g_layout.storyCmd_category = ResolveField(elemKlass, {"category", "Category"});
-                if (!g_layout.storyCmd_number) g_layout.storyCmd_number = ResolveField(elemKlass, {"number", "Number", "commandNumber"});
-                log::Info("[Meta] Derived StoryCommandData stride=%zu from live list element class.", g_layout.storyCmd_stride);
+void TickVersion() {
+    if (VersionReady()) return;
+    static int attempts = 0, lastFrame = -1;
+    Il2CppObject* error = nullptr;
+    bool retry = false;
+    if (getVersion && api::il2cpp_runtime_invoke) {
+        if (getFrame && api::il2cpp_object_unbox) {
+            auto box = api::il2cpp_runtime_invoke(getFrame, nullptr, nullptr, &error);
+            if (!error && box) {
+                if (auto raw = api::il2cpp_object_unbox(box)) {
+                    int frame = *static_cast<int*>(raw);
+                    if (lastFrame == frame) return;
+                    lastFrame = frame;
+                    retry = true;
+                }
             }
         }
+        error = nullptr;
+        auto result = api::il2cpp_runtime_invoke(getVersion, nullptr, nullptr, &error);
+        if (!error && result)
+            g_unityVersionStr = api::StringToUtf8(reinterpret_cast<Il2CppString*>(result));
+        if (g_unityVersionStr.empty() && retry && ++attempts < 60) return;
     }
+    g_layout.unityVersionCstr = g_unityVersionStr.c_str();
+    log::Info("[330] Unity version %s", g_unityVersionStr.empty() ? "unknown" : g_layout.unityVersionCstr);
+    versionReady.store(true);
+}
+
+FieldOffset TypedField(Il2CppClass* c, const char* name, const char* type) {
+    if (!api::il2cpp_field_get_type || !api::il2cpp_class_get_field_from_name ||
+        !api::il2cpp_field_get_offset || !api::il2cpp_class_get_parent) return {};
+    for (; c; c = api::il2cpp_class_get_parent(c)) {
+        auto f = api::il2cpp_class_get_field_from_name(c, name);
+        if (!f) continue;
+        auto t = api::TypeName(api::il2cpp_field_get_type(f));
+        size_t offset = api::il2cpp_field_get_offset(f);
+        log::Info("[330] field %s %s +%zu", t.c_str(), name, offset);
+        return {offset, t == type && offset >= sizeof(Il2CppObject) && offset < 65536};
+    }
+    return {};
+}
+
+bool EnsureStoryListLayout(void* list) {
+    if (!list || !api::il2cpp_class_get_element_class || !api::il2cpp_class_value_size ||
+        !api::il2cpp_class_array_element_size || !api::il2cpp_class_is_valuetype ||
+        !api::il2cpp_class_is_enum || !api::il2cpp_class_from_type) return false;
+    auto c = static_cast<Il2CppObject*>(list)->klass;
+    auto items = ResolveField(c, {"_items"}), size = ResolveField(c, {"_size"});
+    auto& l = g_layout;
+    if (!items || !size || (l.list_items && items.offset != l.list_items.offset) ||
+        (l.list_size && size.offset != l.list_size.offset)) return false;
+    if (!l.list_items) l.list_items = items;
+    if (!l.list_size) l.list_size = size;
+    void* array = nullptr;
+    if (!ReadListHeader(list, &array, nullptr)) return false;
+    auto element = api::il2cpp_class_get_element_class(static_cast<Il2CppArray*>(array)->klass);
+    if (!element || element != api::GetClass("Assembly-CSharp.dll","Elements","CommandStruct") ||
+        !api::il2cpp_class_is_valuetype(element)) return false;
+    if (l.storyCmd_stride_valid) return true;
+    uint32_t align = 0;
+    int stride = api::il2cpp_class_value_size(element, &align);
+    if (stride <= 0 || stride > 4096 || !align || stride % align ||
+        reinterpret_cast<uintptr_t>(ArrayData(array)) % align ||
+        api::il2cpp_class_array_element_size(element) != stride) return false;
+    auto field = [&](const char* name, const char* type, FieldOffset& out, size_t& width) {
+        out = TypedField(element, name, type);
+        if (!out) return false;
+        out.offset -= sizeof(Il2CppObject);
+        if (!width) {
+            auto f = api::il2cpp_class_get_field_from_name(element, name);
+            auto e = api::il2cpp_class_from_type(api::il2cpp_field_get_type(f));
+            if (!e || !api::il2cpp_class_is_enum(e)) return false;
+            uint32_t a = 0;
+            width = api::il2cpp_class_value_size(e, &a);
+            if ((width != 1 && width != 2 && width != 4) || a != width) return false;
+        }
+        return out.offset % width == 0 && out.offset + width <= size_t(stride);
+    };
+    size_t ref = sizeof(void*), category = 0, number = 0;
+    if (!field("Name", "System.String", l.storyCmd_name, ref) ||
+        !field("Args", "System.Collections.Generic.List<System.String>", l.storyCmd_args, ref) ||
+        !field("Category", "Elements.CommandCategory", l.storyCmd_category, category) ||
+        !field("Number", "Elements.CommandNumber", l.storyCmd_number, number)) return false;
+    l.storyCmd_numberWidth = number;
+    l.storyCmd_stride = stride;
+    l.storyCmd_stride_valid = true;
+    log::Info("[330] CommandStruct stride=%d alignment=%u enums=%zu/%zu", stride, align, category, number);
+    return true;
 }
 
 void* GetUnityCachedPtr(const void* obj) {
@@ -302,7 +329,8 @@ bool ReadListHeader(const void* listObj, void** outItemsArray, int32_t* outCount
     }
     void* items = *g_layout.list_items.ConstPtr<void*>(listObj);
     const int32_t count = *g_layout.list_size.ConstPtr<int32_t>(listObj);
-    if (!items || count < 0) return false;
+    if (!items || count < 0 || static_cast<Il2CppArray*>(items)->bounds ||
+        uintptr_t(count) > static_cast<Il2CppArray*>(items)->max_length) return false;
     if (outItemsArray) *outItemsArray = items;
     if (outCount) *outCount = count;
     return true;

@@ -1,4 +1,5 @@
 #include "hooks/ui_hook.h"
+#include "hooks/story_hook.h"
 
 #include "core/config.h"
 #include "core/logger.h"
@@ -138,6 +139,9 @@ std::mutex g_trackedMutex;
 std::unordered_map<Il2CppObject*, TrackedLabelInfo> g_trackedLabels;
 
 thread_local LastConstTextEval t_lastConstText;
+struct FormatScope { int32_t id; bool translated; };
+thread_local FormatScope* t_format = nullptr;
+const MethodInfo* formatString = nullptr;
 thread_local bool t_inPartsEquipSetInfo = false;
 thread_local bool t_alertCalledInSetInfo = false;
 thread_local bool t_alertWasActive = false;
@@ -545,7 +549,7 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
             shouldTranslate = true;
         } else if (constTextId != 0 && store.TranslateConstText(constTextId, targetText)) {
             shouldTranslate = true;
-        } else if (hasJp && store.TranslateStoryFallback(currentStr, targetText)) {
+        } else if (hasJp && cfg.enable_story_translation && story::AllowUiFallback() && store.TranslateStoryFallback(currentStr, targetText)) {
             shouldTranslate = true;
         }
     }
@@ -608,6 +612,7 @@ void* Hook_UIFont_get_dynamicFont(void* self, const void* method) {
 }
 
 void Hook_UIPanel_LateUpdate(Il2CppObject* self, const void* method) {
+    metadata::TickVersion();
     graphics::MaintainMenuFps();
     if (o_UIPanel_LateUpdate) o_UIPanel_LateUpdate(self, method);
 }
@@ -696,7 +701,7 @@ void Hook_UIText_set_text(Il2CppObject* self, Il2CppString* value, const void* m
             std::string translated;
             if (cfg.enable_ui_translation &&
                 ((!path.empty() && store.TranslateUIPath(path, orig, translated)) ||
-                 store.TranslateStoryFallback(orig, translated))) {
+                 (cfg.enable_story_translation && story::AllowUiFallback() && store.TranslateStoryFallback(orig, translated)))) {
                 store.RecordTranslatedOutput(translated);
                 if (translated != orig) {
                     if (Il2CppString* trStr = api::Utf8ToString(translated)) {
@@ -724,8 +729,9 @@ Il2CppString* Hook_ConstText_Name(int32_t textId, const void* method) {
     if (cfg.enable_ui_translation) {
         std::string translated;
         if (store.TranslateConstText(textId, translated)) {
-            store.RecordTranslatedOutput(translated);
             if (Il2CppString* trStr = api::Utf8ToString(translated)) {
+                if (t_format && t_format->id == textId) t_format->translated = true;
+                store.RecordTranslatedOutput(translated);
                 t_lastConstText = {trStr, origUtf8, textId, true};
                 return trStr;
             }
@@ -742,16 +748,28 @@ Il2CppString* Hook_ConstText_Name(int32_t textId, const void* method) {
 
 Il2CppString* Hook_ConstText_Format(int32_t textId, void* args, const void* method) {
     auto& store = data::TranslationStore::Instance();
-    const bool hasTranslation = config::Snapshot().enable_ui_translation && store.HasConstText(textId);
-    Il2CppString* res = o_ConstText_Format ? o_ConstText_Format(textId, args, method) : nullptr;
-    if (hasTranslation && res && res->length > 0) {
-        const std::string formatted = api::StringToUtf8(res);
-        if (!formatted.empty()) {
-            store.RecordTranslatedOutput(formatted);
-            t_lastConstText = {res, "", textId, true};
+    FormatScope scope{textId, false};
+    auto parent = t_format;
+    t_format = &scope;
+    auto result = o_ConstText_Format(textId, args, method);
+    t_format = parent;
+    std::string translated;
+    if (!scope.translated && args && result && formatString && api::il2cpp_runtime_invoke &&
+        config::Snapshot().enable_ui_translation && store.TranslateConstText(textId, translated)) {
+        if (auto pattern = api::Utf8ToString(translated)) {
+            void* argv[] = {pattern, args};
+            Il2CppObject* error = nullptr;
+            auto formatted = api::il2cpp_runtime_invoke(formatString, nullptr, argv, &error);
+            if (!error && formatted) {
+                result = reinterpret_cast<Il2CppString*>(formatted);
+                scope.translated = true;
+            }
         }
     }
-    return res;
+    const bool success = result && scope.translated;
+    if (success) store.RecordTranslatedOutput(api::StringToUtf8(result));
+    t_lastConstText = {result, "", success ? textId : 0, success};
+    return result;
 }
 
 void Hook_PartsEquip_setInfo(Il2CppObject* self, const void* method) {
@@ -873,10 +891,13 @@ bool Install() {
     hook::Install(api::GetMethodAddr("UnityEngine.UI.dll", "UnityEngine.UI", "Text", "set_text", 1),
                   reinterpret_cast<void*>(&Hook_UIText_set_text),
                   reinterpret_cast<void**>(&o_UIText_set_text), "UnityEngine.UI.Text.set_text");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "ConstText", "Name", 1),
+    auto constants = api::GetClass("Assembly-CSharp.dll", "Elements", "ConstText");
+    formatString = api::Resolve(api::GetClass("mscorlib.dll", "System", "String"), "Format",
+                                true, "System.String", {"System.String", "System.Object[]"});
+    hook::Install(api::GetMethodPointer(api::Resolve(constants, "Name", true, "System.String", {"Elements.eTextId"})),
                   reinterpret_cast<void*>(&Hook_ConstText_Name),
                   reinterpret_cast<void**>(&o_ConstText_Name), "ConstText.Name");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "Elements", "ConstText", "Format", 2),
+    hook::Install(api::GetMethodPointer(api::Resolve(constants, "Format", true, "System.String", {"Elements.eTextId", "System.Object[]"})),
                   reinterpret_cast<void*>(&Hook_ConstText_Format),
                   reinterpret_cast<void**>(&o_ConstText_Format), "ConstText.Format");
 
