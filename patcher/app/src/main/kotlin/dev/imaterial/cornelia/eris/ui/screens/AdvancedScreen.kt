@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import dev.imaterial.cornelia.eris.data.AppOrientation
+import dev.imaterial.cornelia.eris.data.Appearance
 import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
 import dev.imaterial.cornelia.eris.data.StartTab
 import dev.imaterial.cornelia.eris.data.ThemeMode
@@ -28,16 +29,17 @@ import dev.imaterial.cornelia.eris.installer.ShizukuInstaller
 import dev.imaterial.cornelia.eris.ui.*
 
 @Composable
-fun AdvancedScreen(vm: ErisAppViewModel, enabled: Boolean) {
+internal fun AdvancedScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLinks) {
     val context = LocalContext.current
     val permission = rememberLauncherForActivityResult(RequestPermission()) { vm.refresh() }
     val folder = rememberLauncherForActivityResult(OpenDocumentTree()) { it?.let(vm::grant) }
     fun manage(action: String) = vm.attempt {
         context.startActivity(Intent(action, Uri.parse("package:${context.packageName}")))
     }
+    FontRisk(vm, enabled)
     ConfigNotice(vm, enabled)
-    CollapsibleGradientCard("Debug & runtime", initiallyExpanded = false) {
-        ConfigFlag(vm, enabled, "Story bundle swap", "enable_story_bundle_swap")
+    CollapsibleGradientCard(Store.Category.DEBUG.title, initiallyExpanded = false, reveal = links.reveal(Section.DEBUG)) {
+        StorySwap(vm, enabled, links)
         ConfigFlag(vm, enabled, "Bundle redirection", "enable_bundle_redirection")
         ConfigFlag(vm, enabled, "Dump missing strings", "dump_missing_strings")
         ConfigFlag(vm, enabled, "Allow legacy font bundles (risky)", "allow_legacy_font_bundles")
@@ -45,6 +47,7 @@ fun AdvancedScreen(vm: ErisAppViewModel, enabled: Boolean) {
         Choices(Store.levels, Store.level(vm.config ?: Store.defaults), enabled && vm.config != null && vm.hasStorage) {
             vm.edit("log_level", JsonPrimitive(it))
         }
+        CategoryReset(vm, enabled, Store.Category.DEBUG)
     }
     CollapsibleGradientCard("Show eris.log", initiallyExpanded = false) {
         Console(vm.log.ifBlank { "No runtime log available in ${vm.mode.label}" })
@@ -56,7 +59,7 @@ fun AdvancedScreen(vm: ErisAppViewModel, enabled: Boolean) {
             }) { Text("Copy log") }
         }
     }
-    CollapsibleGradientCard("Translation storage") {
+    CollapsibleGradientCard("Translation storage", reveal = links.reveal(Section.STORAGE)) {
         Text("Default storage · Android/media", style = MaterialTheme.typography.titleSmall)
         StorageToggle(vm, enabled)
         Text(if (vm.hasStorage) "Access granted" else "Access needed")
@@ -91,16 +94,45 @@ fun AdvancedScreen(vm: ErisAppViewModel, enabled: Boolean) {
     }
     SignerPanel(vm, enabled)
     CollapsibleGradientCard("Appearance & app") {
+        val current = vm.appearance
         Text("Orientation")
-        Choices(AppOrientation.entries, vm.orientation, select = vm::chooseOrientation)
+        Choices(AppOrientation.entries, current.orientation) { vm.customize(current.copy(orientation = it)) }
         Text("Auto follows your device’s rotation settings.", style = MaterialTheme.typography.bodySmall)
         Text("Theme")
-        Choices(ThemeMode.entries, vm.themeMode, select = vm::chooseTheme)
-        Toggle("Material You dynamic color", vm.dynamic, Build.VERSION.SDK_INT >= 31, vm::toggleDynamic)
+        Choices(ThemeMode.entries, current.themeMode) { vm.customize(current.copy(themeMode = it)) }
+        Toggle("Material You dynamic color", current.dynamic, Build.VERSION.SDK_INT >= 31) {
+            vm.customize(current.copy(dynamic = it))
+        }
         if (Build.VERSION.SDK_INT < 31) Text("Dynamic color requires Android 12 or later.")
-        Toggle("Show splash screen", vm.showIntro, true, vm::toggleIntro)
+        Toggle("Show splash screen", current.showIntro, true) { vm.customize(current.copy(showIntro = it)) }
         Text("Start tab")
-        Choices(StartTab.entries, vm.startTab, select = vm::chooseStart)
+        Choices(StartTab.entries, current.startTab) { vm.customize(current.copy(startTab = it)) }
+        ResetFooter(current != Appearance(), enabled, vm::resetAppearance)
+    }
+}
+
+@Composable
+private fun StorySwap(vm: ErisAppViewModel, enabled: Boolean, links: SectionLinks) {
+    val health = vm.health
+    val count = health.pack?.androidStoryBundles
+    // Never trap an already enabled switch when a parent is turned off or a pack changes.
+    ConfigFlag(vm, enabled && (health.canSwap || health.swapRequested), "Story bundle swap", "enable_story_bundle_swap")
+    if (vm.config == null) return
+    if (health.missingParents.isNotEmpty()) {
+        val missing = health.missingParents.joinToString(" and ")
+        val verb = if (health.missingParents.size == 1) "is" else "are"
+        DependencyNote("Paused while $missing $verb off.", "Enable required", enabled,
+            onClick = vm::enableStoryRequirements)
+    }
+    when {
+        health.pack == null -> DependencyNote("Story swap needs an installed Full Story pack.",
+            "Go to Packs", enabled) { links.open(Section.PACKS) }
+        count == null -> DependencyNote("Can’t verify the Android story index. Check the installed pack.",
+            "Go to Packs", enabled) { links.open(Section.PACKS) }
+        count == 0 -> DependencyNote("Lean pack · JSON only. Swap needs a Full Story pack.",
+            "Import Full pack", enabled, onClick = links.importPack)
+        health.canSwap && health.swapRequested -> Text("Swap on · ${"%,d".format(count)} Android story bundles",
+            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
     }
 }
 

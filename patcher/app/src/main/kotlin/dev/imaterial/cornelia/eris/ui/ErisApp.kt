@@ -1,6 +1,8 @@
 package dev.imaterial.cornelia.eris.ui
 
 import android.content.res.Configuration
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -10,6 +12,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import dev.imaterial.cornelia.eris.BuildConfig
 import dev.imaterial.cornelia.eris.data.StartTab
+import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
+import kotlinx.serialization.json.JsonPrimitive
 import dev.imaterial.cornelia.eris.installer.SignaturePreflightCheck.*
 import dev.imaterial.cornelia.eris.ui.components.*
 import kotlinx.coroutines.delay
@@ -38,11 +42,35 @@ private enum class Tab(val icon: Int) {
     About(R.drawable.avatar_eris), Home(R.drawable.home), Patcher(R.drawable.packs), Advanced(R.drawable.settings)
 }
 
+internal enum class Section { GAME, STORAGE, PACKS, DEBUG, CONFIG }
+
+internal class SectionLinks(
+    private val target: Section?,
+    private val navigate: (Section?) -> Unit,
+    val importPack: () -> Unit
+) {
+    fun open(section: Section) = navigate(section)
+    fun reveal(section: Section): (() -> Unit)? = if (target == section) ({ navigate(null) }) else null
+}
+
 @Composable
 fun ErisApp(vm: ErisAppViewModel) {
     var tab by rememberSaveable { mutableStateOf(if (vm.firstTab == StartTab.ABOUT) Tab.About else Tab.Home) }
     var intro by rememberSaveable { mutableStateOf(vm.introAtLaunch) }
     val states = rememberSaveableStateHolder()
+    var target by rememberSaveable { mutableStateOf<Section?>(null) }
+    val local = rememberLauncherForActivityResult(OpenMultipleDocuments()) {
+        if (it.isNotEmpty()) vm.install(it)
+    }
+    val links = SectionLinks(target, { section ->
+        target = section
+        tab = when (section) {
+            Section.GAME -> Tab.Patcher
+            Section.STORAGE, Section.DEBUG -> Tab.Advanced
+            Section.PACKS, Section.CONFIG -> Tab.Home
+            null -> tab
+        }
+    }) { local.launch(arrayOf("*/*")) }
     LaunchedEffect(vm.initialRefreshDone) {
         if (!vm.initialRefreshDone) delay(1100)
         intro = false
@@ -57,10 +85,18 @@ fun ErisApp(vm: ErisAppViewModel) {
         onPauseOrDispose {}
     }
     LaunchedEffect(job.stage) { if (job.stage == Stage.Finished) vm.refresh() }
-    LaunchedEffect(vm.message) {
-        vm.message?.let { snack.showSnackbar(it); vm.message = null }
-    }
     val enabled = !job.busy && !vm.busy
+    val undo = vm.undo
+    LaunchedEffect(undo, enabled) {
+        if (undo != null && enabled) {
+            val result = snack.showSnackbar("Reset ${undo.title} to defaults.", actionLabel = "Undo",
+                withDismissAction = true, duration = SnackbarDuration.Long)
+            vm.finishUndo(undo, result == SnackbarResult.ActionPerformed)
+        }
+    }
+    LaunchedEffect(vm.message, undo) {
+        if (undo == null) vm.message?.let { snack.showSnackbar(it); vm.message = null }
+    }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     Scaffold(topBar = {
         Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(
@@ -72,7 +108,7 @@ fun ErisApp(vm: ErisAppViewModel) {
         snackbarHost = { SnackbarHost(snack) }, bottomBar = {
         NavigationBar {
             Tab.entries.forEach { item ->
-                NavigationBarItem(selected = tab == item, onClick = { tab = item },
+                NavigationBarItem(selected = tab == item, onClick = { target = null; tab = item },
                     icon = {
                         val painter = painterResource(item.icon)
                         if (item == Tab.About) Image(painter, null, Modifier.size(26.dp).clip(CircleShape))
@@ -85,7 +121,12 @@ fun ErisApp(vm: ErisAppViewModel) {
         Box(Modifier.padding(insets).consumeWindowInsets(insets).fillMaxSize().imePadding(),
             contentAlignment = Alignment.TopCenter) {
             states.SaveableStateProvider(tab.name) {
-                Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+                val scroll = rememberScrollState()
+                if (target == Section.CONFIG) LaunchedEffect(Unit) {
+                    scroll.scrollTo(0)
+                    target = null
+                }
+                Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().verticalScroll(scroll)
                     .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 92.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (landscape) StatusHeader(vm)
@@ -95,9 +136,9 @@ fun ErisApp(vm: ErisAppViewModel) {
                     }
                     when (tab) {
                         Tab.About -> AboutScreen(vm)
-                        Tab.Home -> HomeScreen(vm, enabled) { tab = Tab.Advanced }
-                        Tab.Patcher -> PatcherScreen(vm, job, enabled) { tab = Tab.Advanced }
-                        Tab.Advanced -> AdvancedScreen(vm, enabled)
+                        Tab.Home -> HomeScreen(vm, enabled, links)
+                        Tab.Patcher -> PatcherScreen(vm, job, enabled, links) { tab = Tab.Advanced }
+                        Tab.Advanced -> AdvancedScreen(vm, enabled, links)
                     }
                 }
             }
@@ -134,7 +175,7 @@ private fun StatusHeader(vm: ErisAppViewModel) {
         false -> "Core only"
         null -> "Unknown"
     }
-    val signature = when (vm.signature) {
+    val signature = when (vm.health.signature) {
         CompatibleErisSignature -> "Key matches"
         IncompatibleSignature -> "Key conflict"
         NotInstalled -> "No game"
@@ -178,8 +219,52 @@ fun FilledTonalCard(title: String, color: androidx.compose.ui.graphics.Color, co
 @Composable
 fun Toggle(label: String, value: Boolean, enabled: Boolean, action: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f))
+        Text(label, Modifier.weight(1f), color = LocalContentColor.current.copy(alpha = if (enabled) 1f else 0.65f))
         Switch(checked = value, onCheckedChange = action, enabled = enabled)
+    }
+}
+
+@Composable
+internal fun DependencyNote(
+    reason: String,
+    action: String,
+    enabled: Boolean,
+    danger: Boolean = false,
+    onClick: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(shape = MaterialTheme.shapes.medium,
+        color = if (danger) colors.errorContainer else colors.secondaryContainer) {
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text(reason, Modifier.weight(1f).padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
+            TextButton(enabled = enabled, onClick = onClick, modifier = Modifier.widthIn(max = 144.dp)) {
+                Text(action, color = LocalContentColor.current)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FontRisk(vm: ErisAppViewModel, enabled: Boolean) {
+    if (vm.health.riskyFonts) {
+        DependencyNote("Legacy fonts are allowed. Priconne may crash on startup.", "Disable risky mode",
+            enabled, danger = true) { vm.edit("allow_legacy_font_bundles", JsonPrimitive(false)) }
+    }
+}
+
+@Composable
+internal fun CategoryReset(vm: ErisAppViewModel, enabled: Boolean, category: Store.Category) {
+    val customized = vm.config?.let { Store.isCategoryCustomized(it, category.keys) } == true
+    ResetFooter(customized, enabled && vm.hasStorage) { vm.resetCategory(category) }
+}
+
+@Composable
+internal fun ResetFooter(customized: Boolean, enabled: Boolean, reset: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(if (customized) "• Customized" else "", Modifier.weight(1f),
+            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        TextButton(enabled = enabled && customized, onClick = reset) { Text("Reset defaults") }
     }
 }
 
