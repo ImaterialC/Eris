@@ -26,7 +26,7 @@ object ShizukuInstaller {
     fun request() = Shizuku.requestPermission(42)
 
     suspend fun install(context: Context, files: List<File>) {
-        check(status() == Status.Ready) { "Grant Shizuku permission in Settings" }
+        check(status() == Status.Ready) { "Grant Shizuku permission in Advanced" }
         val args = Shizuku.UserServiceArgs(ComponentName(context, ShizukuCmdService::class.java))
             .processNameSuffix("installer").daemon(false).version(1)
         val ready = CompletableDeferred<IInstallerService>()

@@ -14,11 +14,47 @@ import dev.imaterial.cornelia.eris.service.PatchingService
 import dev.imaterial.cornelia.eris.storage.StorageAccessManager
 import dev.imaterial.cornelia.eris.unpack.SenbeiJniUnpacker
 import kotlinx.coroutines.*
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import rikka.shizuku.Shizuku
 
 class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     private val prefs = AppPreferences(app)
+    val firstTab = if (prefs.seenAboutLanding) prefs.startTab else StartTab.ABOUT
+    val introAtLaunch = prefs.showSplashIntro
+    var initialRefreshDone by mutableStateOf(false)
+        private set
+    var themeMode by mutableStateOf(prefs.themeMode)
+        private set
+    var dynamic by mutableStateOf(prefs.useDynamicColor)
+        private set
+    var showIntro by mutableStateOf(introAtLaunch)
+        private set
+    var startTab by mutableStateOf(prefs.startTab)
+        private set
+    var autoCheck by mutableStateOf(prefs.autoCheckPackUpdates)
+        private set
+    private var checkOnLaunch = autoCheck
+    val contributorsClient = ContributorsClient(app)
+    var contributors by mutableStateOf(emptyList<Contributor>())
+        private set
+    var contributorsOffline by mutableStateOf(false)
+        private set
+    var config by mutableStateOf<JsonObject?>(null)
+        private set
+    var configError by mutableStateOf<String?>(null)
+        private set
+    var malformed by mutableStateOf<String?>(null)
+        private set
+
+    fun aboutSeen() { prefs.seenAboutLanding = true }
+    fun chooseTheme(value: ThemeMode) { themeMode = value; prefs.themeMode = value }
+    fun toggleDynamic(value: Boolean) { dynamic = value; prefs.useDynamicColor = value }
+    fun toggleIntro(value: Boolean) { showIntro = value; prefs.showSplashIntro = value }
+    fun chooseStart(value: StartTab) { startTab = value; prefs.startTab = value }
+    fun toggleAutoCheck(value: Boolean) { autoCheck = value; prefs.autoCheckPackUpdates = value }
+
     private val keys = KeystoreManager(app)
     val storage = StorageAccessManager(app, prefs)
     val libraries = mutableStateMapOf<String, Uri>()
@@ -56,6 +92,15 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     private val disconnected = Shizuku.OnBinderDeadListener { refresh() }
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                contributorsClient.load { people ->
+                    viewModelScope.launch { contributors = people }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { contributorsOffline = true }
+            }
+        }
         Shizuku.addRequestPermissionResultListener(permission)
         Shizuku.addBinderReceivedListener(binder)
         Shizuku.addBinderDeadListener(disconnected)
@@ -80,28 +125,90 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                 signer = withContext(Dispatchers.IO) { keys.material().primaryCertSha256 }
                 fallback = keys.usesFallback
                 signature = SignaturePreflightCheck.inspect(app, signer)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                signature = null
+                message = e.message ?: "Could not check signing key"
+            }
+            try {
                 hasStorage = withContext(Dispatchers.IO) { storage.hasAccess() }
+                loadConfig()
                 installed = withContext(Dispatchers.IO) { storage.installed() }
                 log = withContext(Dispatchers.IO) { storage.logTail() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                installed = null
+                log = ""
                 message = e.message ?: "Could not refresh status"
             }
+            initialRefreshDone = true
+            if (checkOnLaunch && !busy && !PatchingService.state.value.busy) {
+                checkOnLaunch = false
+                val repo = installed?.repoUrl?.takeIf { it in repos } ?: selected
+                if (repo.isNotEmpty()) previewPack(repo, automatic = true)
+            }
         }
+    }
+
+    private suspend fun loadConfig() {
+        try {
+            val raw = if (hasStorage) withContext(Dispatchers.IO) { storage.readRuntimeConfigText() } else null
+            val parsed = if (hasStorage) withContext(Dispatchers.Default) {
+                try {
+                    RuntimeConfigStore.parse(raw)
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            } else null
+            config = parsed
+            malformed = raw.takeIf { parsed == null }
+            configError = if (malformed != null) "Invalid or unsupported config.json. Edits are blocked. Repair the file or reset it." else null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            config = null
+            malformed = null
+            configError = "Could not read config.json. Check access and UTF-8 encoding."
+        }
+    }
+
+    fun edit(key: String, value: JsonPrimitive) {
+        if (config == null || !hasStorage) return
+        work("Saving config.json", refreshAfter = false) {
+            config = withContext(Dispatchers.IO) {
+                val raw = storage.readRuntimeConfigText()
+                val updated = RuntimeConfigStore.merge(raw, key, value)
+                storage.writeRuntimeConfigAtomic(updated.toString(), raw)
+                updated
+            }
+        }
+    }
+
+    fun resetConfig(confirmed: String) = work("Resetting config.json", refreshAfter = false) {
+        check(malformed == confirmed) { "Config changed. Review it again." }
+        withContext(Dispatchers.IO) {
+            storage.writeRuntimeConfigAtomic(RuntimeConfigStore.defaults.toString(), confirmed)
+        }
+        config = RuntimeConfigStore.defaults
+        malformed = null
+        configError = null
     }
 
     fun attempt(action: () -> Unit) {
         try { action() } catch (e: Exception) { message = e.message ?: "Action unavailable" }
     }
 
-    private fun work(label: String, block: suspend () -> Unit) {
+    private fun work(label: String, refreshAfter: Boolean = true, block: suspend () -> Unit) {
         if (busy) return
         busy = true
         progress = label
         viewModelScope.launch {
+            var completed = false
             try {
                 block()
+                completed = true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -109,7 +216,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
             } finally {
                 busy = false
                 progress = ""
-                refresh()
+                if (refreshAfter || !completed) refresh()
             }
         }
     }
@@ -121,6 +228,9 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
         prefs.mode = mode
         hasStorage = false
         installed = null
+        config = null
+        malformed = null
+        configError = null
         log = ""
         refresh()
     }
@@ -164,10 +274,11 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
         select(repos.firstOrNull().orEmpty())
     }
 
-    fun previewPack(repo: String = selected) = work("Checking release") {
+    fun previewPack(repo: String = selected, automatic: Boolean = false) = work("Checking release", refreshAfter = false) {
         select(repo)
         val token = tokens[repo]
-        preview = withContext(Dispatchers.IO) { GitHubReleaseClient().fetchLatestManifest(repo, token).manifest }
+        val latest = withContext(Dispatchers.IO) { GitHubReleaseClient().fetchLatestManifest(repo, token).manifest }
+        if (!automatic || installed?.packId != latest.id || installed?.version != latest.version) preview = latest
     }
 
     fun install(local: List<Uri> = emptyList()) = work("Preparing pack") {

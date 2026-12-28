@@ -10,6 +10,9 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import androidx.documentfile.provider.DocumentFile
 import dev.imaterial.cornelia.eris.BuildConfig
 import dev.imaterial.cornelia.eris.core.apk.ZipSafeExtractor
@@ -19,6 +22,9 @@ import dev.imaterial.cornelia.eris.data.StorageMode
 import dev.imaterial.cornelia.eris.installer.GAME
 import java.io.File
 import java.io.FileInputStream
+
+internal const val CONFIG = "config.json"
+internal const val CONFIG_CHANGED = "config.json changed on disk. Review the refreshed settings and try again."
 
 class StorageAccessManager(private val context: Context, private val prefs: AppPreferences) {
     private val resolver = context.contentResolver
@@ -43,6 +49,43 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
     }
 
     private fun root() = requireNotNull(DocumentFile.fromTreeUri(context, requireNotNull(prefs.tree)))
+
+    private fun configProvider(): ProviderMirror? {
+        check(hasAccess()) { "Grant storage access in Advanced" }
+        return if (internal) ProviderMirror(resolver, requireNotNull(prefs.tree)) else null
+    }
+
+    fun readRuntimeConfigText(): String? {
+        configProvider()?.let { return it.readRuntimeConfigText() }
+        val file = File(media, CONFIG)
+        // File.exists() also returns false on permission errors. Only ENOENT means absent.
+        try {
+            check(OsConstants.S_ISREG(Os.lstat(file.path).st_mode)) { "Expected a regular config.json file" }
+        } catch (e: ErrnoException) {
+            if (e.errno == OsConstants.ENOENT) return null
+            throw e
+        }
+        return file.readBytes().decodeToString(throwOnInvalidSequence = true)
+    }
+
+    fun writeRuntimeConfigAtomic(text: String, expected: String?) {
+        configProvider()?.let { return it.writeRuntimeConfigAtomic(text, expected) }
+        check(media.isDirectory || media.mkdirs()) { "Could not create Eris folder" }
+        val temp = File(media, "$CONFIG.eris.tmp")
+        if (temp.isFile) check(temp.delete())
+        check(temp.createNewFile())
+        try {
+            temp.outputStream().use {
+                it.write(text.encodeToByteArray(throwOnInvalidSequence = true))
+                it.flush()
+                it.fd.sync()
+            }
+            check(readRuntimeConfigText() == expected) { CONFIG_CHANGED }
+            Os.rename(temp.path, File(media, CONFIG).path)
+        } finally {
+            temp.delete()
+        }
+    }
 
     fun installed(): InstalledPackState? {
         if (!hasAccess()) return null
@@ -72,7 +115,7 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
     }
 
     fun install(repo: String, token: String?, local: List<Uri>, log: (String) -> Unit): PackInstaller.InstallResult {
-        check(hasAccess()) { "Grant storage access in Settings" }
+        check(hasAccess()) { "Grant storage access in Advanced" }
         val work = File(context.cacheDir, "pack_staging")
         check(work.deleteRecursively() && work.mkdirs())
         try {
