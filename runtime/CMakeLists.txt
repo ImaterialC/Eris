@@ -31,6 +31,7 @@ set_target_properties(yyjson PROPERTIES
 # eris_core: pure C++17 runtime core (builds on both host and Android NDK)
 # ---------------------------------------------------------------------------
 add_library(eris_core STATIC
+    src/hook/eh_frame.cpp
     src/il2cpp/il2cpp_api.cpp
     src/il2cpp/metadata_resolver.cpp
     src/unity/font_manager.cpp
@@ -247,6 +248,7 @@ if(ERIS_BUILD_TESTS)
         add_test(NAME ${test_name} COMMAND ${test_name})
     endfunction()
 
+    eris_add_test(test_eh_frame tests/test_eh_frame.cpp)
     eris_add_test(test_story_modules tests/test_story_modules.cpp)
     eris_add_test(test_utf_and_text tests/test_utf_and_text.cpp)
     eris_add_test(test_config_and_manifest tests/test_config_and_manifest.cpp)

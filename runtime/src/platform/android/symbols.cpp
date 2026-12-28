@@ -1,4 +1,5 @@
 #include "platform/services.h"
+#include "hook/eh_frame.h"
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -117,6 +118,69 @@ bool Executable(void* address) {
         }
         return 0;
     }, address) == 1;
+}
+
+size_t FunctionSpan(void* address) {
+    if (!address) return 0;
+    struct Query {
+        uintptr_t pc;
+        size_t span;
+    } query{reinterpret_cast<uintptr_t>(address), 0};
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
+        auto* q = static_cast<Query*>(data);
+        const auto bias = static_cast<uintptr_t>(info->dlpi_addr);
+        bool execHit = false;
+        uintptr_t ehVa = 0;
+        size_t ehSize = 0;
+        hook::EhFrameSegment segments[16]{};
+        size_t segCount = 0;
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            const auto& ph = info->dlpi_phdr[i];
+            if (ph.p_type == PT_LOAD && ph.p_memsz > 0) {
+                const uintptr_t start = bias + ph.p_vaddr;
+                if ((ph.p_flags & PF_X) && q->pc >= start && q->pc - start < ph.p_memsz) {
+                    execHit = true;
+                }
+                if ((ph.p_flags & PF_R) && segCount < 16) {
+                    segments[segCount++] = {
+                        reinterpret_cast<const uint8_t*>(start),
+                        start,
+                        static_cast<size_t>(ph.p_memsz),
+                    };
+                }
+            } else if (ph.p_type == PT_GNU_EH_FRAME && ph.p_memsz > 0) {
+                ehVa = bias + ph.p_vaddr;
+                ehSize = static_cast<size_t>(ph.p_memsz);
+            }
+        }
+        if (!execHit) return 0;
+        if (ehVa != 0 && ehSize > 0) {
+            bool hdrMapped = false;
+            for (size_t i = 0; i < segCount; ++i) {
+                const auto& seg = segments[i];
+                if (ehVa >= seg.vaddr && ehVa - seg.vaddr <= seg.size &&
+                    ehSize <= seg.size - (ehVa - seg.vaddr)) {
+                    hdrMapped = true;
+                    break;
+                }
+            }
+            if (hdrMapped) {
+                hook::EhFrameView view{
+                    reinterpret_cast<const uint8_t*>(ehVa),
+                    ehSize,
+                    ehVa,
+                    segments,
+                    segCount,
+                };
+                size_t span = 0;
+                if (hook::LookupFunctionSpan(view, q->pc, span)) {
+                    q->span = span;
+                }
+            }
+        }
+        return 1;
+    }, &query);
+    return query.span;
 }
 
 }  // namespace eris::platform

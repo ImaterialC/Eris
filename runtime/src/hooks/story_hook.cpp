@@ -414,8 +414,7 @@ void TutorialExec(void* self, Method m) {
     PreparePrint(self);
     tutorialExec(self,m);
 }
-// Only the main thread touches managed page state. The voice callback may
-// signal from another thread, so it can request a sample but never advance.
+// Only the main thread touches managed page state.
 struct Playback {
     Method writing{}, automatic{}, waiting{}, enabled{}, fast{}, voicePage{}, noVoice{}, voice{};
     Method frame{}, menu{}, menuOpen{}, finish{}, next{};
@@ -431,14 +430,19 @@ struct ActivePage {
     bool finished = false;
     unsigned completions = 0;
 } page;
-std::atomic<uint64_t> voiceOwner{}, ended{};
+constexpr unsigned kMaxNestedPrintDepth = 16;
+unsigned printDepth = 0;
+struct PrintDepthGuard {
+    unsigned& depth;
+    explicit PrintDepthGuard(unsigned& d) : depth(d) { ++depth; }
+    ~PrintDepthGuard() { --depth; }
+};
 uint64_t sequence = 0;
-VoidFn updateAuto, voiceEnd, update, skip, showLog, hideLog, complete;
+VoidFn updateAuto, update, skip, showLog, hideLog, complete;
 BoolFn clickNext, finishType;
 void* autoScene = nullptr;
 
 void CancelPage() {
-    voiceOwner.store(0);
     if (page.print) api::il2cpp_gchandle_free(page.print);
     page = {};
     registry.Reset();
@@ -514,8 +518,6 @@ void Drive(bool first) {
         log::Debug("[StoryAuto] revealed page=%llu frame=%d",static_cast<unsigned long long>(token),tick.frame);
         return;
     }
-    if (ended.exchange(0) == token && !tick.playing && !tick.blocked)
-        policy.OnVoiceEnd(token,tick.now_ms);
     if (!policy.OnTick(tick) || token != page.token) return;
     // Sample is taken after the native Update. No managed calls between the
     // final voice/feed checks and committing this single automatic click.
@@ -528,11 +530,20 @@ void Drive(bool first) {
 void Print(void* self, void* callback, Method m) {
     api::Observed("setPrintText",self);
     PreparePrint(self);
-    uint64_t token = 0;
-    if ((page.finishing || page.printing) && api::il2cpp_gchandle_get_target(page.print) == self) {
+    const bool sameTarget = page.print && api::il2cpp_gchandle_get_target(page.print) == self;
+    const auto action = modules::ClassifyPrintReentry(
+        sameTarget,page.printing,page.finishing,page.completions,printDepth,kMaxNestedPrintDepth);
+    if (action == modules::PrintReentry::PassThrough) {
         setText(self,callback,m);
         return;
     }
+    if (action == modules::PrintReentry::Fallback) {
+        if (page.token) Fallback("nested print depth exceeded");
+        setText(self,callback,m);
+        return;
+    }
+    PrintDepthGuard depthGuard(printDepth);
+    uint64_t token = 0;
     if (registry.Story().Active().timer && playing && !tutorial) {
         CancelPage();
         auto field = metadata::Layout().print_storyManager;
@@ -542,7 +553,6 @@ void Print(void* self, void* callback, Method m) {
             if (page.print) {
                 token = page.token = ++sequence;
                 page.printing = true;
-                voiceOwner.store(token);
             } else Fallback("missing scene or print handle");
         }
     }
@@ -595,12 +605,6 @@ void Auto(void* self, Method m) {
     autoScene = self;
     updateAuto(self,m);
     autoScene = previous;
-}
-void EndVoice(void* self, Method m) {
-    api::Observed("StoryCommandVo.OnPlayEnd",self);
-    auto token = voiceOwner.load();
-    voiceEnd(self,m);
-    if (token) ended.store(token);
 }
 void Next(void* self, bool value, Method m) {
     api::Observed(value ? "onClickNextCommand(true)" : "onClickNextCommand(false)",self);
@@ -662,7 +666,8 @@ bool Install() {
     bool nativeAuto = Bind(scene,"updateAutoPlayStory",Auto,updateAuto);
     bool next = Bind(scene,"onClickNextCommand",Next,clickNext,{"System.Boolean"},none,&methods.next);
     bool reveal = Bind(print,"FinishTypeWrite",Finish,finishType,{"System.Boolean"},none,&methods.finish);
-    Bind(game("StoryCommandVo"),"OnPlayEnd",EndVoice,voiceEnd);
+    // Do not hook StoryCommandVo.OnPlayEnd: it is an 8-byte stub immediately
+    // preceding StoryCommandVo.TutorialExecCommand; OnTick polls IsVoicePlay().
 
     auto cfg = config::Snapshot();
     modules::Capabilities available;
