@@ -54,6 +54,7 @@ extern size_t (*il2cpp_field_get_offset)(FieldInfo* field);
 extern Il2CppClass* (*il2cpp_class_get_parent)(Il2CppClass* klass);
 extern Il2CppClass* (*il2cpp_class_get_element_class)(Il2CppClass* klass);
 extern Il2CppClass* (*il2cpp_object_get_class)(Il2CppObject* obj);
+extern int32_t (*il2cpp_array_element_size)(const Il2CppClass* arrayClass);
 extern int32_t (*il2cpp_class_array_element_size)(const Il2CppClass* klass);
 extern int32_t (*il2cpp_class_value_size)(Il2CppClass* klass, uint32_t* align);
 extern uint32_t (*il2cpp_class_instance_size)(Il2CppClass* klass);

@@ -267,46 +267,100 @@ FieldOffset TypedField(Il2CppClass* c, const char* name, const char* type) {
 }
 
 bool EnsureStoryListLayout(void* list) {
-    if (!list || !api::il2cpp_class_get_element_class || !api::il2cpp_class_value_size ||
-        !api::il2cpp_class_array_element_size || !api::il2cpp_class_is_valuetype ||
-        !api::il2cpp_class_is_enum || !api::il2cpp_class_from_type) return false;
+    auto reject = [](const char* reason, const char* detail = "") {
+        log::Warn("[330] story layout rejected: %s %s", reason, detail);
+        return false;
+    };
+    if (!list) return reject("null storyCommandList");
+#define REQUIRE_API(fn) if (!api::fn) return reject("missing", #fn)
+    REQUIRE_API(il2cpp_class_get_element_class);
+    REQUIRE_API(il2cpp_class_value_size);
+    REQUIRE_API(il2cpp_class_is_valuetype);
+    REQUIRE_API(il2cpp_class_is_enum);
+    REQUIRE_API(il2cpp_class_from_type);
+    REQUIRE_API(il2cpp_class_get_field_from_name);
+    REQUIRE_API(il2cpp_field_get_offset);
+    REQUIRE_API(il2cpp_field_get_type);
+    REQUIRE_API(il2cpp_class_get_parent);
+    REQUIRE_API(il2cpp_type_get_name);
+    REQUIRE_API(il2cpp_type_is_byref);
+    REQUIRE_API(il2cpp_free);
+#undef REQUIRE_API
     auto c = static_cast<Il2CppObject*>(list)->klass;
     auto items = ResolveField(c, {"_items"}), size = ResolveField(c, {"_size"});
     auto& l = g_layout;
-    if (!items || !size || (l.list_items && items.offset != l.list_items.offset) ||
-        (l.list_size && size.offset != l.list_size.offset)) return false;
-    if (!l.list_items) l.list_items = items;
-    if (!l.list_size) l.list_size = size;
-    void* array = nullptr;
-    if (!ReadListHeader(list, &array, nullptr)) return false;
-    auto element = api::il2cpp_class_get_element_class(static_cast<Il2CppArray*>(array)->klass);
-    if (!element || element != api::GetClass("Assembly-CSharp.dll","Elements","CommandStruct") ||
-        !api::il2cpp_class_is_valuetype(element)) return false;
+    if (!items || items.offset < sizeof(Il2CppObject) || items.offset >= 65536 ||
+        items.offset % alignof(void*)) return reject("invalid _items offset");
+    if (!size || size.offset < sizeof(Il2CppObject) || size.offset >= 65536 ||
+        size.offset % alignof(int32_t)) return reject("invalid _size offset");
+    if (items.offset < size.offset + sizeof(int32_t) && size.offset < items.offset + sizeof(void*))
+        return reject("overlapping list fields");
+    if (l.storyCmd_stride_valid &&
+        (items.offset != l.storyItems.offset || size.offset != l.storySize.offset))
+        return reject("live List offsets changed");
+    auto array = *items.Ptr<Il2CppArray*>(list);
+    auto count = *size.Ptr<int32_t>(list);
+    if (!array || !array->klass) return reject("null _items or array class");
+    if (array->bounds) return reject("_items is not a vector");
+    if (count < 0 || uintptr_t(count) > array->max_length) return reject("_size outside capacity");
+    auto element = api::il2cpp_class_get_element_class(array->klass);
+    if (!element) return reject("missing _items element class");
+    auto expected = api::GetClass("Assembly-CSharp.dll","Elements","CommandStruct");
+    if (!expected) return reject("Elements.CommandStruct unresolved");
+    if (element != expected) return reject("unexpected _items element",
+        api::il2cpp_class_get_name ? api::il2cpp_class_get_name(element) : "");
+    if (!api::il2cpp_class_is_valuetype(element)) return reject("CommandStruct is not inline");
     if (l.storyCmd_stride_valid) return true;
     uint32_t align = 0;
     int stride = api::il2cpp_class_value_size(element, &align);
     if (stride <= 0 || stride > 4096 || !align || stride % align ||
-        reinterpret_cast<uintptr_t>(ArrayData(array)) % align ||
-        api::il2cpp_class_array_element_size(element) != stride) return false;
+        stride % alignof(void*) || reinterpret_cast<uintptr_t>(ArrayData(array)) % align) {
+        log::Warn("[330] story layout rejected: value size=%d alignment=%u data=%p",
+                  stride, align, ArrayData(array));
+        return false;
+    }
+    // Array API takes the vector class. Class API takes its element class.
+    // The latter is optional on Unity 6. Never substitute a boxed instance size.
+    int storage = api::il2cpp_array_element_size ? api::il2cpp_array_element_size(array->klass)
+                : api::il2cpp_class_array_element_size ? api::il2cpp_class_array_element_size(element)
+                : stride;
+    if (storage != stride) {
+        log::Warn("[330] story layout rejected: array stride=%d value size=%d", storage, stride);
+        return false;
+    }
     auto field = [&](const char* name, const char* type, FieldOffset& out, size_t& width) {
-        out = TypedField(element, name, type);
-        if (!out) return false;
+        auto f = api::il2cpp_class_get_field_from_name(element, name);
+        if (!f) return reject("missing field", name);
+        auto actual = api::TypeName(api::il2cpp_field_get_type(f));
+        out = {api::il2cpp_field_get_offset(f), true};
+        log::Info("[330] field %s %s +%zu", actual.c_str(), name, out.offset);
+        if (actual != type) {
+            log::Warn("[330] story layout rejected: %s expected %s got %s", name, type, actual.c_str());
+            return false;
+        }
+        if (out.offset < sizeof(Il2CppObject) || out.offset >= 65536)
+            return reject("invalid boxed offset", name);
         out.offset -= sizeof(Il2CppObject);
         if (!width) {
-            auto f = api::il2cpp_class_get_field_from_name(element, name);
             auto e = api::il2cpp_class_from_type(api::il2cpp_field_get_type(f));
-            if (!e || !api::il2cpp_class_is_enum(e)) return false;
+            if (!e || !api::il2cpp_class_is_enum(e)) return reject("not an enum", name);
             uint32_t a = 0;
             width = api::il2cpp_class_value_size(e, &a);
-            if ((width != 1 && width != 2 && width != 4) || a != width) return false;
+            if ((width != 1 && width != 2 && width != 4) || a != width)
+                return reject("invalid enum width or alignment", name);
         }
-        return out.offset % width == 0 && out.offset + width <= size_t(stride);
+        if (out.offset % width) return reject("misaligned field", name);
+        if (out.offset + width > size_t(stride)) return reject("field exceeds stride", name);
+        return true;
     };
     size_t ref = sizeof(void*), category = 0, number = 0;
     if (!field("Name", "System.String", l.storyCmd_name, ref) ||
         !field("Args", "System.Collections.Generic.List<System.String>", l.storyCmd_args, ref) ||
         !field("Category", "Elements.CommandCategory", l.storyCmd_category, category) ||
         !field("Number", "Elements.CommandNumber", l.storyCmd_number, number)) return false;
+    // Keep the open generic defaults used by DeleteFile and texture hooks untouched.
+    l.storyItems = items;
+    l.storySize = size;
     l.storyCmd_numberWidth = number;
     l.storyCmd_stride = stride;
     l.storyCmd_stride_valid = true;
@@ -323,17 +377,24 @@ bool IsUnityObjectAlive(const void* obj) {
     return GetUnityCachedPtr(obj) != nullptr;
 }
 
-bool ReadListHeader(const void* listObj, void** outItemsArray, int32_t* outCount) {
-    if (!listObj || !g_layout.list_items || !g_layout.list_size) {
-        return false;
-    }
-    void* items = *g_layout.list_items.ConstPtr<void*>(listObj);
-    const int32_t count = *g_layout.list_size.ConstPtr<int32_t>(listObj);
+static bool ReadHeader(const void* listObj, void** outItemsArray, int32_t* outCount,
+                       FieldOffset data, FieldOffset size) {
+    if (!listObj || !data || !size) return false;
+    void* items = *data.ConstPtr<void*>(listObj);
+    const int32_t count = *size.ConstPtr<int32_t>(listObj);
     if (!items || count < 0 || static_cast<Il2CppArray*>(items)->bounds ||
         uintptr_t(count) > static_cast<Il2CppArray*>(items)->max_length) return false;
     if (outItemsArray) *outItemsArray = items;
     if (outCount) *outCount = count;
     return true;
+}
+
+bool ReadListHeader(const void* list, void** items, int32_t* count) {
+    return ReadHeader(list, items, count, g_layout.list_items, g_layout.list_size);
+}
+
+bool ReadStoryListHeader(const void* list, void** items, int32_t* count) {
+    return ReadHeader(list, items, count, g_layout.storyItems, g_layout.storySize);
 }
 
 }  // namespace eris::il2cpp::metadata

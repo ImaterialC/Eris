@@ -33,6 +33,7 @@ size_t (*il2cpp_field_get_offset)(FieldInfo*) = nullptr;
 Il2CppClass* (*il2cpp_class_get_parent)(Il2CppClass*) = nullptr;
 Il2CppClass* (*il2cpp_class_get_element_class)(Il2CppClass*) = nullptr;
 Il2CppClass* (*il2cpp_object_get_class)(Il2CppObject*) = nullptr;
+decltype(il2cpp_array_element_size) il2cpp_array_element_size = nullptr;
 int32_t (*il2cpp_class_array_element_size)(const Il2CppClass*) = nullptr;
 int32_t (*il2cpp_class_value_size)(Il2CppClass*, uint32_t*) = nullptr;
 uint32_t (*il2cpp_class_instance_size)(Il2CppClass*) = nullptr;
@@ -54,6 +55,7 @@ decltype(il2cpp_class_is_enum) il2cpp_class_is_enum = nullptr;
 decltype(il2cpp_class_get_name) il2cpp_class_get_name = nullptr;
 decltype(il2cpp_field_get_type) il2cpp_field_get_type = nullptr;
 decltype(il2cpp_class_from_type) il2cpp_class_from_type = nullptr;
+static decltype(il2cpp_class_from_type) il2cpp_class_from_il2cpp_type = nullptr;
 decltype(il2cpp_gc_wbarrier_set_field) il2cpp_gc_wbarrier_set_field = nullptr;
 decltype(il2cpp_gchandle_get_target) il2cpp_gchandle_get_target = nullptr;
 decltype(il2cpp_gchandle_new_weakref) il2cpp_gchandle_new_weakref = nullptr;
@@ -184,6 +186,7 @@ bool Init(void* libil2cppHandle) {
         {"il2cpp_class_get_parent",         reinterpret_cast<void**>(&il2cpp_class_get_parent),         false},
         {"il2cpp_class_get_element_class",  reinterpret_cast<void**>(&il2cpp_class_get_element_class),  false},
         {"il2cpp_object_get_class",         reinterpret_cast<void**>(&il2cpp_object_get_class),         false},
+        {"il2cpp_array_element_size", reinterpret_cast<void**>(&il2cpp_array_element_size), false},
         {"il2cpp_class_array_element_size", reinterpret_cast<void**>(&il2cpp_class_array_element_size), false},
         {"il2cpp_class_value_size",         reinterpret_cast<void**>(&il2cpp_class_value_size),         false},
         {"il2cpp_class_instance_size",      reinterpret_cast<void**>(&il2cpp_class_instance_size),      false},
@@ -204,6 +207,7 @@ bool Init(void* libil2cppHandle) {
         {"il2cpp_class_is_enum", reinterpret_cast<void**>(&il2cpp_class_is_enum), false},
         {"il2cpp_class_get_name", reinterpret_cast<void**>(&il2cpp_class_get_name), false},
         {"il2cpp_field_get_type", reinterpret_cast<void**>(&il2cpp_field_get_type), false},
+        {"il2cpp_class_from_il2cpp_type", reinterpret_cast<void**>(&il2cpp_class_from_il2cpp_type), false},
         {"il2cpp_class_from_type", reinterpret_cast<void**>(&il2cpp_class_from_type), false},
         {"il2cpp_gc_wbarrier_set_field", reinterpret_cast<void**>(&il2cpp_gc_wbarrier_set_field), false},
         {"il2cpp_gchandle_get_target", reinterpret_cast<void**>(&il2cpp_gchandle_get_target), false},
@@ -257,6 +261,7 @@ bool Init(void* libil2cppHandle) {
         }
     }
 
+    if (!il2cpp_class_from_type) il2cpp_class_from_type = il2cpp_class_from_il2cpp_type;
     if (!il2cpp_method_get_pointer) {
         il2cpp_method_get_pointer = &FallbackMethodGetPointer;
         log::Info("[Il2CppApi] Using MethodInfo::methodPointer (offset 0x00) fallback for il2cpp_method_get_pointer.");
@@ -364,6 +369,7 @@ std::string TypeName(const void* type) {
     std::string value(name);
     il2cpp_free(name);
     std::replace(value.begin(), value.end(), '/', '+');
+    if (value == "EventDelegate+Callback") value = "EventDelegate.Callback";
     if (auto tick = value.find("`1<"); tick != std::string::npos) value.erase(tick, 2);
     if (il2cpp_type_is_byref(type) && !value.empty() && value.back() != '&') value += '&';
     return value;

@@ -100,7 +100,9 @@ std::unordered_set<void*> installed;
 template<int I>
 void* Loaded(void* self, int id, Method m) {
     api::Observed(I%2 ? "loadStoryDataImmidately" : "loadStoryAndLipsyncDataMain",self);
+    bundle::StoryLoad scope(self,id,I%2 != 0);
     auto list = load[I](self,id,m);
+    scope.Finish(list);
     log::Info("[330] loaded manager=%p id=%d list=%p",self,id,list);
     if (list && id > 0 && api::il2cpp_gchandle_new_weakref &&
         api::il2cpp_gchandle_get_target && api::il2cpp_gchandle_free) {
@@ -171,7 +173,7 @@ bool ReadPages(void* array, int count, std::vector<Page>& pages) {
         auto args = *l.storyCmd_args.Ptr<void*>(cmd);
         void* items = nullptr;
         int32_t size = 0;
-        if (!metadata::ReadListHeader(args,&items,&size) || size < (number == 6 ? 2 : 1) ||
+        if (!metadata::ReadStoryListHeader(args,&items,&size) || size < (number == 6 ? 2 : 1) ||
             api::il2cpp_class_get_element_class(static_cast<Il2CppArray*>(items)->klass) != stringClass)
             return false;
         auto strings = static_cast<Str*>(metadata::ArrayData(items));
@@ -255,7 +257,7 @@ bool Apply(const std::vector<Page>& pages, const config::RuntimeConfig& cfg) {
     }
     void* items = nullptr;
     int32_t count = 0;
-    if (!metadata::ReadListHeader(current.list,&items,&count) || current.items != items ||
+    if (!metadata::ReadStoryListHeader(current.list,&items,&count) || current.items != items ||
         current.count != count) return false;
     for (const auto& e : staged) if (*e.slot.pointer != e.slot.before) return false;
     current.edits = std::move(staged);
@@ -284,7 +286,7 @@ void Ready() {
     auto list = *offset.Ptr<void*>(manager);
     void* items = nullptr;
     int32_t count = 0;
-    if (!metadata::EnsureStoryListLayout(list) || !metadata::ReadListHeader(list,&items,&count) ||
+    if (!metadata::EnsureStoryListLayout(list) || !metadata::ReadStoryListHeader(list,&items,&count) ||
         count <= 0 || count > 100000) {
         if (current.list) Clear();
         return;
@@ -448,7 +450,7 @@ bool Install() {
     Bind(print,"SetCommandParam",Params,setParams);
     Bind(print,"ExecCommand",Exec,exec);
     Bind(print,"TutorialExecCommand",TutorialExec,tutorialExec);
-    Bind(print,"setPrintText",Print,setText,{"EventDelegate+Callback"});
+    Bind(print,"setPrintText",Print,setText,{"EventDelegate.Callback"});
     Bind(game("StoryChoiceController"),"OpenChoiceButton",Choice,choice,
          {"System.String","System.Int32","System.Int32","System.Boolean","System.Int32"});
     // SetupLogData receives a value type. No ARM64 detour until its ABI is proven.

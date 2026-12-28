@@ -223,12 +223,22 @@ void Remember(std::vector<Identity>& table, void* obj, const std::string& value)
     if (handle) table.push_back({handle,value});
 }
 
+thread_local StoryLoad* activeLoad = nullptr;
+
+const std::string* ScriptFor(void* list) {
+    if (list)
+        for (const auto& item : parsed)
+            if (api::il2cpp_gchandle_get_target(item.handle) == list) return &item.value;
+    return nullptr;
+}
+
 void* (*parse)(void*,Il2CppArray*,Method);
 void* Parse(void* self, Il2CppArray* bytes, Method m) {
     api::Observed("ConvertBinaryToCommandList",self);
     std::string digest;
     if (bytes && !bytes->bounds && bytes->max_length && bytes->max_length <= 32*1024*1024)
         digest = data::Sha256({static_cast<const char*>(metadata::ArrayData(bytes)),bytes->max_length});
+    if (activeLoad) activeLoad->Parsed(digest);
     auto list = parse(self,bytes,m);
     log::Info("[330] parsed list=%p script=%s",list,digest.c_str());
     std::lock_guard lock(mutex);
@@ -386,13 +396,36 @@ bool Hook_PlayerSetFile(void* self, void* binder, Il2CppString* moviePath,
 
 }  // namespace
 
+StoryLoad::StoryLoad(void* manager, int32_t story, bool inner)
+    : parent(activeLoad), owner(manager), id(story), immediate(inner) {
+    activeLoad = this;
+    if (parent) ++parent->children;
+}
+
+StoryLoad::~StoryLoad() { activeLoad = parent; }
+
+void StoryLoad::Finish(void* list) {
+    if (!list || !owner || id <= 0) return;
+    std::lock_guard lock(mutex);
+    auto known = ScriptFor(list);
+    if (immediate) {
+        if (parent && !parent->immediate && parent->owner == owner && parent->id == id &&
+            !children && parses == 1 && known && *known == digest)
+            parent->digest = digest;
+        return;
+    }
+    // Never replace direct parser evidence or infer a source from the ID alone.
+    if (known || children != 1 || parses || digest.empty()) return;
+    Remember(parsed,list,digest);
+    if (ScriptFor(list))
+        log::Info("[330] inherited script id=%d manager=%p list=%p",id,owner,list);
+}
+
 Source Classify(int32_t id, void* list) {
     std::lock_guard lock(mutex);
     auto hit = swapped.find(id);
-    std::string script;
-    for (const auto& item : parsed)
-        if (api::il2cpp_gchandle_get_target(item.handle) == list) script = item.value;
-    if (!script.empty()) {
+    if (auto known = ScriptFor(list); known && !known->empty()) {
+        const auto& script = *known;
         if (hit != swapped.end() && hit->second == script) return Source::Replacement;
         for (const auto& entry : swapped)
             if (entry.second == script) return Source::Unknown;
