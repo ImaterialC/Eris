@@ -1,5 +1,7 @@
 package dev.imaterial.cornelia.eris.ui
 
+import android.content.res.Configuration
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -19,6 +21,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -31,7 +35,7 @@ import dev.imaterial.cornelia.eris.service.Stage
 import dev.imaterial.cornelia.eris.ui.screens.*
 
 private enum class Tab(val icon: Int) {
-    About(R.drawable.star), Home(R.drawable.home), Patcher(R.drawable.packs), Advanced(R.drawable.settings)
+    About(R.drawable.avatar_eris), Home(R.drawable.home), Patcher(R.drawable.packs), Advanced(R.drawable.settings)
 }
 
 @Composable
@@ -56,23 +60,35 @@ fun ErisApp(vm: ErisAppViewModel) {
     LaunchedEffect(vm.message) {
         vm.message?.let { snack.showSnackbar(it); vm.message = null }
     }
-    Scaffold(topBar = { StatusHeader(vm) }, floatingActionButton = { LaunchGameFab(vm) },
+    val enabled = !job.busy && !vm.busy
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    Scaffold(topBar = {
+        Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(
+            WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
+            if (!landscape) StatusHeader(vm)
+            vm.mismatchedMode?.let { gameMode -> StorageWarning(vm, gameMode, enabled) }
+        }
+    }, floatingActionButton = { LaunchGameFab(vm) },
         snackbarHost = { SnackbarHost(snack) }, bottomBar = {
         NavigationBar {
             Tab.entries.forEach { item ->
                 NavigationBarItem(selected = tab == item, onClick = { tab = item },
-                    icon = { Icon(painterResource(item.icon), null, Modifier.size(24.dp)) },
+                    icon = {
+                        val painter = painterResource(item.icon)
+                        if (item == Tab.About) Image(painter, null, Modifier.size(26.dp).clip(CircleShape))
+                        else Icon(painter, null, Modifier.size(24.dp))
+                    },
                     label = { Text(item.name) })
             }
         }
     }) { insets ->
-        val enabled = !job.busy && !vm.busy
         Box(Modifier.padding(insets).consumeWindowInsets(insets).fillMaxSize().imePadding(),
             contentAlignment = Alignment.TopCenter) {
             states.SaveableStateProvider(tab.name) {
                 Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().verticalScroll(rememberScrollState())
                     .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 92.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (landscape) StatusHeader(vm)
                     if (!enabled) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                         Text(if (vm.busy) vm.progress else job.log.lastOrNull().orEmpty())
@@ -92,6 +108,24 @@ fun ErisApp(vm: ErisAppViewModel) {
 }
 
 @Composable
+private fun StorageWarning(vm: ErisAppViewModel, gameMode: StorageMode, enabled: Boolean) {
+    Surface(color = MaterialTheme.colorScheme.errorContainer) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("Storage mismatch", style = MaterialTheme.typography.titleSmall)
+                Text("Game uses ${gameMode.label}. Eris writes to ${vm.mode.label}.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            FilledTonalButton(enabled = enabled, onClick = {
+                vm.setInternal(gameMode == StorageMode.INTERNAL_PROVIDER)
+                vm.message = "Using ${gameMode.label}. Check access in Advanced and reinstall the pack if needed."
+            }) { Text("Match game") }
+        }
+    }
+}
+
+@Composable
 private fun StatusHeader(vm: ErisAppViewModel) {
     val installed = vm.installed
     val pack = if (!vm.hasStorage) "Unknown" else installed?.version ?: "Not installed"
@@ -107,8 +141,7 @@ private fun StatusHeader(vm: ErisAppViewModel) {
         null -> "Checking key"
     }
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(
-            WindowInsetsSides.Top + WindowInsetsSides.Horizontal)).padding(horizontal = 16.dp, vertical = 8.dp),
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.app_name), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
@@ -119,7 +152,7 @@ private fun StatusHeader(vm: ErisAppViewModel) {
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 listOf(signature, if (vm.runtime) "liberis.so" else "Runtime needed",
-                    if (vm.hasStorage) "Storage OK" else "No access",
+                    if (vm.hasStorage) "${vm.mode.label} access" else "No access",
                     if (BuildConfig.INCLUDE_SENBEI) "Senbei · On-device" else "AGPL-free").forEach { status ->
                     Surface(shape = CircleShape, color = if (status == "Key conflict")
                         MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer) {
@@ -154,8 +187,9 @@ fun Toggle(label: String, value: Boolean, enabled: Boolean, action: (Boolean) ->
 fun StorageToggle(vm: ErisAppViewModel, enabled: Boolean) {
     val internal = vm.mode == StorageMode.INTERNAL_PROVIDER
     Toggle("Internal Storage Mode", internal, enabled, vm::setInternal)
-    Text(if (internal) "Patch and install with this option on, then grant the Eris folder in Advanced. Uninstalling clears internal files."
-        else "Use Android/media. Changing modes requires repatching and a separate pack install.",
+    Text("Eris will use ${vm.mode.label} for packs and the next patch. Repatch and reinstall to change the game’s mode. Existing packs stay where they are.",
+        style = MaterialTheme.typography.bodySmall)
+    if (internal) Text("Grant the Eris folder in Advanced after installing. Uninstalling the game clears internal files.",
         style = MaterialTheme.typography.bodySmall)
 }
 

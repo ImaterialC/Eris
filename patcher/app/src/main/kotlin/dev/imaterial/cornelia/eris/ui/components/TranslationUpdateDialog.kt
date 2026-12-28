@@ -28,6 +28,10 @@ fun TranslationUpdateDialog(vm: ErisAppViewModel, pack: PackManifest, enabled: B
     AlertDialog(onDismissRequest = ::close, title = { Text("Translation update") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(pack.name, style = MaterialTheme.typography.titleMedium)
+            vm.mismatchedMode?.let {
+                Text("This pack will go to ${vm.mode.label}. Priconne JP uses ${it.label}. Cancel and match the game, or repatch to use this folder.",
+                    color = MaterialTheme.colorScheme.error)
+            }
             val from = vm.installed?.let { "${it.packId} ${it.version}" } ?: if (vm.hasStorage) "Not installed" else "Unknown"
             Text("$from → ${pack.id} ${pack.version}", color = MaterialTheme.colorScheme.primary)
             Text("${pack.languageName ?: pack.language} · ${pack.author}")

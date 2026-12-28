@@ -25,6 +25,8 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     val introAtLaunch = prefs.showSplashIntro
     var initialRefreshDone by mutableStateOf(false)
         private set
+    var orientation by mutableStateOf(prefs.orientation)
+        private set
     var themeMode by mutableStateOf(prefs.themeMode)
         private set
     var dynamic by mutableStateOf(prefs.useDynamicColor)
@@ -49,6 +51,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
         private set
 
     fun aboutSeen() { prefs.seenAboutLanding = true }
+    fun chooseOrientation(value: AppOrientation) { orientation = value; prefs.orientation = value }
     fun chooseTheme(value: ThemeMode) { themeMode = value; prefs.themeMode = value }
     fun toggleDynamic(value: Boolean) { dynamic = value; prefs.useDynamicColor = value }
     fun toggleIntro(value: Boolean) { showIntro = value; prefs.showSplashIntro = value }
@@ -61,6 +64,9 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     var libraryPicker = ""
     var mode by mutableStateOf(prefs.mode)
         private set
+    internal var game by mutableStateOf<InstalledGame?>(null)
+        private set
+    val mismatchedMode: StorageMode? get() = game?.mode?.takeIf { it != mode }
     var delivery by mutableStateOf(prefs.delivery)
         private set
     var textures by mutableStateOf(prefs.textures)
@@ -115,6 +121,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     fun refresh() {
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
+            game = withContext(Dispatchers.IO) { InstalledGame.inspect(app.packageManager) }
             canInstall = Build.VERSION.SDK_INT < 26 || app.packageManager.canRequestPackageInstalls()
             shizuku = ShizukuInstaller.status()
             senbei = withContext(Dispatchers.IO) { SenbeiJniUnpacker.isAvailable }
@@ -287,7 +294,9 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
         val result = withContext(Dispatchers.IO) {
             storage.install(repo, token, local) { text -> viewModelScope.launch { progress = text } }
         }
-        message = "Installed ${result.packId} · ${result.version}. Restart Priconne to load it."
+        val next = mismatchedMode?.let { "Priconne JP uses ${it.label}. Repatch to use this pack." }
+            ?: "Restart Priconne to load it."
+        message = "Installed ${result.packId} · ${result.version} in ${mode.label}. $next"
     }
 
     fun importKey(uri: Uri, password: String, alias: String, keyPass: String) = work("Importing signer") {

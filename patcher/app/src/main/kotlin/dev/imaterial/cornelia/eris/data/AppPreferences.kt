@@ -7,8 +7,11 @@ import kotlinx.serialization.json.Json
 import java.io.File
 
 enum class ThemeMode { DARK, LIGHT, SYSTEM }
+enum class AppOrientation { PORTRAIT, AUTO }
 enum class StartTab { HOME, ABOUT }
-enum class StorageMode { ANDROID_MEDIA, INTERNAL_PROVIDER }
+enum class StorageMode(val label: String) {
+    ANDROID_MEDIA("Android/media"), INTERNAL_PROVIDER("Internal storage")
+}
 enum class Delivery(val label: String) {
     SESSION("Android installer"), SHIZUKU("Shizuku"), SAVE("Save to file"), SHARE("Share")
 }
@@ -17,6 +20,9 @@ class AppPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("eris", Context.MODE_PRIVATE)
     private val repos = AtomicFile(File(context.filesDir, "pack_repos.json"))
 
+    var orientation: AppOrientation
+        get() = if (prefs.getBoolean("autoOrientation", false)) AppOrientation.AUTO else AppOrientation.PORTRAIT
+        set(value) { prefs.edit().putBoolean("autoOrientation", value == AppOrientation.AUTO).apply() }
     var themeMode: ThemeMode
         get() = ThemeMode.valueOf(prefs.getString("theme", null) ?: ThemeMode.DARK.name)
         set(value) { prefs.edit().putString("theme", value.name).apply() }
