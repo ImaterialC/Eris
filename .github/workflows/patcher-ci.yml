@@ -432,9 +432,9 @@ jobs:
         with:
           name: liberis-arm64-v8a
           path: /tmp/eris-runtime
-      - name: Assemble without JNI
+      - name: Assemble and run app unit tests without JNI
         run: |
-          gradle -p patcher :app:assembleDebug \
+          gradle -p patcher :app:assembleDebug :app:testDebugUnitTest \
             -PerisIncludeSenbei=false \
             -PerisRuntimeLibPath=/tmp/eris-runtime/liberis-arm64-v8a.so --stacktrace
       - name: Verify alignment, ELF, bridge DEX and Senbei absence

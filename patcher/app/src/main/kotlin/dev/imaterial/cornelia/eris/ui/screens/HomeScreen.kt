@@ -60,6 +60,7 @@ internal fun ConfigNotice(vm: ErisAppViewModel, enabled: Boolean) {
     val error = vm.configError
     if (error == null) {
         Text(when {
+            vm.mismatchedMode != null -> "Settings here apply to ${vm.mode.label}. Match the game or repatch to use them."
             !vm.hasStorage -> "Grant storage access to edit config.json."
             vm.config == null -> "Reading config.json…"
             else -> "Changes save automatically. Restart the game to apply them."

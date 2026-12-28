@@ -17,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import dev.imaterial.cornelia.eris.data.AppOrientation
 import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
 import dev.imaterial.cornelia.eris.data.StartTab
 import dev.imaterial.cornelia.eris.data.ThemeMode
@@ -46,7 +47,7 @@ fun AdvancedScreen(vm: ErisAppViewModel, enabled: Boolean) {
         }
     }
     CollapsibleGradientCard("Show eris.log", initiallyExpanded = false) {
-        Console(vm.log.ifBlank { "No runtime log available" })
+        Console(vm.log.ifBlank { "No runtime log available in ${vm.mode.label}" })
         Row {
             TextButton(onClick = vm::refresh, enabled = enabled) { Text("Refresh") }
             TextButton(enabled = vm.log.isNotEmpty(), onClick = {
@@ -56,6 +57,7 @@ fun AdvancedScreen(vm: ErisAppViewModel, enabled: Boolean) {
         }
     }
     CollapsibleGradientCard("Translation storage") {
+        Text("Default storage · Android/media", style = MaterialTheme.typography.titleSmall)
         StorageToggle(vm, enabled)
         Text(if (vm.hasStorage) "Access granted" else "Access needed")
         if (vm.mode == StorageMode.INTERNAL_PROVIDER) {
@@ -89,6 +91,9 @@ fun AdvancedScreen(vm: ErisAppViewModel, enabled: Boolean) {
     }
     SignerPanel(vm, enabled)
     CollapsibleGradientCard("Appearance & app") {
+        Text("Orientation")
+        Choices(AppOrientation.entries, vm.orientation, select = vm::chooseOrientation)
+        Text("Auto follows your device’s rotation settings.", style = MaterialTheme.typography.bodySmall)
         Text("Theme")
         Choices(ThemeMode.entries, vm.themeMode, select = vm::chooseTheme)
         Toggle("Material You dynamic color", vm.dynamic, Build.VERSION.SDK_INT >= 31, vm::toggleDynamic)

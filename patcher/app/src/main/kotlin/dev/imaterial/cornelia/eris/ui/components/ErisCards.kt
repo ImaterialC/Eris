@@ -1,5 +1,6 @@
 package dev.imaterial.cornelia.eris.ui.components
 
+import android.content.res.Configuration
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -11,9 +12,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -24,7 +28,6 @@ import androidx.compose.ui.unit.dp
 import dev.imaterial.cornelia.eris.BuildConfig
 import dev.imaterial.cornelia.eris.R
 import dev.imaterial.cornelia.eris.installer.GAME
-import dev.imaterial.cornelia.eris.installer.SignaturePreflightCheck
 import dev.imaterial.cornelia.eris.ui.ErisAppViewModel
 
 private val astral = Brush.horizontalGradient(listOf(Color(0xFF7C3AED), Color(0xFFA855F7), Color(0xFFC084FC)))
@@ -72,33 +75,35 @@ fun GradientPillButton(label: String, modifier: Modifier = Modifier, enabled: Bo
 @Composable
 fun LaunchGameFab(vm: ErisAppViewModel) {
     val context = LocalContext.current
-    val missing = vm.signature == SignaturePreflightCheck.NotInstalled
-    FloatingActionButton(
+    val icon = vm.game?.icon
+    ExtendedFloatingActionButton(
+        text = { Text("Launch") },
+        icon = {
+            if (icon != null) {
+                Image(icon.asImageBitmap(), null, Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)))
+            } else {
+                Icon(painterResource(R.drawable.play), null, Modifier.size(24.dp))
+            }
+        },
         onClick = {
             vm.attempt {
-                val intent = if (missing) null else context.packageManager.getLaunchIntentForPackage(GAME)
+                val intent = context.packageManager.getLaunchIntentForPackage(GAME)
                 if (intent == null) vm.message = "Install Priconne JP to launch the game."
                 else context.startActivity(intent)
             }
         },
-        modifier = Modifier.alpha(if (missing) 0.5f else 1f).semantics {
-            contentDescription = "Launch Priconne JP"
-            if (missing) disabled()
-        },
-        shape = CircleShape, containerColor = MaterialTheme.colorScheme.primaryContainer
-    ) {
-        Box(Modifier.size(56.dp).background(action), contentAlignment = Alignment.Center) {
-            Text("›", color = Color.White, style = MaterialTheme.typography.headlineLarge)
-        }
-    }
+        modifier = Modifier.semantics { contentDescription = "Launch Priconne JP" },
+        shape = CircleShape, containerColor = Color(0xFF7036CB), contentColor = Color.White
+    )
 }
 
 @Composable
 fun SplashOverlay(skip: () -> Unit) {
     BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFF120E1D))
         .clickable(onClickLabel = "Skip introduction", onClick = skip)) {
+        val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
         Image(painterResource(R.drawable.splash_eris), null, Modifier.fillMaxSize(),
-            contentScale = if (maxWidth > maxHeight * 0.65f) ContentScale.Fit else ContentScale.Crop,
+            contentScale = if (landscape || maxWidth <= maxHeight * 0.65f) ContentScale.Crop else ContentScale.Fit,
             alignment = Alignment.TopCenter)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
             0f to Color.Transparent, 0.5f to Color(0x224C2A78), 1f to Color(0xFF120E1D))))
