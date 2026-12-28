@@ -34,6 +34,37 @@ int main() {
     assert(roundTrip.dump_missing_strings == true);
     assert(roundTrip.log_level == "debug");
 
+    assert(roundTrip.story_valid && !roundTrip.story.enabled);
+    assert(config::ParseJson(R"({
+        "future": 12345678901234567890123456789,
+        "modules": {"other":{"opaque":[null,"preserved"]},
+            "mod_story_instant_auto":{"enabled":true,"instant_text_reveal":false,
+                "auto_ms_per_char":60,"option":"untouched"}}
+    })",cfg));
+    assert(cfg.story_valid && cfg.story.enabled && !cfg.story.instant_text_reveal);
+    assert(cfg.story.auto_ms_per_char == 60 && cfg.story.auto_min_wait_ms == 1000);
+    cfg.story.auto_base_wait_ms = 0;
+    auto merged = config::SerializeJson(cfg);
+    for (auto value : {"12345678901234567890123456789","other","preserved","untouched"})
+        assert(merged.find(value) != std::string::npos);
+    assert(config::ParseJson(merged,roundTrip) && roundTrip.story_valid);
+    assert(roundTrip.story.enabled && roundTrip.story.auto_base_wait_ms == 0);
+    assert(config::ParseJson("{}",cfg) && cfg.story_valid && !cfg.story.enabled);
+
+    for (auto invalid : {R"("enabled":1)", R"("enabled":true,"enabled":false)",
+                         R"("auto_ms_per_char":0)", R"("auto_base_wait_ms":-1)",
+                         R"("auto_min_wait_ms":0)", R"("auto_voice_timeout_ms":0)",
+                         R"("auto_max_wait_ms":1000,"auto_min_wait_ms":1001)",
+                         R"("auto_voice_timeout_ms":18446744073709551617)",
+                         R"("auto_post_voice_pad_ms":5001)", R"("auto_ms_per_char":40.5)"}) {
+        auto json = std::string(R"({"fps_unlock":false,"modules":{"mod_story_instant_auto":{)") +
+                    invalid + R"(,"opaque":"keep"}}})";
+        assert(config::ParseJson(json,cfg) && !cfg.story_valid && !cfg.story.enabled && !cfg.fps_unlock);
+        auto saved = config::SerializeJson(cfg);
+        assert(saved.find("keep") != std::string::npos);
+        assert(config::ParseJson(saved,roundTrip) && !roundTrip.story_valid);
+    }
+
     // 2. Pack manifest parsing & semver compatibility gate.
     data::PackManifest manifest;
     const std::string packJson = R"({

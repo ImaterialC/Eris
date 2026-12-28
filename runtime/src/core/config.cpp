@@ -1,3 +1,4 @@
+#include "platform/services.h"
 #include "core/config.h"
 
 #include "core/logger.h"
@@ -20,18 +21,6 @@ namespace {
 constexpr int32_t kMinFps = 30;
 constexpr int32_t kMaxFps = 60;
 
-constexpr const char* kMediaPaths[] = {
-    "/sdcard/Android/media/jp.co.cygames.princessconnectredive/Eris",
-    "/storage/emulated/0/Android/media/jp.co.cygames.princessconnectredive/Eris",
-};
-
-constexpr const char* kFallbackPaths[] = {
-    "/sdcard/Android/data/jp.co.cygames.princessconnectredive/files/Eris",
-    "/storage/emulated/0/Android/data/jp.co.cygames.princessconnectredive/files/Eris",
-    "/data/data/jp.co.cygames.princessconnectredive/files/Eris",
-    "/data/user/0/jp.co.cygames.princessconnectredive/files/Eris",
-};
-
 std::mutex g_mutex;
 RuntimeConfig g_current;
 std::string g_preferredPrimary;
@@ -50,6 +39,69 @@ bool EnsureDirectory(const std::string& path) {
     std::error_code ec;
     std::filesystem::create_directories(path, ec);
     return IsDirectory(path);
+}
+
+constexpr auto readFlags = YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS;
+
+// Refuse ambiguous owned fields without discarding unrelated modules.
+bool Unique(yyjson_val* obj, const char* name) {
+    size_t i, count;
+    yyjson_val *key, *value;
+    bool seen = false;
+    yyjson_obj_foreach(obj, i, count, key, value) {
+        if (yyjson_equals_str(key, name)) {
+            if (seen) return false;
+            seen = true;
+        }
+    }
+    return true;
+}
+
+bool ReadStory(yyjson_val* root, modules::StoryConfig& out) {
+    out = {};
+    auto block = yyjson_obj_get(root, "modules");
+    if (!block) return true;
+    if (!yyjson_is_obj(block) || !Unique(root, "modules")) return false;
+    auto obj = yyjson_obj_get(block, modules::StoryId);
+    if (!obj) return true;
+    if (!yyjson_is_obj(obj) || !Unique(block, modules::StoryId)) return false;
+
+    modules::StoryConfig cfg;
+    auto flag = [&](const char* key, bool& field) {
+        auto v = yyjson_obj_get(obj, key);
+        if (!v) return true;
+        if (!yyjson_is_bool(v) || !Unique(obj, key)) return false;
+        field = yyjson_get_bool(v);
+        return true;
+    };
+    if (!flag("enabled", cfg.enabled) || !flag("instant_text_reveal", cfg.instant_text_reveal))
+        return false;
+    for (auto t : modules::Timings) {
+        auto v = yyjson_obj_get(obj, t.key);
+        if (!v) continue;
+        if (!yyjson_is_uint(v) || yyjson_get_uint(v) > static_cast<uint64_t>(t.max) ||
+            !Unique(obj, t.key)) return false;
+        cfg.*t.field = static_cast<int>(yyjson_get_uint(v));
+    }
+    if (!modules::Valid(cfg)) return false;
+    out = cfg;
+    return true;
+}
+
+bool WriteStory(yyjson_mut_doc* doc, yyjson_mut_val* root, const modules::StoryConfig& cfg) {
+    auto object = [&](yyjson_mut_val* parent, const char* key) {
+        auto existing = yyjson_mut_obj_get(parent, key);
+        return existing ? existing : yyjson_mut_obj_add_obj(doc, parent, key);
+    };
+    auto obj = object(object(root, "modules"), modules::StoryId);
+    auto set = [&](const char* name, yyjson_mut_val* val) {
+        return val && yyjson_mut_obj_put(obj, yyjson_mut_str(doc, name), val);
+    };
+    if (!set("enabled", yyjson_mut_bool(doc, cfg.enabled)) ||
+        !set("instant_text_reveal", yyjson_mut_bool(doc, cfg.instant_text_reveal))) return false;
+    for (auto t : modules::Timings)
+        if (!set(t.key, yyjson_mut_int(doc, cfg.*t.field))) return false;
+    return true;
 }
 
 void ReadBool(yyjson_val* root, const char* key, bool& target) {
@@ -129,39 +181,7 @@ std::string ResolveModDirectory() {
         return g_resolvedModDir;
     }
 
-    // 2. Existing Android/media directory (non-root user-accessible).
-    for (const char* p : kMediaPaths) {
-        if (IsDirectory(p)) {
-            g_resolvedModDir = p;
-            return g_resolvedModDir;
-        }
-    }
-
-    // 3. Try creating Android/media directory.
-    for (const char* p : kMediaPaths) {
-        if (EnsureDirectory(p)) {
-            g_resolvedModDir = p;
-            return g_resolvedModDir;
-        }
-    }
-
-    // 4. Existing Android/data or internal /data/data fallback directories.
-    for (const char* p : kFallbackPaths) {
-        if (IsDirectory(p)) {
-            g_resolvedModDir = p;
-            return g_resolvedModDir;
-        }
-    }
-
-    // 5. Final fallback: create internal app files/Eris directory.
-    for (const char* p : kFallbackPaths) {
-        if (EnsureDirectory(p)) {
-            g_resolvedModDir = p;
-            return g_resolvedModDir;
-        }
-    }
-
-    g_resolvedModDir = kFallbackPaths[2];
+    g_resolvedModDir = platform::DefaultDirectory();
     return g_resolvedModDir;
 }
 
@@ -190,7 +210,7 @@ bool ParseJson(const std::string& jsonText, RuntimeConfig& outCfg, std::string* 
     yyjson_doc* doc = yyjson_read_opts(
         const_cast<char*>(jsonText.data()),
         jsonText.size(),
-        YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS,
+        readFlags | YYJSON_READ_BIGNUM_AS_RAW,
         nullptr,
         &err);
     if (!doc) {
@@ -210,6 +230,9 @@ bool ParseJson(const std::string& jsonText, RuntimeConfig& outCfg, std::string* 
     }
 
     RuntimeConfig cfg = outCfg;
+    cfg.original_json = std::make_shared<const std::string>(jsonText);
+    cfg.story_valid = ReadStory(root, cfg.story);
+    if (!cfg.story_valid) log::Warn("[Config] Invalid %s, disabled and preserved.", modules::StoryId);
     ReadBool(root, "fps_unlock", cfg.fps_unlock);
     ReadInt(root, "target_fps", cfg.target_fps);
     cfg.target_fps = std::clamp(cfg.target_fps, kMinFps, kMaxFps);
@@ -234,32 +257,46 @@ bool ParseJson(const std::string& jsonText, RuntimeConfig& outCfg, std::string* 
 }
 
 std::string SerializeJson(const RuntimeConfig& cfg) {
-    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
-    if (!doc) return "{}";
-
-    yyjson_mut_val* root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
+    // Raw numbers preserve precision even for unknown future fields.
+    const auto& original = cfg.original_json;
+    auto input = yyjson_read(original ? original->data() : "{}", original ? original->size() : 2,
+                             readFlags | YYJSON_READ_NUMBER_AS_RAW);
+    if (!input) return {};
+    auto doc = yyjson_doc_mut_copy(input, nullptr);
+    yyjson_doc_free(input);
+    if (!doc) return {};
+    auto root = yyjson_mut_doc_get_root(doc);
+    if (cfg.story_valid && !WriteStory(doc, root, cfg.story)) {
+        yyjson_mut_doc_free(doc);
+        return {};
+    }
 
     const int32_t clampedFps = std::clamp(cfg.target_fps, kMinFps, kMaxFps);
     const std::string normLevel = NormalizeLogLevel(cfg.log_level);
 
-    yyjson_mut_obj_add_bool(doc, root, "fps_unlock", cfg.fps_unlock);
-    yyjson_mut_obj_add_int(doc, root, "target_fps", clampedFps);
-    yyjson_mut_obj_add_bool(doc, root, "enable_master_translation", cfg.enable_master_translation);
-    yyjson_mut_obj_add_bool(doc, root, "enable_ui_translation", cfg.enable_ui_translation);
-    yyjson_mut_obj_add_bool(doc, root, "enable_story_translation", cfg.enable_story_translation);
-    yyjson_mut_obj_add_bool(doc, root, "enable_story_bundle_swap", cfg.enable_story_bundle_swap);
-    yyjson_mut_obj_add_bool(doc, root, "enable_texture_replacement", cfg.enable_texture_replacement);
-    yyjson_mut_obj_add_bool(doc, root, "enable_custom_font", cfg.enable_custom_font);
-    yyjson_mut_obj_add_bool(doc, root, "enable_text_settings", cfg.enable_text_settings);
-    yyjson_mut_obj_add_bool(doc, root, "enable_bundle_redirection", cfg.enable_bundle_redirection);
-    yyjson_mut_obj_add_bool(doc, root, "dump_missing_strings", cfg.dump_missing_strings);
-    yyjson_mut_obj_add_bool(doc, root, "allow_legacy_font_bundles", cfg.allow_legacy_font_bundles);
-    yyjson_mut_obj_add_strn(doc, root, "log_level", normLevel.data(), normLevel.size());
+    auto set = [&](const char* key, yyjson_mut_val* value) {
+        return value && yyjson_mut_obj_put(root, yyjson_mut_str(doc, key), value);
+    };
+    if (!set("fps_unlock", yyjson_mut_bool(doc, cfg.fps_unlock)) ||
+        !set("target_fps", yyjson_mut_int(doc, clampedFps)) ||
+        !set("enable_master_translation", yyjson_mut_bool(doc, cfg.enable_master_translation)) ||
+        !set("enable_ui_translation", yyjson_mut_bool(doc, cfg.enable_ui_translation)) ||
+        !set("enable_story_translation", yyjson_mut_bool(doc, cfg.enable_story_translation)) ||
+        !set("enable_story_bundle_swap", yyjson_mut_bool(doc, cfg.enable_story_bundle_swap)) ||
+        !set("enable_texture_replacement", yyjson_mut_bool(doc, cfg.enable_texture_replacement)) ||
+        !set("enable_custom_font", yyjson_mut_bool(doc, cfg.enable_custom_font)) ||
+        !set("enable_text_settings", yyjson_mut_bool(doc, cfg.enable_text_settings)) ||
+        !set("enable_bundle_redirection", yyjson_mut_bool(doc, cfg.enable_bundle_redirection)) ||
+        !set("dump_missing_strings", yyjson_mut_bool(doc, cfg.dump_missing_strings)) ||
+        !set("allow_legacy_font_bundles", yyjson_mut_bool(doc, cfg.allow_legacy_font_bundles)) ||
+        !set("log_level", yyjson_mut_strn(doc, normLevel.data(), normLevel.size()))) {
+        yyjson_mut_doc_free(doc);
+        return {};
+    }
 
     size_t len = 0;
     char* json = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY_TWO_SPACES | YYJSON_WRITE_NEWLINE_AT_END, &len);
-    std::string out = json ? std::string(json, len) : "{}";
+    std::string out = json ? std::string(json, len) : "";
     if (json) std::free(json);
     yyjson_mut_doc_free(doc);
     return out;
@@ -269,7 +306,8 @@ bool Load() {
     std::string path = GetModDirectory() + "/config.json";
     std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) {
-        Save();
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) && !ec) Save();
         return false;
     }
 
@@ -304,6 +342,7 @@ bool Save() {
         text = SerializeJson(g_current);
     }
 
+    if (text.empty()) return false;
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     if (!file.is_open()) {
         log::Warn("[Config] Failed to write '%s'.", path.c_str());

@@ -31,6 +31,18 @@ set_target_properties(yyjson PROPERTIES
 # eris_core: pure C++17 runtime core (builds on both host and Android NDK)
 # ---------------------------------------------------------------------------
 add_library(eris_core STATIC
+    src/il2cpp/il2cpp_api.cpp
+    src/il2cpp/metadata_resolver.cpp
+    src/unity/font_manager.cpp
+    src/unity/texture_manager.cpp
+    src/hooks/db_hook.cpp
+    src/hooks/ui_hook.cpp
+    src/hooks/story_hook.cpp
+    src/hooks/texture_hook.cpp
+    src/hooks/bundle_hook.cpp
+    src/hooks/graphics_hook.cpp
+    src/modules/registry.cpp
+    src/modules/mod_story_instant_auto.cpp
     src/core/logger.cpp
     src/core/config.cpp
     src/core/utf.cpp
@@ -159,18 +171,10 @@ if(ANDROID)
     endif()
 
     add_library(eris SHARED
-        src/android/entry.cpp
-        src/il2cpp/il2cpp_api.cpp
-        src/il2cpp/metadata_resolver.cpp
-        src/hook/hook_engine_dobby.cpp
-        src/unity/font_manager.cpp
-        src/unity/texture_manager.cpp
-        src/hooks/db_hook.cpp
-        src/hooks/ui_hook.cpp
-        src/hooks/story_hook.cpp
-        src/hooks/texture_hook.cpp
-        src/hooks/bundle_hook.cpp
-        src/hooks/graphics_hook.cpp
+        src/platform/android/entry.cpp
+        src/platform/android/hook_engine_dobby.cpp
+        src/platform/android/services.cpp
+        src/platform/android/symbols.cpp
     )
 
     target_include_directories(eris PRIVATE
@@ -231,6 +235,9 @@ endif()
 # ---------------------------------------------------------------------------
 if(ERIS_BUILD_TESTS)
     enable_testing()
+    if(NOT ANDROID)
+        target_sources(eris_core PRIVATE tests/host_services.cpp)
+    endif()
     find_package(Threads REQUIRED)
 
     function(eris_add_test test_name test_src)
@@ -240,6 +247,7 @@ if(ERIS_BUILD_TESTS)
         add_test(NAME ${test_name} COMMAND ${test_name})
     endfunction()
 
+    eris_add_test(test_story_modules tests/test_story_modules.cpp)
     eris_add_test(test_utf_and_text tests/test_utf_and_text.cpp)
     eris_add_test(test_config_and_manifest tests/test_config_and_manifest.cpp)
     eris_add_test(test_translation_store tests/test_translation_store.cpp)

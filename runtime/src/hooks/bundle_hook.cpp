@@ -238,8 +238,8 @@ void* Parse(void* self, Il2CppArray* bytes, Method m) {
     std::string digest;
     if (bytes && !bytes->bounds && bytes->max_length && bytes->max_length <= 32*1024*1024)
         digest = data::Sha256({static_cast<const char*>(metadata::ArrayData(bytes)),bytes->max_length});
-    if (activeLoad) activeLoad->Parsed(digest);
     auto list = parse(self,bytes,m);
+    if (activeLoad) activeLoad->Parsed(list ? digest : std::string{});
     log::Info("[330] parsed list=%p script=%s",list,digest.c_str());
     std::lock_guard lock(mutex);
     Remember(parsed,list,digest);
@@ -409,8 +409,14 @@ void StoryLoad::Finish(void* list) {
     std::lock_guard lock(mutex);
     auto known = ScriptFor(list);
     if (immediate) {
-        if (parent && !parent->immediate && parent->owner == owner && parent->id == id &&
-            !children && parses == 1 && known && *known == digest)
+        // Tutorial loads can return a copy at BOTH manager boundaries.
+        if (children || parses != 1 || digest.empty() || (known && *known != digest)) return;
+        if (!known) {
+            Remember(parsed,list,digest);
+            if (!ScriptFor(list)) return;
+            log::Info("[330] inherited immediate script id=%d manager=%p list=%p",id,owner,list);
+        }
+        if (parent && !parent->immediate && parent->owner == owner && parent->id == id)
             parent->digest = digest;
         return;
     }
