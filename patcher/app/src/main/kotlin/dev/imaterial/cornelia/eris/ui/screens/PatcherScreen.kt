@@ -18,7 +18,7 @@ import dev.imaterial.cornelia.eris.ui.*
 import dev.imaterial.cornelia.eris.ui.components.*
 
 @Composable
-fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Boolean, settings: () -> Unit) {
+internal fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Boolean, links: SectionLinks, settings: () -> Unit) {
     val context = LocalContext.current
     val inputs = rememberLauncherForActivityResult(OpenMultipleDocuments(), vm::inspect)
     val library = rememberLauncherForActivityResult(OpenDocument()) { uri ->
@@ -34,7 +34,7 @@ fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Boolean, se
             Text("Continue Android installation")
         }
     }
-    CollapsibleGradientCard("Game files") {
+    CollapsibleGradientCard("Game files", reveal = links.reveal(Section.GAME)) {
         Text("Choose a merged APK, all APK splits together, or one XAPK. Use files from a trusted source.")
         OutlinedButton(onClick = { inputs.launch(arrayOf("*/*")) }, enabled = enabled) { Text("Choose files") }
         job.splits.forEach { apk ->

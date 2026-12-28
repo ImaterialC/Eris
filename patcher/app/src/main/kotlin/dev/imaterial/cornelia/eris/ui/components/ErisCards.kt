@@ -4,6 +4,10 @@ import android.content.res.Configuration
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -37,10 +41,19 @@ private val action = Brush.horizontalGradient(listOf(Color(0xFF6530D4), Color(0x
 fun CollapsibleGradientCard(
     title: String,
     initiallyExpanded: Boolean = true,
+    reveal: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
-    Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
+    val requester = remember { BringIntoViewRequester() }
+    val previewHeight = with(LocalDensity.current) { 200.dp.toPx() }
+    if (reveal != null) LaunchedEffect(Unit) {
+        expanded = true
+        withFrameNanos { }
+        requester.bringIntoView(Rect(0f, 0f, 1f, previewHeight))
+        reveal()
+    }
+    Card(Modifier.fillMaxWidth().bringIntoViewRequester(requester), shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
         Row(Modifier.fillMaxWidth().background(astral)
             .semantics { heading(); stateDescription = if (expanded) "Expanded" else "Collapsed" }

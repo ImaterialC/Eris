@@ -2,7 +2,7 @@ package dev.imaterial.cornelia.eris.data
 
 import kotlinx.serialization.json.*
 
-/** A single field is committed at a time. Unedited values retain their original JSON types. */
+/** Unedited values retain their original JSON types. */
 object RuntimeConfigStore {
     const val STORY = "mod_story_instant_auto"
     const val MIN = "auto_min_wait_ms"
@@ -38,6 +38,78 @@ object RuntimeConfigStore {
         put("log_level", "info")
         putJsonObject("modules") { put(STORY, storyDefaults) }
     }
+
+    enum class Category(val title: String, vararg fields: String) {
+        BASIC("Basic settings", "enable_ui_translation", "enable_master_translation", "enable_story_translation",
+            "enable_texture_replacement", "enable_custom_font", "enable_text_settings"),
+        GRAPHICS("Graphics", "fps_unlock", "target_fps"),
+        DEBUG("Debug & runtime", "enable_story_bundle_swap", "enable_bundle_redirection",
+            "dump_missing_strings", "allow_legacy_font_bundles", "log_level");
+
+        val keys = fields.toSet()
+    }
+
+    val storyRequirements = mapOf(
+        "enable_story_translation" to "Story translation",
+        "enable_bundle_redirection" to "Bundle redirection"
+    )
+
+    fun enableStoryRequirements(text: String?): JsonObject {
+        val root = parse(text)
+        val missing = storyRequirements.keys.filterNot { flag(root, it) }
+        return JsonObject(root + missing.associateWith { JsonPrimitive(true) })
+    }
+
+    private fun categoryDefaults(keys: Collection<String>): Map<String, JsonElement> {
+        require(keys.isNotEmpty() && "modules" !in keys && defaults.keys.containsAll(keys))
+        return keys.associateWith { defaults.getValue(it) }
+    }
+
+    private fun moduleDefaults(moduleId: String) =
+        defaults.getValue("modules").jsonObject.getValue(moduleId).jsonObject
+
+    private fun JsonObject.fields(moduleId: String?): Map<String, JsonElement> =
+        if (moduleId == null) this else get("modules")?.jsonObject?.get(moduleId)?.jsonObject.orEmpty()
+
+    private fun JsonObject.replaceFields(moduleId: String?, fields: Map<String, JsonElement>): JsonObject {
+        if (moduleId == null) return JsonObject(fields)
+        val modules = get("modules")?.jsonObject.orEmpty() + (moduleId to JsonObject(fields))
+        return JsonObject(this + ("modules" to JsonObject(modules)))
+    }
+
+    fun isCategoryCustomized(root: JsonObject, keys: Collection<String>) =
+        categoryDefaults(keys).any { (key, default) -> key in root && root[key] != default }
+
+    fun isModuleCustomized(root: JsonObject, moduleId: String): Boolean {
+        val current = root.fields(moduleId)
+        return moduleDefaults(moduleId).any { (key, default) -> key in current && current[key] != default }
+    }
+
+    class Reset internal constructor(
+        val previousJson: JsonObject,
+        private val owned: Map<String, JsonElement>,
+        private val moduleId: String? = null
+    ) {
+        private val prior = previousJson.fields(moduleId).filterKeys { it in owned }
+        val updated = if (prior.any { (key, value) -> value != owned[key] })
+            previousJson.replaceFields(moduleId, previousJson.fields(moduleId) + owned)
+        else previousJson
+
+        // Rebase Undo on the latest document. Reject conflicting edits inside this scope.
+        fun undo(text: String?): JsonObject {
+            val latest = parse(requireNotNull(text) { "config.json is missing. Undo cancelled." })
+            if (updated == previousJson) return latest
+            val current = latest.fields(moduleId)
+            check(owned.all { (key, value) -> current[key] == value }) {
+                "These settings changed after reset. Undo cancelled."
+            }
+            return latest.replaceFields(moduleId, (current - owned.keys) + prior)
+        }
+    }
+
+    fun resetCategory(text: String?, keys: Collection<String>) = Reset(parse(text), categoryDefaults(keys))
+
+    fun resetModule(text: String?, moduleId: String) = Reset(parse(text), moduleDefaults(moduleId), moduleId)
 
     private val number = Regex("""-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?""")
 

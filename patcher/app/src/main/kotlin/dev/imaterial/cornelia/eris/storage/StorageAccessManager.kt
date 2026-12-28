@@ -13,6 +13,7 @@ import android.provider.OpenableColumns
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import android.util.JsonReader
 import androidx.documentfile.provider.DocumentFile
 import dev.imaterial.cornelia.eris.BuildConfig
 import dev.imaterial.cornelia.eris.core.apk.ZipSafeExtractor
@@ -22,9 +23,18 @@ import dev.imaterial.cornelia.eris.data.StorageMode
 import dev.imaterial.cornelia.eris.installer.GAME
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileNotFoundException
+import java.io.InputStream
 
 internal const val CONFIG = "config.json"
 internal const val CONFIG_CHANGED = "config.json changed on disk. Review the refreshed settings and try again."
+
+internal data class PackCapabilities(
+    val state: InstalledPackState,
+    val counts: PackCounts?,
+    val androidStoryBundles: Int?,
+    val requiredRuntime: String?
+)
 
 class StorageAccessManager(private val context: Context, private val prefs: AppPreferences) {
     private val resolver = context.contentResolver
@@ -87,13 +97,52 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         }
     }
 
-    fun installed(): InstalledPackState? {
+    // The provider exposes stable relative document IDs. Avoid enumerating thousands of bundles.
+    private fun packFile(path: String): InputStream? {
+        if (!internal) {
+            val file = File(media, "translations/$path")
+            return if (file.exists()) file.inputStream() else null
+        }
+        val uri = DocumentsContract.buildDocumentUriUsingTree(requireNotNull(prefs.tree), "$ROOT/translations/$path")
+        return try {
+            checkNotNull(resolver.openInputStream(uri))
+        } catch (_: FileNotFoundException) {
+            null
+        }
+    }
+
+    internal fun installed(): PackCapabilities? {
         if (!hasAccess()) return null
-        if (!internal) return PackInstaller.readInstalledState(File(media, "translations"))
-        val folder = root().findFile("translations") ?: return null
-        val uri = folder.findFile(PackInstaller.INSTALLED_STATE_NAME)?.uri ?: return null
-        return resolver.openInputStream(uri)?.bufferedReader()?.use {
+        val state = packFile(PackInstaller.INSTALLED_STATE_NAME)?.bufferedReader()?.use {
             PackManifestParser.json.decodeFromString<InstalledPackState>(it.readText())
+        } ?: return null
+        val manifest = runCatching {
+            val raw = packFile(PackInstaller.OUTER_MANIFEST_NAME)?.bufferedReader()?.use { it.readText() }
+            PackManifestParser.parseOuter(requireNotNull(raw)).also {
+                require(it.id == state.packId && it.version == state.version && it.tiers?.core?.sha256 == state.coreSha256)
+            }
+        }.getOrNull()
+        val stories = manifest?.let { runCatching { storyCount() }.getOrNull() }
+        return PackCapabilities(state, manifest?.counts, stories, manifest?.minRuntimeVersion)
+    }
+
+    // Lean packs omit the index. An unreadable or invalid index is unknown, never Full.
+    private fun storyCount(): Int {
+        val stream = packFile("story_bundles/android/scripts.json") ?: return 0
+        val name = Regex("""storydata_[0-9]+[.]unity3d""")
+        val digest = Regex("""[0-9a-fA-F]{64}""")
+        return JsonReader(stream.bufferedReader()).use { reader ->
+            val ids = mutableSetOf<Int>()
+            reader.beginObject()
+            while (reader.hasNext()) {
+                val file = reader.nextName()
+                require(name.matches(file) && digest.matches(reader.nextString()))
+                val id = file.substringAfter('_').substringBefore('.').toInt()
+                require(id > 0 && ids.add(id))
+            }
+            reader.endObject()
+            require(reader.peek() == android.util.JsonToken.END_DOCUMENT)
+            ids.size
         }
     }
 

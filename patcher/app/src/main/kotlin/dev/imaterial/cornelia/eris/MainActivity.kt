@@ -17,12 +17,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        applyOrientation(vm.orientation)
+        applyOrientation(vm.appearance.orientation)
         enableEdgeToEdge()
         setContent {
-            val orientation = vm.orientation
+            val orientation = vm.appearance.orientation
             LaunchedEffect(orientation) { applyOrientation(orientation) }
-            ErisTheme(vm.themeMode, vm.dynamic) { ErisApp(vm) }
+            ErisTheme(vm.appearance.themeMode, vm.appearance.dynamic) { ErisApp(vm) }
         }
     }
 

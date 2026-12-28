@@ -7,6 +7,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
@@ -17,31 +18,93 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlin.math.roundToInt
 
 @Composable
-fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, advanced: () -> Unit) {
+internal fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLinks) {
+    val health = vm.health
+    if (vm.initialRefreshDone && !health.ready) SetupReadiness(health, links)
+    FontRisk(vm, enabled)
     ConfigNotice(vm, enabled)
     val config = vm.config ?: Store.defaults
     val editable = enabled && vm.config != null && vm.hasStorage
-    CollapsibleGradientCard("Basic settings") {
-        if (!vm.hasStorage) TextButton(onClick = advanced) { Text("Set up storage in Advanced") }
+    CollapsibleGradientCard(Store.Category.BASIC.title) {
         ConfigFlag(vm, editable, "UI translation", "enable_ui_translation")
         ConfigFlag(vm, editable, "MasterDB translation", "enable_master_translation")
         ConfigFlag(vm, editable, "Story translation", "enable_story_translation")
+        if (health.swapRequested && !health.canSwap) {
+            DependencyNote("Story bundle swap is paused. Check its requirements in Advanced.",
+                "Review swap", enabled) { links.open(Section.DEBUG) }
+        }
         ConfigFlag(vm, editable, "Texture replacement", "enable_texture_replacement")
+        if (health.missingTextures) {
+            DependencyNote("Core only. Turn on Include textures and reinstall a pack with textures.",
+                "Go to Packs", enabled) { links.open(Section.PACKS) }
+        }
         ConfigFlag(vm, editable, "Custom font", "enable_custom_font")
+        if (health.missingFonts) {
+            DependencyNote("This pack has no fonts. Priconne uses its default font.",
+                "Go to Packs", enabled) { links.open(Section.PACKS) }
+        }
         ConfigFlag(vm, editable, "Text settings", "enable_text_settings")
+        CategoryReset(vm, enabled, Store.Category.BASIC)
     }
-    PacksScreen(vm, enabled, advanced)
+    PacksScreen(vm, enabled, links)
     CollapsibleGradientCard("Story & runtime modules", initiallyExpanded = false) {
-        Text("Story timing requires a Phase 4A-2 runtime. Earlier versions ignore these settings.",
-            style = MaterialTheme.typography.bodySmall)
         ConfigFlag(vm, editable, "Story Instant & Auto", "enabled")
-        ConfigFlag(vm, editable, "Instant text reveal", "instant_text_reveal")
-        TimingControls(vm, config, editable)
+        if (health.game?.storyModuleDetected != true) {
+            val reason = if (health.game?.storyModuleDetected == null && health.patched)
+                "Couldn’t verify the installed runtime." else "Requires the Phase 4A-2 runtime."
+            DependencyNote("$reason Settings save now and take effect after patching with Phase 4A-2 or later.",
+                "Patcher", enabled) { links.open(Section.GAME) }
+        }
+        val active = Store.flag(config, "enabled")
+        Column(Modifier.alpha(if (active) 1f else 0.65f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ConfigFlag(vm, editable && active, "Instant text reveal", "instant_text_reveal")
+            TimingControls(vm, config, editable && active)
+        }
+        ResetFooter(Store.isModuleCustomized(config, Store.STORY), editable, vm::resetStoryModule)
     }
-    CollapsibleGradientCard("Graphics") {
+    CollapsibleGradientCard(Store.Category.GRAPHICS.title) {
         ConfigFlag(vm, editable, "Unlock FPS in menus and stories", "fps_unlock")
-        Text("Target FPS · ${Store.fps(config)}")
-        Choices(listOf(30, 60), Store.fps(config), editable) { vm.edit("target_fps", JsonPrimitive(it)) }
+        val unlocked = Store.flag(config, "fps_unlock")
+        Text(if (unlocked) "Target FPS · ${Store.fps(config)}" else "Target FPS is paused while Unlock FPS is off.")
+        Choices(listOf(30, 60), Store.fps(config), editable && unlocked) { vm.edit("target_fps", JsonPrimitive(it)) }
+        CategoryReset(vm, enabled, Store.Category.GRAPHICS)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SetupReadiness(health: SystemHealth, links: SectionLinks) {
+    val storageReady = health.access && (!health.patched || health.storageMatches)
+    val next = when {
+        !health.patched -> Section.GAME
+        !storageReady -> Section.STORAGE
+        !health.packReady -> Section.PACKS
+        else -> Section.CONFIG
+    }
+    Text(when (next) {
+        Section.GAME -> if (health.game == null) "Patch and install Priconne JP to get started."
+            else "Patch the installed game to use Eris translations."
+        Section.STORAGE -> if (!health.storageMatches) "Match the game’s storage mode to continue."
+            else "Grant access to ${health.mode.label}."
+        Section.PACKS -> if (health.pack == null) "Install a translation pack to enable translations."
+            else "Check the installed pack metadata."
+        else -> "Check config.json before launching."
+    }, style = MaterialTheme.typography.bodySmall)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        @Composable
+        fun Step(name: String, passed: Boolean, section: Section) {
+            if (passed) {
+                Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.padding(vertical = 8.dp)) {
+                    Text("✓ $name", Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        style = MaterialTheme.typography.labelMedium)
+                }
+            } else AssistChip(onClick = { links.open(section) }, label = { Text(name) })
+        }
+        Step("Game", health.patched, Section.GAME)
+        Step("Storage", storageReady, Section.STORAGE)
+        Step("Pack", health.packReady, if (health.access) Section.PACKS else Section.STORAGE)
+        Step("Launch", health.ready, next)
     }
 }
 
