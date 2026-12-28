@@ -1,0 +1,56 @@
+package dev.imaterial.cornelia.eris.ui.components
+
+import android.text.format.Formatter
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import dev.imaterial.cornelia.eris.BuildConfig
+import dev.imaterial.cornelia.eris.core.pack.PackManifest
+import dev.imaterial.cornelia.eris.core.pack.PackManifestParser
+import dev.imaterial.cornelia.eris.ui.ErisAppViewModel
+import dev.imaterial.cornelia.eris.ui.Toggle
+
+@Composable
+fun TranslationUpdateDialog(vm: ErisAppViewModel, pack: PackManifest, enabled: Boolean) {
+    val context = LocalContext.current
+    val current = BuildConfig.ERIS_RUNTIME_VERSION
+    val compatible = PackManifestParser.isRuntimeVersionCompatible(current, pack.minRuntimeVersion)
+    val tiers = requireNotNull(pack.tiers)
+    val textures = tiers.textures
+    var include by remember(pack) { mutableStateOf(textures != null && vm.textures) }
+    var credits by remember(pack) { mutableStateOf(false) }
+    fun close() { vm.preview = null }
+    AlertDialog(onDismissRequest = ::close, title = { Text("Translation update") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(pack.name, style = MaterialTheme.typography.titleMedium)
+            val from = vm.installed?.let { "${it.packId} ${it.version}" } ?: if (vm.hasStorage) "Not installed" else "Unknown"
+            Text("$from → ${pack.id} ${pack.version}", color = MaterialTheme.colorScheme.primary)
+            Text("${pack.languageName ?: pack.language} · ${pack.author}")
+            Text("Requires runtime ${pack.minRuntimeVersion} · Bundled $current")
+            if (!compatible) Text("Update Eris before installing this pack.", color = MaterialTheme.colorScheme.error)
+            if (!vm.hasStorage) Text("Grant storage access in Advanced first.")
+            HorizontalDivider()
+            Text("Core · ${Formatter.formatFileSize(context, tiers.core.sizeBytes)}")
+            if (textures != null) {
+                Toggle("Include textures · ${Formatter.formatFileSize(context, textures.sizeBytes)}",
+                    include, enabled) { include = it }
+            } else Text("No texture tier")
+            if (!include && vm.installed?.texturesEnabled == true) Text("This will remove previously managed textures.")
+            if (pack.credits.isNotEmpty()) {
+                TextButton(onClick = { credits = !credits }) { Text(if (credits) "Hide credits" else "Credits") }
+                if (credits) Text(pack.credits.joinToString("\n"))
+            }
+        }
+    }, confirmButton = {
+        GradientPillButton("OK", enabled = enabled && compatible && vm.hasStorage) {
+            vm.toggleTextures(include)
+            close()
+            vm.install()
+        }
+    }, dismissButton = { TextButton(onClick = ::close) { Text("Cancel") } })
+}

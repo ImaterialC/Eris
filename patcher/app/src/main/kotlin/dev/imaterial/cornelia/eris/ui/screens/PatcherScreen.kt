@@ -15,6 +15,7 @@ import dev.imaterial.cornelia.eris.data.Delivery
 import dev.imaterial.cornelia.eris.installer.*
 import dev.imaterial.cornelia.eris.service.*
 import dev.imaterial.cornelia.eris.ui.*
+import dev.imaterial.cornelia.eris.ui.components.*
 
 @Composable
 fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Boolean, settings: () -> Unit) {
@@ -33,7 +34,7 @@ fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Boolean, se
             Text("Continue Android installation")
         }
     }
-    Panel("Game files") {
+    CollapsibleGradientCard("Game files") {
         Text("Choose a merged APK, all APK splits together, or one XAPK. Use files from a trusted source.")
         OutlinedButton(onClick = { inputs.launch(arrayOf("*/*")) }, enabled = enabled) { Text("Choose files") }
         job.splits.forEach { apk ->
@@ -41,7 +42,7 @@ fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Boolean, se
         }
     }
     val overrides = listOf("libil2cpp.so", "libnative.so")
-    Panel("ARM64 libraries") {
+    CollapsibleGradientCard("ARM64 libraries") {
         Text(if (vm.senbei) "Senbei unpacks on device. Pick files below to override it."
             else "Supply both pre-unpacked game libraries.")
         Text(if (vm.runtime) "Bundled runtime available" else "Choose a custom liberis.so")
@@ -65,7 +66,7 @@ fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Boolean, se
             }) { Text("Open uninstall prompt") }
         }
     }
-    Panel("Patch options") {
+    CollapsibleGradientCard("Patch options") {
         StorageToggle(vm, enabled)
         HorizontalDivider()
         Delivery.entries.forEach { item ->
@@ -78,15 +79,15 @@ fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Boolean, se
             Delivery.SHIZUKU -> vm.shizuku == ShizukuInstaller.Status.Ready
             else -> true
         }
-        if (!permission) TextButton(onClick = settings) { Text("Set up ${vm.delivery.label} in Settings") }
+        if (!permission) TextButton(onClick = settings) { Text("Set up ${vm.delivery.label} in Advanced") }
         val ready = enabled && job.stage == Stage.Ready && permission &&
             (!installing || (!conflict && vm.signature != null)) &&
             (vm.runtime || "liberis.so" in vm.libraries) && (vm.senbei || overrides.all { it in vm.libraries })
-        Button(modifier = Modifier.fillMaxWidth(), enabled = ready, onClick = {
+        GradientPillButton("Patch · ${vm.delivery.label}", Modifier.fillMaxWidth(), ready) {
             if (vm.delivery == Delivery.SAVE) save.launch(PatchingService.exportName(job.single)) else vm.patch()
-        }) { Text("Patch · ${vm.delivery.label}") }
+        }
     }
-    if (job.log.isNotEmpty()) Panel("Patch log · ${job.stage}") {
+    if (job.log.isNotEmpty()) CollapsibleGradientCard("Patch log · ${job.stage}") {
         Console(job.log.joinToString("\n"))
         job.share?.let { file ->
             Button(onClick = { vm.attempt { context.startActivity(XapkExporter.share(context, file)) } }) {

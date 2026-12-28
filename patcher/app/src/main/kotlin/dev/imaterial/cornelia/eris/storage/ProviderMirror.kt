@@ -33,6 +33,39 @@ internal class ProviderMirror(private val resolver: ContentResolver, private val
         }
     }
 
+    private fun rootFile(name: String): Uri? {
+        var found: Uri? = null
+        children(root) { child, directory ->
+            if (child == name) {
+                check(!directory) { "Expected a file at $name" }
+                found = doc("$root/$name")
+            }
+        }
+        return found
+    }
+
+    fun readRuntimeConfigText(): String? {
+        val uri = rootFile(CONFIG) ?: return null
+        return requireNotNull(resolver.openInputStream(uri)).use { it.readBytes().decodeToString(throwOnInvalidSequence = true) }
+    }
+
+    fun writeRuntimeConfigAtomic(text: String, expected: String?) {
+        val temp = "$CONFIG.eris.tmp"
+        rootFile(temp)?.let { check(Docs.deleteDocument(resolver, it)) }
+        val created = requireNotNull(Docs.createDocument(resolver, doc(root), "application/octet-stream", temp))
+        try {
+            requireNotNull(resolver.openOutputStream(created, "wt")).use {
+                it.write(text.encodeToByteArray(throwOnInvalidSequence = true))
+                it.flush()
+            }
+            check(readRuntimeConfigText() == expected) { CONFIG_CHANGED }
+            checkNotNull(Docs.renameDocument(resolver, created, CONFIG))
+        } catch (e: Throwable) {
+            runCatching { Docs.deleteDocument(resolver, created) }
+            throw e
+        }
+    }
+
     fun snapshot(target: File) {
         check(target.mkdirs())
         children(root) { name, dir ->

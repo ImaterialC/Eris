@@ -6,6 +6,8 @@ import android.util.AtomicFile
 import kotlinx.serialization.json.Json
 import java.io.File
 
+enum class ThemeMode { DARK, LIGHT, SYSTEM }
+enum class StartTab { HOME, ABOUT }
 enum class StorageMode { ANDROID_MEDIA, INTERNAL_PROVIDER }
 enum class Delivery(val label: String) {
     SESSION("Android installer"), SHIZUKU("Shizuku"), SAVE("Save to file"), SHARE("Share")
@@ -14,6 +16,25 @@ enum class Delivery(val label: String) {
 class AppPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("eris", Context.MODE_PRIVATE)
     private val repos = AtomicFile(File(context.filesDir, "pack_repos.json"))
+
+    var themeMode: ThemeMode
+        get() = ThemeMode.valueOf(prefs.getString("theme", null) ?: ThemeMode.DARK.name)
+        set(value) { prefs.edit().putString("theme", value.name).apply() }
+    var startTab: StartTab
+        get() = StartTab.valueOf(prefs.getString("startTab", null) ?: StartTab.HOME.name)
+        set(value) { prefs.edit().putString("startTab", value.name).apply() }
+    var seenAboutLanding: Boolean
+        get() = prefs.getBoolean("seenAboutLanding", false)
+        set(value) { prefs.edit().putBoolean("seenAboutLanding", value).apply() }
+    var useDynamicColor: Boolean
+        get() = prefs.getBoolean("dynamic", false)
+        set(value) { prefs.edit().putBoolean("dynamic", value).apply() }
+    var showSplashIntro: Boolean
+        get() = prefs.getBoolean("splash", true)
+        set(value) { prefs.edit().putBoolean("splash", value).apply() }
+    var autoCheckPackUpdates: Boolean
+        get() = prefs.getBoolean("autoCheck", false)
+        set(value) { prefs.edit().putBoolean("autoCheck", value).apply() }
 
     var mode: StorageMode
         get() = StorageMode.valueOf(prefs.getString("mode", null) ?: StorageMode.ANDROID_MEDIA.name)

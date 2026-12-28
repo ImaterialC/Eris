@@ -95,6 +95,7 @@ dependencies {
     }
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
+    implementation("androidx.compose.animation:animation")
     implementation(libs.compose.material3)
     implementation(libs.androidx.core)
     implementation(libs.androidx.activity)
@@ -107,5 +108,6 @@ dependencies {
     implementation(libs.shizuku.provider)
     implementation(libs.bcprov)
     implementation(libs.okhttp)
+    testImplementation("junit:junit:4.13.2")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 }

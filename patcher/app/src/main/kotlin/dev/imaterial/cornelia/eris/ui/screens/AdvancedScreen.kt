@@ -17,20 +17,45 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import dev.imaterial.cornelia.eris.BuildConfig
+import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
+import dev.imaterial.cornelia.eris.data.StartTab
+import dev.imaterial.cornelia.eris.data.ThemeMode
+import dev.imaterial.cornelia.eris.ui.components.CollapsibleGradientCard
+import kotlinx.serialization.json.JsonPrimitive
 import dev.imaterial.cornelia.eris.data.StorageMode
 import dev.imaterial.cornelia.eris.installer.ShizukuInstaller
 import dev.imaterial.cornelia.eris.ui.*
 
 @Composable
-fun SettingsScreen(vm: ErisAppViewModel, enabled: Boolean) {
+fun AdvancedScreen(vm: ErisAppViewModel, enabled: Boolean) {
     val context = LocalContext.current
     val permission = rememberLauncherForActivityResult(RequestPermission()) { vm.refresh() }
     val folder = rememberLauncherForActivityResult(OpenDocumentTree()) { it?.let(vm::grant) }
     fun manage(action: String) = vm.attempt {
         context.startActivity(Intent(action, Uri.parse("package:${context.packageName}")))
     }
-    Panel("Translation storage") {
+    ConfigNotice(vm, enabled)
+    CollapsibleGradientCard("Debug & runtime", initiallyExpanded = false) {
+        ConfigFlag(vm, enabled, "Story bundle swap", "enable_story_bundle_swap")
+        ConfigFlag(vm, enabled, "Bundle redirection", "enable_bundle_redirection")
+        ConfigFlag(vm, enabled, "Dump missing strings", "dump_missing_strings")
+        ConfigFlag(vm, enabled, "Allow legacy font bundles (risky)", "allow_legacy_font_bundles")
+        Text("Log level")
+        Choices(Store.levels, Store.level(vm.config ?: Store.defaults), enabled && vm.config != null && vm.hasStorage) {
+            vm.edit("log_level", JsonPrimitive(it))
+        }
+    }
+    CollapsibleGradientCard("Show eris.log", initiallyExpanded = false) {
+        Console(vm.log.ifBlank { "No runtime log available" })
+        Row {
+            TextButton(onClick = vm::refresh, enabled = enabled) { Text("Refresh") }
+            TextButton(enabled = vm.log.isNotEmpty(), onClick = {
+                context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("eris.log", vm.log))
+                vm.message = "Log copied"
+            }) { Text("Copy log") }
+        }
+    }
+    CollapsibleGradientCard("Translation storage") {
         StorageToggle(vm, enabled)
         Text(if (vm.hasStorage) "Access granted" else "Access needed")
         if (vm.mode == StorageMode.INTERNAL_PROVIDER) {
@@ -45,7 +70,7 @@ fun SettingsScreen(vm: ErisAppViewModel, enabled: Boolean) {
             }) { Text("Manage storage permission") }
         }
     }
-    Panel("Installation") {
+    CollapsibleGradientCard("Installation") {
         if (Build.VERSION.SDK_INT >= 26) OutlinedButton(onClick = {
             manage(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
         }) { Text(if (vm.canInstall) "Manage Android installer" else "Allow installs from Eris") }
@@ -63,15 +88,14 @@ fun SettingsScreen(vm: ErisAppViewModel, enabled: Boolean) {
         }
     }
     SignerPanel(vm, enabled)
-    Panel("About Eris · ${BuildConfig.VERSION_NAME}") {
-        Text("Priconne JP · ARM64 · Runtime ${BuildConfig.ERIS_RUNTIME_VERSION}")
-        Text(if (BuildConfig.INCLUDE_SENBEI) "This build includes Senbei under AGPL-3.0-only."
-            else "This build excludes Senbei and requires pre-unpacked game libraries.")
-        fun open(url: String) = vm.attempt { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-        TextButton(onClick = { open("https://github.com/ImaterialC/Eris") }) { Text("Project source") }
-        if (BuildConfig.INCLUDE_SENBEI) TextButton(onClick = {
-            open("https://www.gnu.org/licenses/agpl-3.0.html")
-        }) { Text("Read AGPL-3.0") }
+    CollapsibleGradientCard("Appearance & app") {
+        Text("Theme")
+        Choices(ThemeMode.entries, vm.themeMode, select = vm::chooseTheme)
+        Toggle("Material You dynamic color", vm.dynamic, Build.VERSION.SDK_INT >= 31, vm::toggleDynamic)
+        if (Build.VERSION.SDK_INT < 31) Text("Dynamic color requires Android 12 or later.")
+        Toggle("Show splash screen", vm.showIntro, true, vm::toggleIntro)
+        Text("Start tab")
+        Choices(StartTab.entries, vm.startTab, select = vm::chooseStart)
     }
 }
 
@@ -82,7 +106,7 @@ private fun SignerPanel(vm: ErisAppViewModel, enabled: Boolean) {
     val save = rememberLauncherForActivityResult(CreateDocument("application/x-pkcs12")) { vm.exportUri = it }
     var regenerate by remember { mutableStateOf(false) }
     val warning = "Replacing your key prevents updates to games signed with the previous key. Export a backup first."
-    Panel("Signing key · SHA-256") {
+    CollapsibleGradientCard("Signing key · SHA-256") {
         Text(vm.signer.ifEmpty { "Signing key unavailable" }, style = MaterialTheme.typography.bodySmall)
         if (vm.fallback) Text("Android Keystore unavailable. The password is stored in private app preferences.",
             color = MaterialTheme.colorScheme.error)
