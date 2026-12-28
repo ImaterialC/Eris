@@ -8,6 +8,7 @@ std::string NormalizeStorageAlias(std::string path) { return path; }
 void SystemLog(log::Level, const char*) {}
 void* FindSymbol(void*, const char*) { return nullptr; }
 bool Executable(void*) { return false; }
+size_t FunctionSpan(void*) { return 0; }
 }
 
 namespace eris::hook {

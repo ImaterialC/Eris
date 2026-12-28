@@ -1,6 +1,8 @@
 #include "hook/hook_engine.h"
 
 #include "core/logger.h"
+#include "hook/eh_frame.h"
+#include "platform/services.h"
 
 #include <atomic>
 #include <dobby.h>
@@ -11,6 +13,17 @@ namespace {
 
 std::atomic<bool> g_initialized{false};
 std::atomic<size_t> g_installedCount{0};
+
+#if defined(__aarch64__)
+// Worst-case ARM64 Dobby absolute trampoline (ldr x17, #8; br x17; .quad addr)
+// when near-trampoline is disabled (12 bytes within +/-4 GB, 16 bytes beyond).
+constexpr size_t kMinInlineHookBytes = 16;
+#elif defined(__x86_64__)
+// Worst-case x86_64 Dobby absolute indirect jump (jmp [rip+0]; .quad addr).
+constexpr size_t kMinInlineHookBytes = 14;
+#else
+constexpr size_t kMinInlineHookBytes = 0;
+#endif
 
 }  // namespace
 
@@ -37,6 +50,15 @@ bool Install(void* target, void* detour, void** original, const char* name) {
         Init();
     }
 
+    if constexpr (kMinInlineHookBytes > 0) {
+        const size_t span = platform::FunctionSpan(target);
+        if (!IsInlineHookSpanSafe(span, kMinInlineHookBytes)) {
+            log::Warn("[Hook] Skipped '%s' @ %p: function too short (%zu < %zu bytes).",
+                      name ? name : "(unnamed)", target, span, kMinInlineHookBytes);
+            return false;
+        }
+    }
+
     const int rc = DobbyHook(target, detour, original);
     if (rc != 0) {
         log::Error("[Hook] Failed '%s' @ %p (Dobby rc=%d).",
@@ -61,5 +83,16 @@ size_t InstalledCount() {
 const char* BackendName() {
     return "Dobby";
 }
+
+#if defined(__aarch64__)
+// Worst-case ARM64 Dobby absolute trampoline (ldr x17, #8; br x17; .quad addr)
+// when near-trampoline is disabled (12 bytes within +/-4 GB, 16 bytes beyond).
+constexpr size_t kMinInlineHookBytes = 16;
+#elif defined(__x86_64__)
+// Worst-case x86_64 Dobby absolute indirect jump (jmp [rip+0]; .quad addr).
+constexpr size_t kMinInlineHookBytes = 14;
+#else
+constexpr size_t kMinInlineHookBytes = 0;
+#endif
 
 }  // namespace eris::hook

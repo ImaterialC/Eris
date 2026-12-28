@@ -23,6 +23,17 @@ struct Tick {
     bool playing;
 };
 
+enum class PrintReentry { Rotate, PassThrough, Fallback };
+
+constexpr PrintReentry ClassifyPrintReentry(bool same_target, bool printing, bool finishing,
+                                            unsigned completions, unsigned depth,
+                                            unsigned max_depth = 16) {
+    if (depth >= max_depth) return PrintReentry::Fallback;
+    if (same_target && (printing || finishing) && completions == 0)
+        return PrintReentry::PassThrough;
+    return PrintReentry::Rotate;
+}
+
 size_t VisibleGraphemes(std::string_view dialogue);
 
 class StoryInstantAuto {

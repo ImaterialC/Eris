@@ -106,7 +106,7 @@ Str (*build5)(Str,Str,bool,bool,bool,Method);
 Str (*prein1)(void*,Str,Method);
 Str (*prein2)(void*,Str,Str,Method);
 Str (*hashName)(Str,Method);
-bool (*exists[2])(void*,Str,Method);
+bool (*exists)(void*,Str,Method);
 void (*removeFile)(Str,Method);
 void (*removeByName[2])(void*,void*,Method);
 
@@ -138,11 +138,10 @@ Str Prein2(void* self, Str dir, Str name, Method m) {
     api::Observed("BuildAssetLocalCachePathPreinSupported/2",self);
     return prein2(self,dir,name,m);
 }
-template<int I>
 bool Exists(void* self, Str name, Method m) {
-    api::Observed(I ? "PreinAssetFileExists" : "AssetFileExists",self);
+    api::Observed("AssetFileExists",self);
     Veto guard(true);
-    return exists[I](self,name,m);
+    return exists(self,name,m);
 }
 Str Crypt(Str name, Method m) {
     api::Observed("AssetNameToCryptAtRelease",nullptr);
@@ -463,8 +462,9 @@ bool Install() {
     Bind(api::Resolve(manager,"BuildAssetLocalCachePathPreinSupported",false,str,{str}),Prein1,prein1,"Prein/1");
     Bind(api::Resolve(manager,"BuildAssetLocalCachePathPreinSupported",false,str,{str,str}),Prein2,prein2,"Prein/2");
     Bind(api::Resolve(manager,"AssetNameToCryptAtRelease",true,str,{str}),Crypt,hashName,"AssetNameToCryptAtRelease");
-    Bind(api::Resolve(manager,"AssetFileExists",false,flag,{str}),Exists<0>,exists[0],"AssetFileExists");
-    Bind(api::Resolve(manager,"PreinAssetFileExists",false,flag,{str}),Exists<1>,exists[1],"PreinAssetFileExists");
+    Bind(api::Resolve(manager,"AssetFileExists",false,flag,{str}),Exists,exists,"AssetFileExists");
+    // Do not hook PreinAssetFileExists: it is an 8-byte stub immediately
+    // preceding AssetNameToCryptAtRelease, and Build4/Build5 already veto pre=true.
 
     auto parser = api::GetClass("Assembly-CSharp.dll","Elements","Parser");
     auto convert = api::Resolve(parser,"ConvertBinaryToCommandList",false,
@@ -477,9 +477,11 @@ bool Install() {
     api::Inventory(ab,"LoadFromFileAsync_Internal_Injected");
     Loader<false,0>::Install(ab,"LoadFromFile_Internal","LoadFromFile_Internal");
     Loader<true,0>::Install(ab,"LoadFromFileAsync_Internal","LoadFromFileAsync_Internal");
-    Loader<false,1>::Install(ab,"LoadFromFile","LoadFromFile/1");
-    Loader<false,2>::Install(ab,"LoadFromFile","LoadFromFile/2");
-    Loader<false,3>::Install(ab,"LoadFromFile","LoadFromFile/3");
+    if (!internalSync) {
+        Loader<false,1>::Install(ab,"LoadFromFile","LoadFromFile/1");
+        Loader<false,2>::Install(ab,"LoadFromFile","LoadFromFile/2");
+        Loader<false,3>::Install(ab,"LoadFromFile","LoadFromFile/3");
+    }
     Loader<true,1>::Install(ab,"LoadFromFileAsync","LoadFromFileAsync/1");
     Loader<true,2>::Install(ab,"LoadFromFileAsync","LoadFromFileAsync/2");
     Loader<true,3>::Install(ab,"LoadFromFileAsync","LoadFromFileAsync/3");

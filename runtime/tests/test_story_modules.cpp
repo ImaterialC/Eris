@@ -49,6 +49,18 @@ void CopiedLists() {
 
 int main() {
     CopiedLists();
+    // Synchronous continuation re-entry classification for StoryAuto.
+    assert(ClassifyPrintReentry(false, false, false, 0, 0) == PrintReentry::Rotate);
+    assert(ClassifyPrintReentry(true, true, false, 0, 1) == PrintReentry::PassThrough);
+    assert(ClassifyPrintReentry(true, false, true, 0, 1) == PrintReentry::PassThrough);
+    // After OnCompleteTypewrite (completions > 0), re-entered setPrintText is a new chunk.
+    assert(ClassifyPrintReentry(true, true, false, 1, 1) == PrintReentry::Rotate);
+    assert(ClassifyPrintReentry(true, false, true, 1, 1) == PrintReentry::Rotate);
+    assert(ClassifyPrintReentry(false, true, false, 0, 1) == PrintReentry::Rotate);
+    // Depth cap forces native fallback even on same-chunk or continuation re-entry.
+    assert(ClassifyPrintReentry(true, true, false, 1, 16, 16) == PrintReentry::Fallback);
+    assert(ClassifyPrintReentry(true, true, false, 0, 16, 16) == PrintReentry::Fallback);
+
     assert(VisibleGraphemes(u8"[b]Cafe\u0301[/b]\r\n") == 4);
     assert(VisibleGraphemes("[ff88AB]Ayo, [rub:abc]kita[/rub]![-]") == 10);
     assert(VisibleGraphemes(u8"\U0001f469\u200d\U0001f4bb\U0001f1ee\U0001f1e9") == 2);
