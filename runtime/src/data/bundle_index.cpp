@@ -1,3 +1,4 @@
+#include "platform/services.h"
 #include "data/bundle_index.h"
 
 #include "core/logger.h"
@@ -124,10 +125,7 @@ bool BundleIndex::IsCustomPath(std::string_view path) const {
     namespace fs = std::filesystem;
     auto normalized = [](const fs::path& input) {
         auto p = text::ToLowerAscii(input.lexically_normal().generic_string());
-        for (auto alias : {"/sdcard/", "/storage/self/primary/", "/mnt/sdcard/"}) {
-            if (p.find(alias) == 0) p.replace(0, std::string(alias).size(), "/storage/emulated/0/");
-        }
-        return p;
+        return platform::NormalizeStorageAlias(std::move(p));
     };
     auto within = [&](const fs::path& root, const fs::path& file) {
         auto dir = normalized(root), candidate = normalized(file);

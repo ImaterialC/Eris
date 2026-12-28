@@ -1,5 +1,7 @@
 #pragma once
 
+#include "modules/story_config.h"
+#include <memory>
 #include <cstdint>
 #include <string>
 
@@ -21,6 +23,11 @@ struct RuntimeConfig {
     bool dump_missing_strings = false;
     bool allow_legacy_font_bundles = false;
     std::string log_level = "info";
+
+    modules::StoryConfig story;
+    bool story_valid = true;
+    // Shared across frequent snapshots. Reopen only on save to merge owned keys.
+    std::shared_ptr<const std::string> original_json;
 };
 
 // Returns mutable active config (thread-safe snapshot helpers provided below).
@@ -32,11 +39,7 @@ void SetCurrent(const RuntimeConfig& cfg);
 // Must be called before ResolveModDirectory() locks the active directory.
 void SetPreferredPaths(const std::string& primaryDir, const std::string& fallbackDir);
 
-// Resolves and caches the Eris runtime data directory:
-// 1. Explicitly injected primary/fallback paths (Path 1/2 ErisBootstrap)
-// 2. /sdcard/Android/media/jp.co.cygames.princessconnectredive/Eris
-// 3. /sdcard/Android/data/jp.co.cygames.princessconnectredive/files/Eris
-// 4. /data/data/jp.co.cygames.princessconnectredive/files/Eris
+// Cache the first usable injected directory or the platform default.
 std::string ResolveModDirectory();
 std::string GetModDirectory();
 std::string GetTranslationsDirectory();

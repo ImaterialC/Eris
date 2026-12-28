@@ -8,7 +8,10 @@
 #include "hook/hook_engine.h"
 #include "il2cpp/metadata_resolver.h"
 
+#include "modules/registry.h"
+
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
@@ -123,6 +126,18 @@ void* Loaded(void* self, int id, Method m) {
     return list;
 }
 
+void* SceneOf(void* owner) {
+    const auto& l = metadata::Layout();
+    Il2CppObject* error = nullptr;
+    void* scene = nullptr;
+    if (getScene && api::il2cpp_runtime_invoke) {
+        scene = api::il2cpp_runtime_invoke(getScene,owner,nullptr,&error);
+        if (error) scene = nullptr;
+    }
+    if (!scene && l.storyMgr_storyScene) scene = *l.storyMgr_storyScene.Ptr<void*>(owner);
+    return scene;
+}
+
 int ReadId(void* owner, void* list) {
     int loaded = 0;
     {
@@ -134,12 +149,7 @@ int ReadId(void* owner, void* list) {
     if (tutorial) return loaded;
     const auto& l = metadata::Layout();
     Il2CppObject* error = nullptr;
-    void* scene = nullptr;
-    if (getScene && api::il2cpp_runtime_invoke) {
-        scene = api::il2cpp_runtime_invoke(getScene,owner,nullptr,&error);
-        if (error) scene = nullptr;
-    }
-    if (!scene && l.storyMgr_storyScene) scene = *l.storyMgr_storyScene.Ptr<void*>(owner);
+    auto scene = SceneOf(owner);
     if (!scene) return 0;
     int id = 0;
     if (getId && api::il2cpp_runtime_invoke && api::il2cpp_object_unbox) {
@@ -174,6 +184,7 @@ bool ReadPages(void* array, int count, std::vector<Page>& pages) {
         void* items = nullptr;
         int32_t size = 0;
         if (!metadata::ReadStoryListHeader(args,&items,&size) || size < (number == 6 ? 2 : 1) ||
+            !items || !static_cast<Il2CppArray*>(items)->klass ||
             api::il2cpp_class_get_element_class(static_cast<Il2CppArray*>(items)->klass) != stringClass)
             return false;
         auto strings = static_cast<Str*>(metadata::ArrayData(items));
@@ -195,7 +206,7 @@ bool ReadPages(void* array, int count, std::vector<Page>& pages) {
         page.lines.push_back(std::move(line));
     }
     flush();
-    return !pages.empty();
+    return true;
 }
 
 bool Aligned(const std::vector<Page>& pages, const data::StoryTimeline& tl, int id) {
@@ -276,25 +287,41 @@ void Clear() {
     ui::ClearStoryLabels();
 }
 
+void Reject(const char* reason, int id = 0) {
+    // Ready can run several times per command while the list is being populated.
+    static unsigned lastSession = 0;
+    static const char* lastReason = nullptr;
+    if (lastSession == session && lastReason == reason) return;
+    lastSession = session;
+    lastReason = reason;
+    log::Warn("[Story] skip session=%u id=%d tutorial=%d reason=%s",session,id,tutorial,reason);
+}
+
 void Ready() {
-    if (!playing || !manager || !stringClass || !api::il2cpp_gchandle_new ||
-        !api::il2cpp_gchandle_free || !api::il2cpp_gc_wbarrier_set_field) return;
+    if (!playing || !manager) return Reject("no active manager");
+    if (!stringClass || !api::il2cpp_gchandle_new || !api::il2cpp_gchandle_free ||
+        !api::il2cpp_gc_wbarrier_set_field || !api::il2cpp_class_get_element_class)
+        return Reject("missing list or GC API");
     auto cfg = config::Snapshot();
     if (current.list && current.translate != cfg.enable_story_translation) Clear();
     auto offset = tutorial ? tutorialList : metadata::Layout().storyMgr_commandList;
-    if (!offset) return;
+    if (!offset) return Reject("missing command list field");
     auto list = *offset.Ptr<void*>(manager);
     void* items = nullptr;
     int32_t count = 0;
-    if (!metadata::EnsureStoryListLayout(list) || !metadata::ReadStoryListHeader(list,&items,&count) ||
-        count <= 0 || count > 100000) {
+    const char* failure = !list ? "null list" :
+        !metadata::EnsureStoryListLayout(list) ? "unresolved list layout" :
+        !metadata::ReadStoryListHeader(list,&items,&count) ? "invalid list header" :
+        count <= 0 || count > 100000 ? "invalid command count" : nullptr;
+    if (failure) {
         if (current.list) Clear();
-        return;
+        return Reject(failure);
     }
     int id = ReadId(manager,list);
     if (current.list == list && current.items == items && current.count == count && current.id == id) return;
     Clear();
-    if (id <= 0 || !current.Pin(list) || !current.Pin(items)) { Clear(); return; }
+    if (id <= 0) return Reject("missing or conflicting story ID");
+    if (!current.Pin(list) || !current.Pin(items)) { Clear(); return Reject("pin failed",id); }
     current.id = id;
     current.translate = cfg.enable_story_translation;
     current.list = list;
@@ -307,18 +334,25 @@ void Ready() {
         return;
     }
     std::vector<Page> pages;
-    if (!ReadPages(items,count,pages)) { Clear(); return; }
+    if (!ReadPages(items,count,pages)) { Clear(); return Reject("invalid PRINT/CHOICE arguments",id); }
+    if (pages.empty()) { Clear(); return Reject("no printable pages",id); }
     if (!cfg.enable_story_translation) {
         log::Info("[330] observation only session=%u id=%d list=%p commands=%d pages=%zu",
                   session,id,list,count,pages.size());
         return;
     }
-    if (!Apply(pages,cfg)) Clear();
+    if (!Apply(pages,cfg)) { Clear(); Reject("edit validation failed",id); }
 }
+
+modules::Registry registry;
+bool backlog = false;
+void CancelPage();
 
 template<int I>
 void Start(void* self, Method m) {
     api::Observed(I ? "Tutorial.StartStory" : "StartStory",self);
+    CancelPage();
+    backlog = false;
     Clear();
     unsigned token = ++session;
     manager = self;
@@ -332,8 +366,10 @@ template<int I>
 void Exit(void* self, Method m) {
     api::Observed(I ? "Tutorial.ExitStory" : "ExitStory",self);
     unsigned token = session;
+    if (manager == self) CancelPage();
     finish[I](self,m);
     if (manager == self && token == session) {
+        CancelPage();
         Clear();
         manager = nullptr;
         playing = false;
@@ -353,7 +389,7 @@ void PreparePrint(void* self) {
     if (!printArgs || !printIndex || current.edits.empty()) return;
     auto index = *printIndex.Ptr<int32_t>(self);
     auto args = *printArgs.Ptr<Il2CppArray*>(self);
-    if (!args || args->bounds || api::il2cpp_class_get_element_class(args->klass) != stringClass) return;
+    if (!args || !args->klass || args->bounds || api::il2cpp_class_get_element_class(args->klass) != stringClass) return;
     auto strings = static_cast<Str*>(metadata::ArrayData(args));
     for (auto& e : current.edits) {
         if (e.slot.choice || e.slot.command != index || size_t(e.slot.arg) >= args->max_length ||
@@ -378,13 +414,148 @@ void TutorialExec(void* self, Method m) {
     PreparePrint(self);
     tutorialExec(self,m);
 }
+// Only the main thread touches managed page state. The voice callback may
+// signal from another thread, so it can request a sample but never advance.
+struct Playback {
+    Method writing{}, automatic{}, waiting{}, enabled{}, fast{}, voicePage{}, noVoice{}, voice{};
+    Method frame{}, menu{}, menuOpen{}, finish{}, next{};
+    FieldOffset labelText;
+} methods;
+struct ActivePage {
+    uint64_t token = 0;
+    uintptr_t print = 0;
+    void* scene = nullptr;
+    bool printing = false;
+    bool revealed = false;
+    bool finishing = false;
+    bool finished = false;
+    unsigned completions = 0;
+} page;
+std::atomic<uint64_t> voiceOwner{}, ended{};
+uint64_t sequence = 0;
+VoidFn updateAuto, voiceEnd, update, skip, showLog, hideLog, complete;
+BoolFn clickNext, finishType;
+void* autoScene = nullptr;
+
+void CancelPage() {
+    voiceOwner.store(0);
+    if (page.print) api::il2cpp_gchandle_free(page.print);
+    page = {};
+    registry.Reset();
+}
+
+void Fallback(const char* reason) {
+    log::Warn("[StoryAuto] page=%llu native fallback: %s",
+              static_cast<unsigned long long>(page.token),reason);
+    CancelPage();
+}
+
+template<class T>
+bool Read(Method getter, void* owner, T& out) {
+    Il2CppObject* error = nullptr;
+    auto box = api::il2cpp_runtime_invoke(getter,owner,nullptr,&error);
+    auto value = box && !error ? api::il2cpp_object_unbox(box) : nullptr;
+    if (!value) return false;
+    out = *static_cast<T*>(value);
+    return true;
+}
+
+bool Sample(modules::Tick& t) {
+    auto owner = manager;
+    auto scene = page.scene;
+    if (!playing || tutorial || !owner || !scene || SceneOf(owner) != scene) return false;
+    Il2CppObject* error = nullptr;
+    auto menu = api::il2cpp_runtime_invoke(methods.menu,scene,nullptr,&error);
+    bool open, waiting, enabled, fast, voicePage, noVoice;
+    if (!menu || error || !Read(methods.menuOpen,menu,open) ||
+        !Read(methods.fast,owner,fast) || fast ||
+        !Read(methods.automatic,scene,t.automatic) ||
+        !Read(methods.waiting,owner,waiting) || !Read(methods.enabled,owner,enabled) ||
+        !Read(methods.frame,nullptr,t.frame) || !Read(methods.voicePage,owner,voicePage) ||
+        !Read(methods.noVoice,owner,noVoice) || !Read(methods.voice,owner,t.playing)) return false;
+    using namespace std::chrono;
+    t.now_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    t.blocked = backlog || open || !waiting || !enabled;
+    t.expect_voice = voicePage && !noVoice;
+    return true;
+}
+
+void Drive(bool first) {
+    const auto token = page.token;
+    if (!token || page.printing || page.finishing) return;
+    auto print = api::il2cpp_gchandle_get_target(page.print);
+    modules::Tick tick{token};
+    if (!print || !Sample(tick)) {
+        if (token == page.token) Fallback("scene or playback state unavailable");
+        return;
+    }
+    if (token != page.token) return;
+    auto& policy = registry.Story();
+    if (!page.revealed) {
+        bool writing;
+        if (!Read(methods.writing,print,writing)) return Fallback("typewriter unavailable");
+        if (first && policy.OnPrintReady(token,writing && !page.finished && !page.completions)) {
+            page.finishing = true;
+            bool callback = true;
+            void* args[] = {&callback};
+            Il2CppObject* error = nullptr;
+            api::il2cpp_runtime_invoke(methods.finish,print,args,&error);
+            if (token != page.token) return;  // completion may synchronously dispatch another page
+            page.finishing = false;
+            if (error) return Fallback("FinishTypeWrite failed");
+            return Drive(false);
+        }
+        if (writing) return;  // also handles asynchronous or missed completion notifications
+        auto label = *metadata::Layout().print_textLabel.Ptr<void*>(print);
+        if (!label) return Fallback("missing dialogue label");
+        auto text = *methods.labelText.Ptr<Str>(label);
+        policy.OnPageRevealed(tick,text ? api::StringToUtf8(text) : std::string{});
+        page.revealed = true;
+        log::Debug("[StoryAuto] revealed page=%llu frame=%d",static_cast<unsigned long long>(token),tick.frame);
+        return;
+    }
+    if (ended.exchange(0) == token && !tick.playing && !tick.blocked)
+        policy.OnVoiceEnd(token,tick.now_ms);
+    if (!policy.OnTick(tick) || token != page.token) return;
+    // Sample is taken after the native Update. No managed calls between the
+    // final voice/feed checks and committing this single automatic click.
+    auto scene = page.scene;
+    log::Debug("[StoryAuto] advance page=%llu frame=%d",static_cast<unsigned long long>(token),tick.frame);
+    CancelPage();
+    clickNext(scene,true,methods.next);
+}
+
 void Print(void* self, void* callback, Method m) {
     api::Observed("setPrintText",self);
     PreparePrint(self);
+    uint64_t token = 0;
+    if ((page.finishing || page.printing) && api::il2cpp_gchandle_get_target(page.print) == self) {
+        setText(self,callback,m);
+        return;
+    }
+    if (registry.Story().Active().timer && playing && !tutorial) {
+        CancelPage();
+        auto field = metadata::Layout().print_storyManager;
+        if (self && manager && *field.Ptr<void*>(self) == manager) {
+            page.scene = SceneOf(manager);
+            if (page.scene) page.print = api::il2cpp_gchandle_new(static_cast<Il2CppObject*>(self),false);
+            if (page.print) {
+                token = page.token = ++sequence;
+                page.printing = true;
+                voiceOwner.store(token);
+            } else Fallback("missing scene or print handle");
+        }
+    }
     setText(self,callback,m);
+    if (token && token == page.token) {
+        page.printing = false;
+        Drive(true);
+    }
 }
+
 void Choice(void* self, Str value, int tag, int affect, bool automatic, int index, Method m) {
     api::Observed("OpenChoiceButton",self);
+    CancelPage();
     Ready();
     for (const auto& e : current.edits) {
         if (e.slot.choice && e.slot.command == index && value == e.slot.before) {
@@ -395,40 +566,73 @@ void Choice(void* self, Str value, int tag, int affect, bool automatic, int inde
     choice(self,value,tag,affect,automatic,index,m);
 }
 
-// Baseline observations only. Native reveal, voice and Auto retain control.
-VoidFn updateAuto, voiceEnd;
-BoolFn clickNext, finishType;
+void Update(void* self, Method m) {
+    update(self,m);
+    if (page.token && self == page.scene) Drive(false);
+}
+void Skip(void* self, Method m) {
+    if (self == manager) CancelPage();
+    skip(self,m);
+}
+void ShowLog(void* self, Method m) {
+    backlog = true;
+    showLog(self,m);
+}
+void HideLog(void* self, Method m) {
+    hideLog(self,m);
+    backlog = false;
+}
+void Complete(void* self, Method m) {
+    api::Observed("OnCompleteTypewrite",self);
+    if (page.print && api::il2cpp_gchandle_get_target(page.print) == self)
+        log::Debug("[StoryAuto] completion page=%llu count=%u",
+                   static_cast<unsigned long long>(page.token),++page.completions);
+    complete(self,m);
+}
 void Auto(void* self, Method m) {
     api::Observed("updateAutoPlayStory",self);
+    auto previous = autoScene;
+    autoScene = self;
     updateAuto(self,m);
+    autoScene = previous;
 }
 void EndVoice(void* self, Method m) {
     api::Observed("StoryCommandVo.OnPlayEnd",self);
+    auto token = voiceOwner.load();
     voiceEnd(self,m);
+    if (token) ended.store(token);
 }
 void Next(void* self, bool value, Method m) {
     api::Observed(value ? "onClickNextCommand(true)" : "onClickNextCommand(false)",self);
+    if (page.token && self == page.scene) {
+        bool automatic = false;
+        if (value && autoScene == self && manager && SceneOf(manager) == self &&
+            Read(methods.automatic,self,automatic) && automatic) return;
+        CancelPage();
+    }
     clickNext(self,value,m);
 }
 void Finish(void* self, bool value, Method m) {
     api::Observed(value ? "FinishTypeWrite(true)" : "FinishTypeWrite(false)",self);
+    if (page.print && api::il2cpp_gchandle_get_target(page.print) == self) page.finished = true;
     finishType(self,value,m);
 }
 
 template<class F>
 bool Bind(Il2CppClass* c, const char* name, F detour, F& original,
-          std::initializer_list<const char*> args = {}, const char* result = none) {
+          std::initializer_list<const char*> args = {}, const char* result = none, Method* resolved = nullptr) {
     auto method = api::Resolve(c,name,false,result,args);
+    if (resolved) *resolved = method;
     auto target = api::GetMethodPointer(method);
     if (!target || !installed.insert(target).second) return false;
     return hook::Install(target,reinterpret_cast<void*>(detour),reinterpret_cast<void**>(&original),name);
 }
 
 template<int I>
-void Lifecycle(Il2CppClass* c) {
+bool Lifecycle(Il2CppClass* c) {
     Bind(c,"loadStoryAndLipsyncDataMain",Loaded<2*I>,load[2*I],{"System.Int32"},commands);
     Bind(c,"loadStoryDataImmidately",Loaded<2*I+1>,load[2*I+1],{"System.Int32"},commands);
-    if (Bind(c,"ExitStory",Exit<I>,finish[I])) Bind(c,"StartStory",Start<I>,start[I]);
+    return Bind(c,"ExitStory",Exit<I>,finish[I]) && Bind(c,"StartStory",Start<I>,start[I]);
 }
 
 }  // namespace
@@ -445,20 +649,56 @@ bool Install() {
     tutorialList = metadata::TypedField(tut,"storyCommandList",commands);
     printIndex = metadata::TypedField(print,"index","System.Int32");
     printArgs = metadata::TypedField(print,"args","System.String[]");
-    Lifecycle<0>(normal);
+    bool lifecycle = Lifecycle<0>(normal);
     Lifecycle<1>(tut);
     Bind(print,"SetCommandParam",Params,setParams);
     Bind(print,"ExecCommand",Exec,exec);
     Bind(print,"TutorialExecCommand",TutorialExec,tutorialExec);
-    Bind(print,"setPrintText",Print,setText,{"EventDelegate.Callback"});
-    Bind(game("StoryChoiceController"),"OpenChoiceButton",Choice,choice,
+    bool printing = Bind(print,"setPrintText",Print,setText,{"EventDelegate.Callback"});
+    bool choices = Bind(game("StoryChoiceController"),"OpenChoiceButton",Choice,choice,
          {"System.String","System.Int32","System.Int32","System.Boolean","System.Int32"});
     // SetupLogData receives a value type. No ARM64 detour until its ABI is proven.
     api::Inventory(game("StoryLogContainer"),"SetupLogData");
-    Bind(scene,"updateAutoPlayStory",Auto,updateAuto);
-    Bind(scene,"onClickNextCommand",Next,clickNext,{"System.Boolean"});
-    Bind(print,"FinishTypeWrite",Finish,finishType,{"System.Boolean"});
+    bool nativeAuto = Bind(scene,"updateAutoPlayStory",Auto,updateAuto);
+    bool next = Bind(scene,"onClickNextCommand",Next,clickNext,{"System.Boolean"},none,&methods.next);
+    bool reveal = Bind(print,"FinishTypeWrite",Finish,finishType,{"System.Boolean"},none,&methods.finish);
     Bind(game("StoryCommandVo"),"OnPlayEnd",EndVoice,voiceEnd);
+
+    auto cfg = config::Snapshot();
+    modules::Capabilities available;
+    if (cfg.story_valid && cfg.story.enabled) {
+        auto flag = [](Il2CppClass* c, const char* name) {
+            return api::Resolve(c,name,false,"System.Boolean",{});
+        };
+        auto& a = methods;
+        a.writing = flag(print,"IsTypeWriting");
+        a.automatic = flag(scene,"get_IsAutoPlay");
+        a.waiting = flag(normal,"IsWaitTouchFeedPage");
+        a.enabled = flag(normal,"IsEnableFeedPage");
+        a.fast = flag(normal,"get_IsExecutionFastForwardMode");
+        a.voicePage = flag(normal,"get_IsVoicePage");
+        a.noVoice = flag(normal,"get_NoVoice");
+        a.voice = flag(normal,"IsVoicePlay");
+        a.menu = api::Resolve(scene,"get_MenuBar",false,"Elements.StoryMenu",{});
+        a.menuOpen = flag(game("StoryMenu"),"get_IsOpen");
+        a.frame = api::Resolve(api::GetClass("UnityEngine.CoreModule.dll","UnityEngine","Time"),
+                               "get_frameCount",true,"System.Int32",{});
+        a.labelText = metadata::TypedField(api::GetClass("Assembly-CSharp.dll","","UILabel"),
+                                           "mText","System.String");
+        const auto& l = metadata::Layout();
+        auto dialog = game("PartsDialogStoryLog");
+        available.timer = lifecycle && printing && choices && nativeAuto && next &&
+            api::il2cpp_runtime_invoke && api::il2cpp_object_unbox && api::il2cpp_gchandle_new &&
+            api::il2cpp_gchandle_free && api::il2cpp_gchandle_get_target &&
+            (getScene || l.storyMgr_storyScene) && l.print_storyManager && l.print_textLabel &&
+            a.labelText && a.writing && a.automatic && a.waiting && a.enabled && a.fast &&
+            a.voicePage && a.noVoice && a.voice && a.menu && a.menuOpen && a.frame &&
+            Bind(normal,"SkipStory",Skip,skip) && Bind(dialog,"StartShow",ShowLog,showLog) &&
+            Bind(dialog,"StartHide",HideLog,hideLog) && Bind(scene,"Update",Update,update);
+        available.reveal = available.timer && reveal &&
+            Bind(print,"OnCompleteTypewrite",Complete,complete);
+    }
+    registry.Install(available,cfg);
     return true;
 }
 

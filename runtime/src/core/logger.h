@@ -20,18 +20,26 @@ Level GetLevel();
 
 // Opens <modDir>/eris.log (rotating previous eris.log to eris.prev.log).
 // Safe to call once storage bootstrap resolves the active directory.
-// Before InitFile() is called, messages go strictly to Android logcat (or stderr on host).
+// Before InitFile() is called, messages go strictly to the platform log.
 void InitFile(const std::string& modDir, const std::string& fallbackFile = "");
 void CloseFile();
 std::string GetLogPath();
 
-void Write(Level level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+#if defined(__GNUC__) || defined(__clang__)
+#define ERIS_PRINTF(n, args) __attribute__((format(printf, n, args)))
+#else
+#define ERIS_PRINTF(n, args)
+#endif
+
+void Write(Level level, const char* fmt, ...) ERIS_PRINTF(2, 3);
 void WriteV(Level level, const char* fmt, va_list args);
 
-inline void Debug(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-inline void Info(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-inline void Warn(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-inline void Error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+inline void Debug(const char* fmt, ...) ERIS_PRINTF(1, 2);
+inline void Info(const char* fmt, ...) ERIS_PRINTF(1, 2);
+inline void Warn(const char* fmt, ...) ERIS_PRINTF(1, 2);
+inline void Error(const char* fmt, ...) ERIS_PRINTF(1, 2);
+
+#undef ERIS_PRINTF
 
 inline void Debug(const char* fmt, ...) {
     va_list args;

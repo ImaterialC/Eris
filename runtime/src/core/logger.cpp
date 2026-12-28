@@ -1,3 +1,4 @@
+#include "platform/services.h"
 #include "core/logger.h"
 
 #include <algorithm>
@@ -10,16 +11,8 @@
 #include <filesystem>
 #include <mutex>
 
-#if defined(__ANDROID__)
-#include <android/log.h>
-#endif
-
 namespace eris::log {
-
 namespace {
-
-constexpr const char* kLogTag = "Eris";
-
 std::mutex g_mutex;
 FILE* g_file = nullptr;
 std::string g_logPath;
@@ -31,18 +24,6 @@ std::string ToLowerAscii(std::string s) {
     }
     return s;
 }
-
-#if defined(__ANDROID__)
-int ToAndroidPriority(Level level) {
-    switch (level) {
-        case Level::Debug: return ANDROID_LOG_DEBUG;
-        case Level::Info:  return ANDROID_LOG_INFO;
-        case Level::Warn:  return ANDROID_LOG_WARN;
-        case Level::Error: return ANDROID_LOG_ERROR;
-    }
-    return ANDROID_LOG_INFO;
-}
-#endif
 
 FILE* OpenWithRotation(const std::string& path) {
     std::error_code ec;
@@ -68,12 +49,9 @@ FILE* OpenWithRotation(const std::string& path) {
 
 void FormatTimestamp(char* out, size_t outSize) {
     time_t now = std::time(nullptr);
-    struct tm ti{};
-#if defined(_WIN32)
-    localtime_s(&ti, &now);
-#else
-    localtime_r(&now, &ti);
-#endif
+    // All callers hold g_mutex.
+    std::tm ti{};
+    if (auto local = std::localtime(&now)) ti = *local;
     std::snprintf(out, outSize, "%04d-%02d-%02d %02d:%02d:%02d",
                   ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday,
                   ti.tm_hour, ti.tm_min, ti.tm_sec);
@@ -121,11 +99,10 @@ void InitFile(const std::string& modDir, const std::string& fallbackFile) {
         if (g_file) {
             g_logPath = std::move(primary);
         } else {
-#if defined(__ANDROID__)
-            __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                                "Failed to open '%s' (errno=%d: %s)",
-                                primary.c_str(), errno, std::strerror(errno));
-#endif
+            char error[512];
+            std::snprintf(error, sizeof(error), "Failed to open '%s' (errno=%d: %s)",
+                          primary.c_str(), errno, std::strerror(errno));
+            platform::SystemLog(Level::Warn, error);
         }
     }
 
@@ -179,9 +156,7 @@ void WriteV(Level level, const char* fmt, va_list args) {
         buffer[--len] = '\0';
     }
 
-#if defined(__ANDROID__)
-    __android_log_print(ToAndroidPriority(level), kLogTag, "%s", buffer);
-#endif
+    platform::SystemLog(level, buffer);
 
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file) {

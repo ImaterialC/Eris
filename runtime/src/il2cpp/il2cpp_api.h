@@ -99,8 +99,7 @@ struct InitSummary {
     size_t required_missing = 0;
 };
 
-// Resolves libil2cpp.so APIs via declarative table (dlsym -> ELF symtab fallback on libil2cpp.so).
-// Zero hardcoded libunity.so RVAs. Returns true iff all required core exports succeeded.
+// Resolve required and optional exports via platform services.
 bool Init(void* libil2cppHandle);
 InitSummary GetInitSummary();
 void AttachCurrentThread();
