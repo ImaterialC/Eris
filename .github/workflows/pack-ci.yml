@@ -23,6 +23,10 @@ on:
         description: "ImaterialC/PriconneRe-TL git ref to compile"
         required: false
         default: "master"
+      truth_version:
+        description: "Optional JP TruthVersion pin for this build (leave blank for automatic lookup)"
+        required: false
+        type: string
       full_stories:
         description: "Stage target-13 numeric stories alongside JSON for device verification"
         required: false
@@ -87,10 +91,47 @@ jobs:
             https://github.com/ImaterialC/PriconneRe-TL.git /tmp/PriconneRe-TL
 
       - name: Resolve JP TruthVersion once
+        env:
+          VERSION_PIN: ${{ inputs.truth_version }}
+        shell: python
         run: |
-          version=$(curl --fail --silent --show-error --retry 3 https://redive.estertion.win/last_version_jp.json | jq -er '.TruthVersion | tostring')
-          [[ "$version" =~ ^[0-9]+$ ]]
-          echo "TRUTH_VERSION=$version" >> "$GITHUB_ENV"
+          import json
+          import os
+          import re
+          import time
+          from http.client import HTTPException
+          from urllib.request import urlopen
+          from eris_compiler.config import DEFAULT_TRUTH_VERSION_URL
+
+          def validate(value):
+              if not re.fullmatch(r"[1-9][0-9]*", str(value)):
+                  raise ValueError("expected a positive decimal JP TruthVersion")
+              return str(value)
+
+          def resolve():
+              if pin := os.environ.get("VERSION_PIN"):
+                  return validate(pin), "workflow_dispatch"
+              # Expugn also publishes the master_jp.db used by this build.
+              sources = (
+                  (DEFAULT_TRUTH_VERSION_URL, lambda data: data["TruthVersion"]),
+                  ("https://raw.githubusercontent.com/Expugn/priconne-database/master/version.json",
+                   lambda data: data["JP"]["version"]),
+              )
+              for url, extract in sources:
+                  for attempt in range(3):
+                      try:
+                          with urlopen(url, timeout=15) as response:
+                              return validate(extract(json.load(response))), url
+                      except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
+                          print(f"::warning::JP version lookup {url} ({attempt + 1}/3) failed: {exc}")
+                          if attempt < 2:
+                              time.sleep(2 ** attempt)
+              raise SystemExit("Both JP version sources failed. Dispatch with a verified truth_version.")
+
+          version, source = resolve()
+          print(f"JP TruthVersion {version} from {source}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"TRUTH_VERSION={version}", file=env)
 
       - name: Cache master_jp.db
         uses: actions/cache@v4
