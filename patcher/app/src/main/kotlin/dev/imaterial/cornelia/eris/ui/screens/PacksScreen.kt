@@ -25,11 +25,10 @@ internal fun PacksScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionL
             Text("This pack requires runtime $it. Eris bundles ${BuildConfig.ERIS_RUNTIME_VERSION}.",
                 color = MaterialTheme.colorScheme.error)
         }
-        Toggle("Check updates on app open", vm.autoCheck, enabled, vm::toggleAutoCheck)
-        Text("Checks GitHub Releases for the selected repository. Manually imported CI packs stay in place until you confirm an install.",
+        Text("Pack repositories support owner/repo, owner/repo@tag (e.g. ImaterialC/Eris@pack-en-latest), or a direct HTTPS manifest URL.",
             style = MaterialTheme.typography.bodySmall)
-        if (vm.autoCheck && vm.selected.isEmpty()) {
-            Text("Add a repository below to check for updates.", color = MaterialTheme.colorScheme.primary)
+        if (vm.selected.isEmpty()) {
+            Text("Add a repository below to check for pack updates.", color = MaterialTheme.colorScheme.primary)
         }
         vm.repos.forEach { repo ->
             FilterChip(selected = repo == vm.selected, enabled = enabled,
@@ -42,7 +41,7 @@ internal fun PacksScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionL
                 TextButton(onClick = { removing = true }, enabled = enabled) { Text("Remove") }
             }
         }
-        GradientPillButton("Check", Modifier.fillMaxWidth(), enabled && vm.selected.isNotEmpty()) {
+        GradientPillButton("Check selected pack", Modifier.fillMaxWidth(), enabled && vm.selected.isNotEmpty()) {
             vm.previewPack()
         }
         Toggle("Include textures", vm.textures, enabled, vm::toggleTextures)
@@ -60,7 +59,7 @@ internal fun PacksScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionL
         var token by remember { mutableStateOf("") }
         AlertDialog(onDismissRequest = { editor = null }, title = { Text("Pack repository") }, text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("Use owner/repo, a GitHub URL or a direct HTTPS link to eris-pack.json.")
+                Text("Use owner/repo, owner/repo@tag, a GitHub URL, or a direct HTTPS link to eris-pack.json.")
                 OutlinedTextField(input, { input = it }, label = { Text("Repository") }, singleLine = true)
                 OutlinedTextField(token, { token = it }, label = { Text("Optional bearer token") },
                     singleLine = true, visualTransformation = PasswordVisualTransformation())

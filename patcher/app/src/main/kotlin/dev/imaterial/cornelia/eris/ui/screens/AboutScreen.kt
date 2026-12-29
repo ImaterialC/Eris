@@ -33,7 +33,7 @@ private const val GRAPH = "$TRANSLATIONS/graphs/contributors"
 private val downloads = Dispatchers.IO.limitedParallelism(4)
 
 @Composable
-fun AboutScreen(vm: ErisAppViewModel) {
+internal fun AboutScreen(vm: ErisAppViewModel, links: SectionLinks) {
     val context = LocalContext.current
     var sponsor by rememberSaveable { mutableStateOf(false) }
     fun open(url: String) = vm.attempt {
@@ -61,7 +61,30 @@ fun AboutScreen(vm: ErisAppViewModel) {
     }
     CollapsibleGradientCard("About this tool") {
         Text("Patch Priconne JP on ARM64 Android without root and install Schema v1 translation packs.")
-        Text("Eris runtime ${BuildConfig.ERIS_RUNTIME_VERSION}", color = MaterialTheme.colorScheme.primary)
+        val shortCommit = BuildConfig.GIT_SHA.take(7)
+        val runtimeHash = vm.bundledRuntimeSha?.take(8)
+        Text(
+            buildString {
+                append("Eris v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · ${BuildConfig.APP_CHANNEL}")
+                if (shortCommit != "local") append(" · $shortCommit")
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            buildString {
+                append("Eris runtime ${BuildConfig.ERIS_RUNTIME_VERSION}")
+                if (runtimeHash != null) append(" ($runtimeHash)")
+            },
+            color = MaterialTheme.colorScheme.primary,
+        )
+        OutlinedButton(
+            onClick = {
+                links.open(Section.UPDATES)
+                vm.checkAllUpdates(automatic = false)
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Check all updates") }
         if (BuildConfig.INCLUDE_SENBEI) {
             Text("This build includes Senbei for on-device unpacking under AGPL-3.0-only.")
             TextButton(onClick = { open("https://www.gnu.org/licenses/agpl-3.0.html") }) { Text("Read AGPL-3.0") }
