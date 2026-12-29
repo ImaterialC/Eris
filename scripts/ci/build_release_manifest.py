@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate and validate eris-release.json for ImaterialC/Eris GitHub Releases."""
+"""Generate and validate eris-release.json for ImaterialC/Eris-Release GitHub Releases."""
 
 from __future__ import annotations
 
@@ -92,7 +92,7 @@ def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
         "tag": args.tag,
         "commit_sha": args.commit_sha.strip().lower(),
         "published_at": published_at,
-        "release_url": f"https://github.com/ImaterialC/Eris/releases/tag/{args.tag}",
+        "release_url": f"https://github.com/ImaterialC/Eris-Release/releases/tag/{args.tag}",
         "notes": (args.notes or "").strip(),
         "app": {
             "version_name": args.version_name.strip(),

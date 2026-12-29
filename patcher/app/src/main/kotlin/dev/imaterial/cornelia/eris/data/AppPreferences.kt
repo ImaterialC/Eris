@@ -36,18 +36,18 @@ class AppPreferences(context: Context) {
 
     private fun migrateLegacyDefaultRepo() {
         if (prefs.getBoolean(KEY_MIGRATED_DEFAULT_REPO, false)) return
-        if (repos.baseFile.exists()) {
-            val stored = runCatching {
-                repos.openRead().bufferedReader().use { Json.decodeFromString<List<String>>(it.readText()) }
-            }.getOrNull()
-            if (stored == listOf(LEGACY_DEFAULT_REPO)) {
-                repositories = listOf(DEFAULT_REPO)
-                if (prefs.getString("selected", null) == LEGACY_DEFAULT_REPO) {
-                    selected = DEFAULT_REPO
-                }
+        val selectedRepo = prefs.getString("selected", null)
+        if (selectedRepo == null || selectedRepo in LEGACY_DEFAULT_REPOS) {
+            val stored = if (repos.baseFile.exists()) {
+                runCatching {
+                    repos.openRead().bufferedReader().use { Json.decodeFromString<List<String>>(it.readText()) }
+                }.getOrElse { return }
+            } else null
+            val onlyRepo = stored?.singleOrNull()
+            if (stored == null || onlyRepo == DEFAULT_REPO || onlyRepo in LEGACY_DEFAULT_REPOS) {
+                if (onlyRepo in LEGACY_DEFAULT_REPOS) repositories = listOf(DEFAULT_REPO)
+                if (selectedRepo != null) selected = DEFAULT_REPO
             }
-        } else if (prefs.getString("selected", null) == LEGACY_DEFAULT_REPO) {
-            selected = DEFAULT_REPO
         }
         prefs.edit().putBoolean(KEY_MIGRATED_DEFAULT_REPO, true).apply()
     }
@@ -113,9 +113,9 @@ class AppPreferences(context: Context) {
         }
 
     companion object {
-        const val DEFAULT_REPO = "ImaterialC/Eris@pack-en-latest"
-        private const val LEGACY_DEFAULT_REPO = "ImaterialC/PriconneRe-TL"
-        private const val KEY_MIGRATED_DEFAULT_REPO = "migratedDefaultPackRepo"
+        const val DEFAULT_REPO = "ImaterialC/Eris-Release@pack-en-latest"
+        private val LEGACY_DEFAULT_REPOS = setOf("ImaterialC/PriconneRe-TL", "ImaterialC/Eris@pack-en-latest")
+        private const val KEY_MIGRATED_DEFAULT_REPO = "migratedPublicPackRepo"
 
         fun defaultChannel(): UpdateChannel =
             if (BuildConfig.APP_CHANNEL.equals("nightly", ignoreCase = true)) {

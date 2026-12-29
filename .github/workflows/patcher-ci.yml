@@ -37,6 +37,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  RELEASE_REPO: ImaterialC/Eris-Release
+
 jobs:
   jvm-core-and-cli:
     name: JVM Core, Game Bridge & Path 1 CLI
@@ -450,7 +453,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ] && [ -n "$KEYSTORE_B64" ]; then
-            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/eris-release.keystore"
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/eris-release.keystore"
             chmod 600 "$RUNNER_TEMP/eris-release.keystore"
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
@@ -575,7 +578,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ] && [ -n "$KEYSTORE_B64" ]; then
-            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/eris-release.keystore"
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/eris-release.keystore"
             chmod 600 "$RUNNER_TEMP/eris-release.keystore"
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
@@ -644,18 +647,27 @@ jobs:
     concurrency:
       group: publish-eris-release-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'nightly' }}
       cancel-in-progress: false
-    permissions:
-      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Verify signing prerequisites
+      - name: Verify release token and signing prerequisites
         id: prereq
+        env:
+          HAS_TOKEN: ${{ secrets.ERIS_RELEASE_REPO_TOKEN != '' }}
         run: |
           set -euo pipefail
+          if [ "$HAS_TOKEN" != "true" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              echo "::error::Publishing requires ERIS_RELEASE_REPO_TOKEN for $RELEASE_REPO."
+              exit 1
+            fi
+            echo "::warning::Skipping nightly publication because ERIS_RELEASE_REPO_TOKEN is missing."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           SIGNED="${{ needs.android-app-apk.outputs.signed == 'true' && needs.android-app-agpl-free.outputs.signed == 'true' }}"
           if [ "$SIGNED" != "true" ]; then
             if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -724,7 +736,8 @@ jobs:
           cp /tmp/rel/runtime/liberis-arm64-v8a.so "/tmp/release-out/liberis-arm64-v8a-${STAMP}.so"
           cp /tmp/rel/cli/eris-patcher-cli.jar "/tmp/release-out/eris-patcher-cli-${STAMP}.jar"
 
-          NOTES="$(git log -n 5 --pretty=format:'- %h %s')"
+          # Keep private commit subjects out of public manifests.
+          NOTES="Includes Senbei and AGPL-free APKs, the arm64 runtime, and the patcher CLI."
           python3 scripts/ci/build_release_manifest.py \
             --channel "$CHANNEL" \
             --tag "$TAG" \
@@ -752,12 +765,12 @@ jobs:
         if: steps.prereq.outputs.ready == 'true' && steps.stage.outputs.channel == 'nightly'
         id: guard
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.ERIS_RELEASE_REPO_TOKEN }}
         run: |
           set -euo pipefail
-          if gh release view nightly --json assets > /tmp/existing-nightly.json 2>/dev/null; then
+          if gh release view nightly --repo "$RELEASE_REPO" --json assets > /tmp/existing-nightly.json 2>/dev/null; then
             echo "NIGHTLY_EXISTS=true" >> "$GITHUB_ENV"
-            gh release download nightly --pattern eris-release.json --dir /tmp/existing-nightly-manifest || true
+            gh release download nightly --repo "$RELEASE_REPO" --pattern eris-release.json --dir /tmp/existing-nightly-manifest
           else
             echo "NIGHTLY_EXISTS=false" >> "$GITHUB_ENV"
           fi
@@ -768,23 +781,23 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
       - name: Publish rolling nightly prerelease
+        id: publish_nightly
         if: steps.prereq.outputs.ready == 'true' && steps.stage.outputs.channel == 'nightly' && steps.guard.outputs.should_publish == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.ERIS_RELEASE_REPO_TOKEN }}
         run: |
           set -euo pipefail
           STAMP="${{ steps.stage.outputs.stamp }}"
           VER="${{ needs.android-app-apk.outputs.version_name }}"
           CODE="${{ needs.android-app-apk.outputs.version_code }}"
-          NOTES="$(printf 'Automated `main` nightly build (`%s`, versionCode `%s`, commit `%s`).\n\n%s' "$VER" "$CODE" "${{ github.sha }}" "$(jq -r '.notes' /tmp/release-out/eris-release.json)")"
+          NOTES="$(printf 'Automated nightly build (`%s`, versionCode `%s`, commit `%s`).\n\n%s' "$VER" "$CODE" "${{ github.sha }}" "$(jq -r '.notes' /tmp/release-out/eris-release.json)")"
 
           if [ "$NIGHTLY_EXISTS" != "true" ]; then
-            gh release create nightly \
+            gh release create nightly --repo "$RELEASE_REPO" --target main \
               --title "Eris Nightly ($VER)" \
               --notes "$NOTES" \
               --prerelease \
               --latest=false \
-              --target "${{ github.sha }}" \
               "/tmp/release-out/eris-app-senbei-${STAMP}.apk" \
               "/tmp/release-out/eris-app-agpl-free-${STAMP}.apk" \
               "/tmp/release-out/liberis-arm64-v8a-${STAMP}.so" \
@@ -792,17 +805,17 @@ jobs:
               /tmp/release-out/eris-release.json
           else
             # Phase 1: Upload SHA-stamped binaries before updating eris-release.json pointer.
-            gh release upload nightly \
+            gh release upload nightly --repo "$RELEASE_REPO" \
               "/tmp/release-out/eris-app-senbei-${STAMP}.apk" \
               "/tmp/release-out/eris-app-agpl-free-${STAMP}.apk" \
               "/tmp/release-out/liberis-arm64-v8a-${STAMP}.so" \
               "/tmp/release-out/eris-patcher-cli-${STAMP}.jar" \
               --clobber
-            # Phase 2: Flip eris-release.json atomically last.
-            gh release upload nightly /tmp/release-out/eris-release.json --clobber
-            gh release edit nightly --title "Eris Nightly ($VER)" --notes "$NOTES" --prerelease --latest=false
+            # Phase 2: Replace eris-release.json last.
+            gh release upload nightly --repo "$RELEASE_REPO" /tmp/release-out/eris-release.json --clobber
+            gh release edit nightly --repo "$RELEASE_REPO" --title "Eris Nightly ($VER)" --notes "$NOTES" --prerelease --latest=false
             # Phase 3: Prune binaries older than 1 previous build.
-            gh release view nightly --json assets --jq '.assets' > /tmp/nightly-attached.json
+            gh release view nightly --repo "$RELEASE_REPO" --json assets --jq '.assets' > /tmp/nightly-attached.json
             STALE=$(python3 scripts/ci/prune_rolling_assets.py list-stale \
               --kind release \
               --manifest-name eris-release.json \
@@ -811,14 +824,15 @@ jobs:
               --attached-json /tmp/nightly-attached.json)
             for asset in $STALE; do
               echo "Pruning stale nightly asset: $asset"
-              gh release delete-asset nightly "$asset" --yes || true
+              gh release delete-asset nightly --repo "$RELEASE_REPO" "$asset" --yes || true
             done
           fi
 
       - name: Publish immutable stable v* release
+        id: publish_stable
         if: steps.prereq.outputs.ready == 'true' && steps.stage.outputs.channel == 'stable'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.ERIS_RELEASE_REPO_TOKEN }}
         run: |
           set -euo pipefail
           TAG="${{ steps.stage.outputs.tag }}"
@@ -830,7 +844,7 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             FLAGS="--prerelease --latest=false"
           fi
-          gh release create "$TAG" \
+          gh release create "$TAG" --repo "$RELEASE_REPO" --target main \
             --title "Eris $TAG" \
             --notes "$NOTES" \
             $FLAGS \
@@ -839,3 +853,10 @@ jobs:
             "/tmp/release-out/liberis-arm64-v8a-${STAMP}.so" \
             "/tmp/release-out/eris-patcher-cli-${STAMP}.jar" \
             /tmp/release-out/eris-release.json
+
+      - name: Announce published app release privately as Misora
+        if: steps.publish_nightly.outcome == 'success' || steps.publish_stable.outcome == 'success'
+        continue-on-error: true
+        env:
+          ERIS_DISCORD_WEBHOOK_PRIVATE: ${{ secrets.ERIS_DISCORD_WEBHOOK_PRIVATE }}
+        run: python3 scripts/ci/announce_release.py --manifest /tmp/release-out/eris-release.json

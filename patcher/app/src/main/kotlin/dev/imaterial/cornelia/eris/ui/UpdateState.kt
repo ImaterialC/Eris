@@ -154,7 +154,9 @@ internal object UpdateEvaluator {
         }
 
         val installedSha = game.runtimeSha256
-        val remoteRuntime = release?.manifest?.runtime
+        // An older channel cannot supply a runtime upgrade or describe the bundled version.
+        val remoteRuntime = release?.takeUnless { appStatus is AppUpdateStatus.InstalledNewerThanChannel }
+            ?.manifest?.runtime
         val remoteSha = remoteRuntime?.arm64V8a?.sha256
 
         // Prioritize updating the signed Eris app first when remote has a newer runtime AND newer app.
