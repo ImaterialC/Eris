@@ -125,10 +125,32 @@ tasks.named("preBuild") {
     stageSenbei?.let { dependsOn(it) }
 }
 
+// ARSCLib 1.3.1 embeds JVM copies of Android's XML APIs. R8 can rename those
+// interfaces even though Resources.getXml() returns a framework implementation.
+// Filter the app's copy only. The JVM core and CLI need the original JAR.
+val arsclibInput = configurations.create("arsclibInput") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+}
+val androidArsclib = tasks.register<Zip>("prepareAndroidArsclib") {
+    archiveFileName.set("arsclib-android.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("generated/arsclib"))
+    from(zipTree(arsclibInput.elements.map { it.single().asFile }))
+    exclude(
+        "org/xmlpull/v1/**",
+        "android/content/res/XmlResourceParser.class",
+        "android/util/AttributeSet.class",
+    )
+}
+
 dependencies {
     implementation(project(":patcher-core")) {
         exclude(module = "game-bridge")
+        exclude(group = "io.github.reandroid", module = "ARSCLib")
     }
+    add(arsclibInput.name, libs.arsclib)
+    implementation(files(androidArsclib))
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
     implementation("androidx.compose.animation:animation")

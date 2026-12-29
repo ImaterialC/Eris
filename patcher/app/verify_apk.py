@@ -14,6 +14,28 @@ JNI = "lib/arm64-v8a/libsenbei_jni.so"
 RUNTIME = "assets/runtime/arm64-v8a/liberis.so"
 BRIDGE = "dev/imaterial/cornelia/eris/bridge/eris-bridge.dex"
 SIGNER_SHA_RE = re.compile(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})")
+PLATFORM_XML_CLASS = re.compile(
+    r"(?:android\.content\.res\.XmlResourceParser|android\.util\.AttributeSet|"
+    r"(?:org\.xmlpull\.v1|org\.xml\.sax|org\.w3c\.dom|javax\.xml\.parsers)\.\S+)"
+)
+
+
+def verify_r8_mapping(mapping: Path) -> None:
+    # Only class headers identify program classes. Framework references in
+    # method signatures are expected, and DEX names may already be obfuscated.
+    found_class = False
+    with mapping.open(encoding="utf-8") as lines:
+        for line in lines:
+            if line.startswith("#") or line[0].isspace() or not line.rstrip().endswith(":"):
+                continue
+            original, arrow, _ = line.partition(" -> ")
+            if not arrow:
+                continue
+            found_class = True
+            if PLATFORM_XML_CLASS.fullmatch(original):
+                raise ValueError(f"R8 processed platform XML class {original} as app code in {mapping}")
+    if not found_class:
+        raise ValueError(f"No R8 class mappings found in {mapping}")
 
 
 def verify_signature(apk: Path, apksigner: str) -> str:
@@ -65,8 +87,11 @@ if __name__ == "__main__":
     parser.add_argument("--verify-signature", action="store_true")
     parser.add_argument("--apksigner", default="apksigner")
     parser.add_argument("--write-signer-sha", type=Path, default=None)
+    parser.add_argument("--r8-mapping", type=Path)
     parser.add_argument("apk", type=Path)
     args = parser.parse_args()
+    if args.r8_mapping is not None:
+        verify_r8_mapping(args.r8_mapping)
     verify(args.apk, args.senbei == "true")
     if args.verify_signature:
         digest = verify_signature(args.apk, args.apksigner)
