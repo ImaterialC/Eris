@@ -2,3 +2,5 @@ Apk/jp.co.cygames.princessconnectredive-327.xapk
 Apk/jp.co.cygames.princessconnectredive-327-config.arm64_v8a-121603163-1795783569.apk
 Apk/jp.co.cygames.princessconnectredive-330-config.arm64_v8a-121447515-1797995577.apk
 Apk/jp.co.cygames.princessconnectredive-330.xapk
+__pycache__/
+*.py[cod]

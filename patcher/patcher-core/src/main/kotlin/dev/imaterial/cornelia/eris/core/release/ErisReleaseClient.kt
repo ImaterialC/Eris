@@ -14,10 +14,10 @@ class NoReleasePublishedException(
 ) : IOException(message)
 
 /**
- * Zero-API-quota GitHub Release client pinned to `ImaterialC/Eris` for app & runtime updates.
+ * Zero-API-quota GitHub Release client pinned to `ImaterialC/Eris-Release` for app & runtime updates.
  *
- * - Stable: `https://github.com/ImaterialC/Eris/releases/latest/download/eris-release.json`
- * - Nightly: `https://github.com/ImaterialC/Eris/releases/download/nightly/eris-release.json`
+ * - Stable: `https://github.com/ImaterialC/Eris-Release/releases/latest/download/eris-release.json`
+ * - Nightly: `https://github.com/ImaterialC/Eris-Release/releases/download/nightly/eris-release.json`
  */
 class ErisReleaseClient(
     private val httpClient: OkHttpClient = GitHubReleaseClient.defaultClient(),
@@ -84,7 +84,7 @@ class ErisReleaseClient(
     )
 
     companion object {
-        const val OFFICIAL_REPO = "ImaterialC/Eris"
+        const val OFFICIAL_REPO = "ImaterialC/Eris-Release"
         const val MANIFEST_FILENAME = "eris-release.json"
 
         fun manifestUrlFor(channel: UpdateChannel): String = when (channel) {

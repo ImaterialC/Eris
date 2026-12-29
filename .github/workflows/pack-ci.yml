@@ -48,6 +48,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RELEASE_REPO: ImaterialC/Eris-Release
+
 jobs:
   compiler-unit-and-contract:
     name: Compiler Tests & C++ Contract Parity
@@ -87,22 +90,40 @@ jobs:
       compiler_sha: ${{ steps.resolve.outputs.compiler_sha }}
       retl_sha: ${{ steps.resolve.outputs.retl_sha }}
     steps:
+      - name: Check public release credentials
+        id: prereq
+        if: github.event_name == 'schedule' || inputs.publish_release == true
+        env:
+          HAS_TOKEN: ${{ secrets.ERIS_RELEASE_REPO_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            if [ "$GITHUB_EVENT_NAME" == workflow_dispatch ]; then
+              echo "::error::Publishing requires ERIS_RELEASE_REPO_TOKEN for $RELEASE_REPO."
+              exit 1
+            fi
+            echo "::warning::Skipping scheduled pack build and publication because ERIS_RELEASE_REPO_TOKEN is missing."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.prereq.outputs.skip != 'true'
 
       - uses: actions/setup-python@v5
+        if: steps.prereq.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
       - name: Install compiler (minimal)
+        if: steps.prereq.outputs.skip != 'true'
         run: pip install -e "./compiler"
 
       - name: Resolve Re-TL HEAD, TruthVersion, compiler_sha & compare with pack-en-latest
+        if: steps.prereq.outputs.skip != 'true'
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
           RETL_REF: ${{ inputs.retl_ref || 'master' }}
           VERSION_PIN: ${{ inputs.truth_version }}
-          REPO: ${{ github.repository }}
         shell: python
         run: |
           import hashlib
@@ -156,7 +177,7 @@ jobs:
 
           should_build = True
           if os.environ["EVENT_NAME"] == "schedule":
-              url = f"https://github.com/{os.environ['REPO']}/releases/download/pack-en-latest/eris-pack.json"
+              url = f"https://github.com/{os.environ['RELEASE_REPO']}/releases/download/pack-en-latest/eris-pack.json"
               try:
                   req = Request(url, headers={"User-Agent": "ProjectEris-PackCI/1"})
                   with urlopen(req, timeout=15) as resp:
@@ -314,12 +335,10 @@ jobs:
   publish-pack-release:
     name: Publish Rolling EN Pack Release (pack-en-latest)
     needs: [check-pack-inputs, build-en-pack]
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.skip_textures != true)
+    if: (github.event_name == 'schedule' && needs.check-pack-inputs.outputs.should_build == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.skip_textures != true)
     concurrency:
       group: publish-pack-en-latest
       cancel-in-progress: false
-    permissions:
-      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -332,12 +351,12 @@ jobs:
       - name: Fetch existing pack-en-latest manifest (if any) & check freshness
         id: guard
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.ERIS_RELEASE_REPO_TOKEN }}
         run: |
           set -euo pipefail
-          if gh release view pack-en-latest --json assets > /tmp/existing-assets.json 2>/dev/null; then
+          if gh release view pack-en-latest --repo "$RELEASE_REPO" --json assets > /tmp/existing-assets.json 2>/dev/null; then
             echo "RELEASE_EXISTS=true" >> "$GITHUB_ENV"
-            gh release download pack-en-latest --pattern eris-pack.json --dir /tmp/existing-pack || true
+            gh release download pack-en-latest --repo "$RELEASE_REPO" --pattern eris-pack.json --dir /tmp/existing-pack
           else
             echo "RELEASE_EXISTS=false" >> "$GITHUB_ENV"
             echo '{"assets":[]}' > /tmp/existing-assets.json
@@ -348,20 +367,21 @@ jobs:
             --existing /tmp/existing-pack/eris-pack.json \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Publish pack-en-latest release (two-phase atomic upload, --latest=false)
+      - name: Publish pack-en-latest release (two-phase upload, --latest=false)
+        id: publish_pack
         if: steps.guard.outputs.should_publish == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.ERIS_RELEASE_REPO_TOKEN }}
         run: |
           set -euo pipefail
           PACK_VER="$(jq -r '.version' /tmp/pack-release/eris-pack.json)"
           UPSTREAM_SHA="$(jq -r '.upstream_commit' /tmp/pack-release/eris-pack.json)"
           TRUTH_VER="$(jq -r '.capabilities.truth_version // "unknown"' /tmp/pack-release/eris-pack.json)"
           STORIES="$(jq -r '.capabilities.android_story_bundles // 0' /tmp/pack-release/eris-pack.json)"
-          NOTES="$(printf 'Automated EN translation pack (`%s`).\n\n- Upstream `PriconneRe-TL`: `%s`\n- JP TruthVersion: `%s`\n- Android Story Bundles: `%s`\n- Feed URL: `ImaterialC/Eris@pack-en-latest`' "$PACK_VER" "$UPSTREAM_SHA" "$TRUTH_VER" "$STORIES")"
+          NOTES="$(printf 'Automated EN translation pack (`%s`).\n\n- Upstream `PriconneRe-TL`: `%s`\n- JP TruthVersion: `%s`\n- Android Story Bundles: `%s`\n- Feed URL: `ImaterialC/Eris-Release@pack-en-latest`' "$PACK_VER" "$UPSTREAM_SHA" "$TRUTH_VER" "$STORIES")"
 
           if [ "$RELEASE_EXISTS" != "true" ]; then
-            gh release create pack-en-latest \
+            gh release create pack-en-latest --repo "$RELEASE_REPO" --target main \
               --title "Translation Pack · EN (Latest)" \
               --notes "$NOTES" \
               --latest=false \
@@ -369,12 +389,12 @@ jobs:
               /tmp/pack-release/eris-pack.json
           else
             # Phase 1: Upload hash-stamped ZIPs before updating eris-pack.json pointer.
-            gh release upload pack-en-latest /tmp/pack-release/eris-pack-en-*.zip --clobber
-            # Phase 2: Atomically flip eris-pack.json last.
-            gh release upload pack-en-latest /tmp/pack-release/eris-pack.json --clobber
-            gh release edit pack-en-latest --title "Translation Pack · EN (Latest)" --notes "$NOTES" --latest=false
+            gh release upload pack-en-latest --repo "$RELEASE_REPO" /tmp/pack-release/eris-pack-en-*.zip --clobber
+            # Phase 2: Replace eris-pack.json last.
+            gh release upload pack-en-latest --repo "$RELEASE_REPO" /tmp/pack-release/eris-pack.json --clobber
+            gh release edit pack-en-latest --repo "$RELEASE_REPO" --title "Translation Pack · EN (Latest)" --notes "$NOTES" --latest=false
             # Phase 3: Prune ZIPs older than 1 previous build.
-            gh release view pack-en-latest --json assets --jq '.assets' > /tmp/attached-after.json
+            gh release view pack-en-latest --repo "$RELEASE_REPO" --json assets --jq '.assets' > /tmp/attached-after.json
             STALE=$(python3 scripts/ci/prune_rolling_assets.py list-stale \
               --kind pack \
               --manifest-name eris-pack.json \
@@ -383,6 +403,13 @@ jobs:
               --attached-json /tmp/attached-after.json)
             for asset in $STALE; do
               echo "Pruning stale pack asset: $asset"
-              gh release delete-asset pack-en-latest "$asset" --yes || true
+              gh release delete-asset pack-en-latest --repo "$RELEASE_REPO" "$asset" --yes || true
             done
           fi
+
+      - name: Announce published EN pack privately as Misora
+        if: steps.publish_pack.outcome == 'success'
+        continue-on-error: true
+        env:
+          ERIS_DISCORD_WEBHOOK_PRIVATE: ${{ secrets.ERIS_DISCORD_WEBHOOK_PRIVATE }}
+        run: python3 scripts/ci/announce_release.py --manifest /tmp/pack-release/eris-pack.json

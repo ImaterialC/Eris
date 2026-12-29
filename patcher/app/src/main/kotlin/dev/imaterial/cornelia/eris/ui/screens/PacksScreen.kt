@@ -25,7 +25,7 @@ internal fun PacksScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionL
             Text("This pack requires runtime $it. Eris bundles ${BuildConfig.ERIS_RUNTIME_VERSION}.",
                 color = MaterialTheme.colorScheme.error)
         }
-        Text("Pack repositories support owner/repo, owner/repo@tag (e.g. ImaterialC/Eris@pack-en-latest), or a direct HTTPS manifest URL.",
+        Text("Pack repositories support owner/repo, owner/repo@tag (e.g. ImaterialC/Eris-Release@pack-en-latest), or a direct HTTPS manifest URL.",
             style = MaterialTheme.typography.bodySmall)
         if (vm.selected.isEmpty()) {
             Text("Add a repository below to check for pack updates.", color = MaterialTheme.colorScheme.primary)

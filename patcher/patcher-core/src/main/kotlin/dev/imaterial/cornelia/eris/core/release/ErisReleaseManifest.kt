@@ -71,7 +71,7 @@ object ErisReleaseManifestParser {
     private val ASSET_REGEX = Regex("^[A-Za-z0-9._-]+$")
     private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
     private val COMMIT_REGEX = Regex("^[0-9a-f]{40}$")
-    private val RELEASE_URL_REGEX = Regex("^https://github\\.com/ImaterialC/Eris/releases/tag/[A-Za-z0-9._-]+$")
+    private val RELEASE_URL_REGEX = Regex("^https://github\\.com/ImaterialC/Eris-Release/releases/tag/[A-Za-z0-9._-]+$")
 
     val json: Json = Json {
         ignoreUnknownKeys = true
