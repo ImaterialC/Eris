@@ -197,6 +197,16 @@ class ApkCoreTest {
     }
 
     @Test
+    fun inspectsBinaryIntegerVersionCode(@TempDir tmp: File) {
+        val apk = File(tmp, "nightly.apk")
+        ZipOutputStream(apk.outputStream()).use { zip ->
+            zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zip.write(buildMinimalBinaryAndroidManifest())
+        }
+        assertEquals(560L, InputSplitDetector.inspectApk(apk).versionCode)
+    }
+
+    @Test
     fun detectsXapkWithoutManifestJson(@TempDir tmp: File) {
         val xapk = File(tmp, "stock.xapk")
         ZipOutputStream(xapk.outputStream()).use { zos ->
@@ -235,18 +245,19 @@ class ApkCoreTest {
 
     /**
      * Builds a minimal valid Android binary XML (AXML) manifest:
-     * `<manifest xmlns:android="..." package="dev.imaterial.eris.test"><uses-sdk android:minSdkVersion="24"/><application/></manifest>`
+     * `<manifest xmlns:android="..." android:versionCode="560" package="dev.imaterial.eris.test"><uses-sdk android:minSdkVersion="24"/><application/></manifest>`
      */
     private fun buildMinimalBinaryAndroidManifest(): ByteArray {
         val strings = listOf(
             "minSdkVersion",
-            "http://schemas.android.com/apk/res/android",
+            "versionCode",
             "android",
             "manifest",
             "package",
             "dev.imaterial.eris.test",
             "uses-sdk",
             "application",
+            "http://schemas.android.com/apk/res/android",
         )
 
         // 1. String pool chunk (UTF-16LE)
@@ -280,12 +291,13 @@ class ApkCoreTest {
             for (b in encodedStrings) put(b)
         }.array()
 
-        // 2. Resource map chunk (maps string[0]="minSdkVersion" -> 0x0101020c)
-        val resMapBuf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).apply {
+        // 2. Resource map for the first two string pool entries.
+        val resMapBuf = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).apply {
             putShort(0x0180) // RES_XML_RESOURCE_MAP_TYPE
             putShort(8)
-            putInt(12)
-            putInt(0x0101020c)
+            putInt(capacity())
+            putInt(0x0101020c) // minSdkVersion
+            putInt(0x0101021b) // versionCode
         }.array()
 
         fun nsChunk(type: Int, line: Int): ByteArray =
@@ -296,7 +308,7 @@ class ApkCoreTest {
                 putInt(line)
                 putInt(-1)
                 putInt(2) // "android"
-                putInt(1) // "http://schemas.android.com/apk/res/android"
+                putInt(8) // "http://schemas.android.com/apk/res/android"
             }.array()
 
         fun startElem(
@@ -347,8 +359,8 @@ class ApkCoreTest {
             spBuf,
             resMapBuf,
             nsChunk(0x0100, 1),
-            startElem(2, 3, listOf(Triple(-1, 4, 0x03 to 5)), listOf(5)),
-            startElem(3, 6, listOf(Triple(1, 0, 0x10 to 24)), listOf(-1)),
+            startElem(2, 3, listOf(Triple(8, 1, 0x10 to 560), Triple(-1, 4, 0x03 to 5)), listOf(-1, 5)),
+            startElem(3, 6, listOf(Triple(8, 0, 0x10 to 24)), listOf(-1)),
             endElem(3, 6),
             startElem(4, 7),
             endElem(4, 7),
