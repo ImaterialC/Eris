@@ -415,6 +415,14 @@ class ParsedCorpus:
     text_id_overrides: dict[str, str] = field(default_factory=dict)
     skipped_files: list[str] = field(default_factory=list)
     regex_compile_errors: list[str] = field(default_factory=list)
+    # Separate from the shared maps. None marks conflicting literal translations.
+    masterdb_literals: dict[str, Optional[str]] = field(default_factory=dict)
+
+    def preferred_master_literal(self, src: str) -> Optional[str]:
+        key = normalize_newlines(normalize_playername(src))
+        if key in self.masterdb_literals:
+            return self.masterdb_literals[key]
+        return self.masterdb_literals.get(key.strip())
 
     def build_regex_matcher(self) -> RegexMatcher:
         return RegexMatcher(self.regex_rules)
@@ -455,6 +463,7 @@ def _register_pair(
     raw_val: str,
     *,
     is_credit: bool = False,
+    prefer_master: bool = False,
 ) -> None:
     key = normalize_newlines(normalize_playername(raw_key))
     val = normalize_newlines(normalize_playername(raw_val))
@@ -463,6 +472,8 @@ def _register_pair(
     if has_unexpanded_backreferences(val):
         return
 
+    if prefer_master and corpus.masterdb_literals.setdefault(key, val) != val:
+        corpus.masterdb_literals[key] = None
     target_map[key] = val
     corpus.global_map.setdefault(key, val)
 
@@ -689,7 +700,9 @@ def parse_translation_corpus(
                         fn,
                         key,
                         val,
-                        lambda tgt, k, v, credit: _register_pair(corpus, tgt, k, v, is_credit=credit),
+                        lambda tgt, k, v, credit, prefer=top_cat == "0_MasterDB": _register_pair(
+                            corpus, tgt, k, v, is_credit=credit, prefer_master=prefer,
+                        ),
                     )
 
     text_id_path = other_dir / "text_id.txt"
