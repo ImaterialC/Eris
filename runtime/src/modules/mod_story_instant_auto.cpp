@@ -45,7 +45,16 @@ void StoryInstantAuto::ApplyConfig(StoryConfig config, bool valid, Capabilities 
 void StoryInstantAuto::Reset() {
     page_ = 0;
     read_ms_ = 0;
+    start_frame_ = 0;
+    last_ms_ = 0;
+    elapsed_ = 0;
+    ended_at_ = -1;
     armed_ = false;
+    blocked_ = false;
+    heard_ = false;
+    expected_ = false;
+    last_playing_ = false;
+    voice_timed_out_ = false;
 }
 
 bool StoryInstantAuto::OnPrintReady(uint64_t page, bool writing) {
@@ -65,14 +74,18 @@ void StoryInstantAuto::Arm(const Tick& tick) {
     ended_at_ = -1;
     expected_ = tick.expect_voice;
     heard_ = tick.playing;
+    last_playing_ = tick.playing;
+    voice_timed_out_ = false;
 }
 
-void StoryInstantAuto::OnPageRevealed(const Tick& tick, std::string_view text) {
-    if (!active_.timer || !page_ || tick.page != page_ || read_ms_) return;
-    auto count = std::min<size_t>(VisibleGraphemes(text), config_.auto_max_wait_ms);
+RevealSummary StoryInstantAuto::OnPageRevealed(const Tick& tick, std::string_view text) {
+    if (!active_.timer || !page_ || tick.page != page_ || read_ms_) return {};
+    const size_t chars = VisibleGraphemes(text);
+    const auto count = std::min<size_t>(chars, config_.auto_max_wait_ms);
     read_ms_ = std::clamp(config_.auto_base_wait_ms + int(count) * config_.auto_ms_per_char,
                           config_.auto_min_wait_ms, config_.auto_max_wait_ms);
     Arm(tick);
+    return {chars, read_ms_};
 }
 
 void StoryInstantAuto::OnVoiceEnd(uint64_t page, int64_t now_ms) {
@@ -81,30 +94,46 @@ void StoryInstantAuto::OnVoiceEnd(uint64_t page, int64_t now_ms) {
         ended_at_ = elapsed_ + std::max<int64_t>(0, now_ms - last_ms_);
 }
 
-bool StoryInstantAuto::OnTick(const Tick& tick) {
-    if (!read_ms_ || tick.page != page_) return false;
+TickTrace StoryInstantAuto::Step(const Tick& tick) {
+    TickTrace trace{};
+    if (!read_ms_ || tick.page != page_) return trace;
     if (!tick.automatic || !armed_) {
         Arm(tick);
-        return false;
+        trace.elapsed_ms = elapsed_;
+        trace.read_ms = read_ms_;
+        return trace;
     }
     if (!blocked_ && !tick.blocked && tick.now_ms > last_ms_)
         elapsed_ += tick.now_ms - last_ms_;
     blocked_ = tick.blocked;
     last_ms_ = tick.now_ms;
     expected_ |= tick.expect_voice;
+    if (tick.playing != last_playing_) {
+        trace.voice_changed = true;
+        trace.voice_playing = tick.playing;
+        last_playing_ = tick.playing;
+    }
     if (tick.playing) {
         heard_ = true;
         ended_at_ = -1;
     } else if (heard_ && ended_at_ < 0) {
         ended_at_ = elapsed_;
     }
-    if (blocked_ || tick.frame == start_frame_ || elapsed_ < read_ms_) return false;
-    if (elapsed_ < config_.auto_voice_timeout_ms) {
-        if (tick.playing || (expected_ && !heard_ && elapsed_ < 1000)) return false;
-        if (heard_ && elapsed_ - ended_at_ < config_.auto_post_voice_pad_ms) return false;
+    trace.elapsed_ms = elapsed_;
+    trace.read_ms = read_ms_;
+    const bool voice_waiting =
+        tick.playing ||
+        (expected_ && !heard_ && elapsed_ < 1000) ||
+        (heard_ && elapsed_ - ended_at_ < config_.auto_post_voice_pad_ms);
+    if (!blocked_ && voice_waiting && elapsed_ >= config_.auto_voice_timeout_ms && !voice_timed_out_) {
+        voice_timed_out_ = true;
+        trace.voice_timeout = true;
     }
+    if (blocked_ || tick.frame == start_frame_ || elapsed_ < read_ms_) return trace;
+    if (voice_waiting && elapsed_ < config_.auto_voice_timeout_ms) return trace;
+    trace.advance = true;
     Reset();
-    return true;
+    return trace;
 }
 
 }  // namespace eris::modules

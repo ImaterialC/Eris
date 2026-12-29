@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "patcher/**"
+      - "runtime/**"
       - ".github/workflows/patcher-ci.yml"
   pull_request:
     paths:

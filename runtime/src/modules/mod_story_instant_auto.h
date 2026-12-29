@@ -34,6 +34,42 @@ constexpr PrintReentry ClassifyPrintReentry(bool same_target, bool printing, boo
     return PrintReentry::Rotate;
 }
 
+enum BlockerBits : uint32_t {
+    kBlockNone = 0,
+    kBlockBacklog = 1u << 0,
+    kBlockNotWaiting = 1u << 1,
+    kBlockFeedBusy = 1u << 2,
+};
+
+// JP 330 libil2cpp.so polarity:
+// - StoryManager.IsWaitTouchFeedPage() (0x048bb4a4) returns true iff !IsEnableFeedPage()
+//   and current command is CommandNumber.TOUCH (10).
+// - StoryManagerBase<T>.IsEnableFeedPage() (0x081c2948) returns true while busy/skippable
+//   and false when ready to advance (StoryScene.updateAutoPlayStory @ 0x049b7a0c exits on true).
+// - StoryMenu.get_IsOpen() (0x049b4c1c) is the non-blocking top-right menu drawer and is
+//   not checked by StoryScene.updateAutoPlayStory().
+constexpr uint32_t StoryBlockerMask(bool backlog, bool wait_touch_feed, bool enable_feed_busy) {
+    uint32_t mask = kBlockNone;
+    if (backlog) mask |= kBlockBacklog;
+    if (!wait_touch_feed) mask |= kBlockNotWaiting;
+    if (enable_feed_busy) mask |= kBlockFeedBusy;
+    return mask;
+}
+
+struct RevealSummary {
+    size_t chars = 0;
+    int read_ms = 0;
+};
+
+struct TickTrace {
+    bool advance = false;
+    bool voice_changed = false;
+    bool voice_playing = false;
+    bool voice_timeout = false;
+    int64_t elapsed_ms = 0;
+    int read_ms = 0;
+};
+
 size_t VisibleGraphemes(std::string_view dialogue);
 
 class StoryInstantAuto {
@@ -43,9 +79,10 @@ public:
     Health Status() const { return health_; }
     Capabilities Active() const { return active_; }
     bool OnPrintReady(uint64_t page, bool writing);
-    void OnPageRevealed(const Tick& tick, std::string_view text);
+    RevealSummary OnPageRevealed(const Tick& tick, std::string_view text);
     void OnVoiceEnd(uint64_t page, int64_t now_ms);
-    bool OnTick(const Tick& tick);
+    TickTrace Step(const Tick& tick);
+    bool OnTick(const Tick& tick) { return Step(tick).advance; }
     void Reset();
 
 private:
@@ -58,5 +95,6 @@ private:
     int start_frame_ = 0;
     int64_t last_ms_ = 0, elapsed_ = 0, ended_at_ = -1;
     bool armed_ = false, blocked_ = false, heard_ = false, expected_ = false;
+    bool last_playing_ = false, voice_timed_out_ = false;
 };
 }  // namespace eris::modules
