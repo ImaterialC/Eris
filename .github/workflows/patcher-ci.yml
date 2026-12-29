@@ -39,6 +39,7 @@ permissions:
 
 env:
   RELEASE_REPO: ImaterialC/Eris-Release
+  R8_MAPPING: patcher/app/build/outputs/mapping/release/mapping.txt
 
 jobs:
   jvm-core-and-cli:
@@ -463,6 +464,7 @@ jobs:
         run: |
           grep -Einr 'umamusume|tracen|hachimi|libsu|hachidroid|\bUPE\b' patcher/app/src && exit 1 || test "$?" = 1
       - name: Assemble debug and R8 release
+        id: assemble
         env:
           ERIS_ANDROID_KEYSTORE_FILE: ${{ steps.signing.outputs.signed == 'true' && format('{0}/eris-release.keystore', runner.temp) || '' }}
           ERIS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ERIS_ANDROID_KEYSTORE_PASSWORD }}
@@ -488,17 +490,25 @@ jobs:
             REL_APK="patcher/app/build/outputs/apk/release/app-release.apk"
             "$BT/zipalign" -c -P 16 -v 4 "$REL_APK"
             python3 patcher/app/verify_apk.py --senbei true --verify-signature \
+              --r8-mapping "$R8_MAPPING" \
               --apksigner "$BT/apksigner" \
               --write-signer-sha patcher/app/build/outputs/apk/release/signer-sha256.txt \
               "$REL_APK"
           else
             REL_APK="patcher/app/build/outputs/apk/release/app-release-unsigned.apk"
             "$BT/zipalign" -c -P 16 -v 4 "$REL_APK"
-            python3 patcher/app/verify_apk.py --senbei true "$REL_APK"
+            python3 patcher/app/verify_apk.py --senbei true --r8-mapping "$R8_MAPPING" "$REL_APK"
           fi
       - name: Clean temporary keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/eris-release.keystore"
+      - name: Archive Senbei R8 mapping for retrace
+        if: always() && steps.assemble.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eris-android-app-senbei-r8-mapping-${{ github.sha }}
+          path: ${{ env.R8_MAPPING }}
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: eris-android-app-debug
@@ -585,6 +595,7 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Assemble debug, release, and run app unit tests without JNI
+        id: assemble
         env:
           ERIS_ANDROID_KEYSTORE_FILE: ${{ steps.signing.outputs.signed == 'true' && format('{0}/eris-release.keystore', runner.temp) || '' }}
           ERIS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ERIS_ANDROID_KEYSTORE_PASSWORD }}
@@ -609,17 +620,25 @@ jobs:
             REL_APK="patcher/app/build/outputs/apk/release/app-release.apk"
             "$BT/zipalign" -c -P 16 -v 4 "$REL_APK"
             python3 patcher/app/verify_apk.py --senbei false --verify-signature \
+              --r8-mapping "$R8_MAPPING" \
               --apksigner "$BT/apksigner" \
               --write-signer-sha patcher/app/build/outputs/apk/release/signer-sha256.txt \
               "$REL_APK"
           else
             REL_APK="patcher/app/build/outputs/apk/release/app-release-unsigned.apk"
             "$BT/zipalign" -c -P 16 -v 4 "$REL_APK"
-            python3 patcher/app/verify_apk.py --senbei false "$REL_APK"
+            python3 patcher/app/verify_apk.py --senbei false --r8-mapping "$R8_MAPPING" "$REL_APK"
           fi
       - name: Clean temporary keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/eris-release.keystore"
+      - name: Archive AGPL-free R8 mapping for retrace
+        if: always() && steps.assemble.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eris-android-app-agpl-free-r8-mapping-${{ github.sha }}
+          path: ${{ env.R8_MAPPING }}
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: eris-android-app-agpl-free-debug
