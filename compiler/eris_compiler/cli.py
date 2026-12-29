@@ -75,6 +75,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--cache-dir", type=Path, default=None, help="Cache directory for opt-in downloads")
     p_build.add_argument("--emit-unpacked", type=Path, default=None, help="Emit extracted <dir>/translations/ tree")
     p_build.add_argument(
+        "--compiler-sha",
+        default=None,
+        help="Optional compiler/specs tree hash recorded in capabilities.compiler_sha",
+    )
+    p_build.add_argument(
+        "--stamp-archives",
+        action="store_true",
+        help="Append 8-char SHA-256 suffix to tier ZIP filenames for race-free rolling releases",
+    )
+    p_build.add_argument(
         "--no-verify-font-objects",
         action="store_true",
         help="Skip UnityPy Font asset check (header-only stubs/tests only)",
@@ -138,6 +148,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             version_override=args.version,
             cache_dir=args.cache_dir,
             emit_unpacked=args.emit_unpacked,
+            compiler_sha=args.compiler_sha,
+            stamp_archives=args.stamp_archives,
         )
         report = build_pack(opts, verify_font_objects=not args.no_verify_font_objects)
         print(

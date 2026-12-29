@@ -294,6 +294,26 @@ def build_pack(
             "texture2d": tex_counts["texture2d"],
         }
 
+        android_story_bundles = sum(
+            1 for b in bundles_res.staged_bundles if b.startswith("story_bundles/android/")
+        )
+        resolved_truth_version = opts.truth_version
+        if not resolved_truth_version:
+            for plat in ("Android", "Windows"):
+                meta = evidence.get(plat)
+                if isinstance(meta, dict) and meta.get("truth_version"):
+                    resolved_truth_version = str(meta["truth_version"])
+                    break
+
+        capabilities: dict[str, Any] = {
+            "android_story_bundles": android_story_bundles,
+            "full_stories": bool(opts.passthrough_story_bundles and android_story_bundles > 0),
+        }
+        if resolved_truth_version:
+            capabilities["truth_version"] = str(resolved_truth_version)
+        if opts.compiler_sha:
+            capabilities["compiler_sha"] = str(opts.compiler_sha)
+
         base_manifest: dict[str, Any] = {
             "schema_version": 1,
             "id": opts.profile.id,
@@ -313,6 +333,7 @@ def build_pack(
             },
             "generated_at": generated_at,
             "counts": counts,
+            "capabilities": capabilities,
         }
 
         # 7. Finalize core tier checksums & embedded manifest (anti-cycle: omits tiers).
@@ -332,7 +353,14 @@ def build_pack(
 
         lang_slug = opts.profile.language.lower()
         core_zip_name = f"eris-pack-{lang_slug}-core.zip"
-        core_size, core_sha, core_files = _write_deterministic_zip(core_dir, out_dir / core_zip_name)
+        core_zip_path = out_dir / core_zip_name
+        core_size, core_sha, core_files = _write_deterministic_zip(core_dir, core_zip_path)
+        if opts.stamp_archives:
+            core_zip_name = f"eris-pack-{lang_slug}-core-{core_sha[:8]}.zip"
+            stamped_core = out_dir / core_zip_name
+            if stamped_core.exists():
+                stamped_core.unlink()
+            core_zip_path.rename(stamped_core)
 
         tiers: dict[str, Any] = {
             "core": {
@@ -353,9 +381,16 @@ def build_pack(
                 encoding="utf-8",
             )
             tex_zip_name = f"eris-pack-{lang_slug}-textures.zip"
+            tex_zip_path = out_dir / tex_zip_name
             tex_size, tex_sha, tex_files = _write_deterministic_zip(
-                tex_stage_dir, out_dir / tex_zip_name
+                tex_stage_dir, tex_zip_path
             )
+            if opts.stamp_archives:
+                tex_zip_name = f"eris-pack-{lang_slug}-textures-{tex_sha[:8]}.zip"
+                stamped_tex = out_dir / tex_zip_name
+                if stamped_tex.exists():
+                    stamped_tex.unlink()
+                tex_zip_path.rename(stamped_tex)
             tiers["textures"] = {
                 "archive": tex_zip_name,
                 "size_bytes": tex_size,
@@ -403,6 +438,7 @@ def build_pack(
                 "include_texture_dirs": opts.effective_include_texture_dirs,
             },
             "counts": counts,
+            "capabilities": capabilities,
             "master_extraction": dict(extraction.diagnostics, source=master_source),
             "delta_master_tables": master_res.delta_table_count,
             "included_fonts": fonts_res.included_fonts,

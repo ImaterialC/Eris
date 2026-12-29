@@ -1,4 +1,4 @@
-name: Pack CI (Eris Compiler & Pack Spec)
+name: Pack CI (Eris Compiler, Pack Spec & Pack Releases)
 
 on:
   push:
@@ -7,6 +7,7 @@ on:
       - "docs/specs/**"
       - "runtime/src/data/**"
       - "runtime/tests/test_translation_store.cpp"
+      - "scripts/ci/**"
       - ".github/workflows/pack-ci.yml"
   pull_request:
     paths:
@@ -14,9 +15,10 @@ on:
       - "docs/specs/**"
       - "runtime/src/data/**"
       - "runtime/tests/test_translation_store.cpp"
+      - "scripts/ci/**"
       - ".github/workflows/pack-ci.yml"
   schedule:
-    - cron: "0 4 * * 1"
+    - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       retl_ref:
@@ -28,12 +30,17 @@ on:
         required: false
         type: string
       full_stories:
-        description: "Stage target-13 numeric stories alongside JSON for device verification"
+        description: "Stage target-13 numeric stories alongside JSON"
+        required: false
+        type: boolean
+        default: true
+      skip_textures:
+        description: "Skip textures tier for fast core-only smoke build"
         required: false
         type: boolean
         default: false
-      skip_textures:
-        description: "Skip textures tier for fast core-only smoke build"
+      publish_release:
+        description: "Publish compiled pack to rolling GitHub Release tag pack-en-latest"
         required: false
         type: boolean
         default: false
@@ -70,10 +77,114 @@ jobs:
           cmake --build build-contract --target test_translation_store --parallel
           ERIS_CONTRACT_FIXTURE_DIR=/tmp/eris-contract-pack/unpacked ./build-contract/test_translation_store
 
+  check-pack-inputs:
+    name: Resolve Pack Inputs & Smart-Skip Check
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      truth_version: ${{ steps.resolve.outputs.truth_version }}
+      compiler_sha: ${{ steps.resolve.outputs.compiler_sha }}
+      retl_sha: ${{ steps.resolve.outputs.retl_sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install compiler (minimal)
+        run: pip install -e "./compiler"
+
+      - name: Resolve Re-TL HEAD, TruthVersion, compiler_sha & compare with pack-en-latest
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RETL_REF: ${{ inputs.retl_ref || 'master' }}
+          VERSION_PIN: ${{ inputs.truth_version }}
+          REPO: ${{ github.repository }}
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from http.client import HTTPException
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          from eris_compiler.config import DEFAULT_TRUTH_VERSION_URL
+
+          def validate_tv(value):
+              if not re.fullmatch(r"[1-9][0-9]*", str(value)):
+                  raise ValueError("expected a positive decimal JP TruthVersion")
+              return str(value)
+
+          def resolve_tv():
+              if pin := os.environ.get("VERSION_PIN"):
+                  return validate_tv(pin), "workflow_dispatch"
+              sources = (
+                  (DEFAULT_TRUTH_VERSION_URL, lambda data: data["TruthVersion"]),
+                  ("https://raw.githubusercontent.com/Expugn/priconne-database/master/version.json",
+                   lambda data: data["JP"]["version"]),
+              )
+              for url, extract in sources:
+                  for attempt in range(3):
+                      try:
+                          with urlopen(url, timeout=15) as response:
+                              return validate_tv(extract(json.load(response))), url
+                      except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
+                          print(f"::warning::JP version lookup {url} ({attempt + 1}/3) failed: {exc}")
+                          if attempt < 2:
+                              time.sleep(2 ** attempt)
+              raise SystemExit("Both JP version sources failed. Dispatch with a verified truth_version.")
+
+          ref = os.environ["RETL_REF"]
+          ls = subprocess.check_output(
+              ["git", "ls-remote", "https://github.com/ImaterialC/PriconneRe-TL.git", ref],
+              text=True,
+          ).strip()
+          retl_sha = ls.splitlines()[0].split()[0] if ls else "unknown"
+          tree = subprocess.check_output(
+              ["git", "ls-tree", "-r", "HEAD", "--", "compiler/", "docs/specs/"],
+              text=True,
+          )
+          compiler_sha = hashlib.sha256(tree.encode("utf-8")).hexdigest()[:16]
+          truth_version, tv_source = resolve_tv()
+          print(f"Resolved retl_sha={retl_sha}, truth_version={truth_version} ({tv_source}), compiler_sha={compiler_sha}")
+
+          should_build = True
+          if os.environ["EVENT_NAME"] == "schedule":
+              url = f"https://github.com/{os.environ['REPO']}/releases/download/pack-en-latest/eris-pack.json"
+              try:
+                  req = Request(url, headers={"User-Agent": "ProjectEris-PackCI/1"})
+                  with urlopen(req, timeout=15) as resp:
+                      existing = json.load(resp)
+                  caps = existing.get("capabilities") or {}
+                  if (
+                      existing.get("upstream_commit") == retl_sha
+                      and str(caps.get("truth_version", "")) == truth_version
+                      and str(caps.get("compiler_sha", "")) == compiler_sha
+                      and caps.get("full_stories") is True
+                  ):
+                      print("pack-en-latest is already up to date with Re-TL, TruthVersion, and compiler_sha; skipping build.")
+                      should_build = False
+              except HTTPError as exc:
+                  print(f"Existing pack-en-latest manifest unavailable (HTTP {exc.code}); proceeding with build.")
+              except Exception as exc:
+                  print(f"::warning::Could not inspect existing pack-en-latest ({exc}); proceeding with build.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"should_build={'true' if should_build else 'false'}\n")
+              out.write(f"truth_version={truth_version}\n")
+              out.write(f"compiler_sha={compiler_sha}\n")
+              out.write(f"retl_sha={retl_sha}\n")
+
   build-en-pack:
     name: Build & Validate PriconneRe-TL (EN) Pack
-    needs: compiler-unit-and-contract
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    needs: [compiler-unit-and-contract, check-pack-inputs]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && needs.check-pack-inputs.outputs.should_build == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -90,48 +201,19 @@ jobs:
           git clone --depth 1 --branch "${{ inputs.retl_ref || 'master' }}" \
             https://github.com/ImaterialC/PriconneRe-TL.git /tmp/PriconneRe-TL
 
-      - name: Resolve JP TruthVersion once
-        env:
-          VERSION_PIN: ${{ inputs.truth_version }}
-        shell: python
+      - name: Set build parameters
         run: |
-          import json
-          import os
-          import re
-          import time
-          from http.client import HTTPException
-          from urllib.request import urlopen
-          from eris_compiler.config import DEFAULT_TRUTH_VERSION_URL
-
-          def validate(value):
-              if not re.fullmatch(r"[1-9][0-9]*", str(value)):
-                  raise ValueError("expected a positive decimal JP TruthVersion")
-              return str(value)
-
-          def resolve():
-              if pin := os.environ.get("VERSION_PIN"):
-                  return validate(pin), "workflow_dispatch"
-              # Expugn also publishes the master_jp.db used by this build.
-              sources = (
-                  (DEFAULT_TRUTH_VERSION_URL, lambda data: data["TruthVersion"]),
-                  ("https://raw.githubusercontent.com/Expugn/priconne-database/master/version.json",
-                   lambda data: data["JP"]["version"]),
-              )
-              for url, extract in sources:
-                  for attempt in range(3):
-                      try:
-                          with urlopen(url, timeout=15) as response:
-                              return validate(extract(json.load(response))), url
-                      except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
-                          print(f"::warning::JP version lookup {url} ({attempt + 1}/3) failed: {exc}")
-                          if attempt < 2:
-                              time.sleep(2 ** attempt)
-              raise SystemExit("Both JP version sources failed. Dispatch with a verified truth_version.")
-
-          version, source = resolve()
-          print(f"JP TruthVersion {version} from {source}")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              print(f"TRUTH_VERSION={version}", file=env)
+          echo "TRUTH_VERSION=${{ needs.check-pack-inputs.outputs.truth_version }}" >> "$GITHUB_ENV"
+          echo "COMPILER_SHA=${{ needs.check-pack-inputs.outputs.compiler_sha }}" >> "$GITHUB_ENV"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "FULL_STORIES=true" >> "$GITHUB_ENV"
+            echo "SKIP_TEXTURES=false" >> "$GITHUB_ENV"
+            echo "STAMP_ARCHIVES=true" >> "$GITHUB_ENV"
+          else
+            echo "FULL_STORIES=${{ inputs.full_stories }}" >> "$GITHUB_ENV"
+            echo "SKIP_TEXTURES=${{ inputs.skip_textures }}" >> "$GITHUB_ENV"
+            echo "STAMP_ARCHIVES=${{ inputs.publish_release }}" >> "$GITHUB_ENV"
+          fi
 
       - name: Cache master_jp.db
         uses: actions/cache@v4
@@ -143,17 +225,21 @@ jobs:
       - name: Compile EN translation pack
         run: |
           EXTRA_FLAGS=""
-          if [ "${{ inputs.skip_textures }}" = "true" ]; then
+          if [ "$SKIP_TEXTURES" = "true" ]; then
             EXTRA_FLAGS="--skip-textures"
           fi
-          if [ "${{ inputs.full_stories }}" = "true" ]; then
+          if [ "$FULL_STORIES" = "true" ]; then
             EXTRA_FLAGS="$EXTRA_FLAGS --passthrough-story-bundles"
+          fi
+          if [ "$STAMP_ARCHIVES" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --stamp-archives"
           fi
           eris-compile build \
             --profile compiler/profiles/priconne-retl-en.json \
             --retl-dir /tmp/PriconneRe-TL \
             --fetch-master-db \
             --fetch-const-text --truth-version "$TRUTH_VERSION" \
+            --compiler-sha "$COMPILER_SHA" \
             --cache-dir /tmp/eris-cache \
             --out dist/pack \
             $EXTRA_FLAGS
@@ -164,9 +250,7 @@ jobs:
             --schema docs/specs/eris-pack.schema.json \
             --verify-font-objects
 
-      - name: Verify ConstText and story payloads in core
-        env:
-          FULL_STORIES: ${{ inputs.full_stories || false }}
+      - name: Verify ConstText, capabilities, and story payloads in core
         run: |
           python - <<'PY'
           import json, os, zipfile
@@ -175,6 +259,7 @@ jobs:
               COLLATION_TEXT_IDS, KANA_ROW_TEXT_IDS, is_short_or_kana_row, validate_placeholder_parity,
           )
           root = Path("dist/pack")
+          outer = json.loads((root / "eris-pack.json").read_bytes())
           report = json.loads((root / "build-report.json").read_bytes())
           sources = report["sources"]
           if sources["const_text"] != "fetched_cdn":
@@ -185,7 +270,11 @@ jobs:
                   len(meta[k]) == 64 for k in ("manifest_sha256", "bundle_sha256")
               ):
                   raise SystemExit(f"Invalid {platform} provenance")
-          with zipfile.ZipFile(root / "eris-pack-en-core.zip") as core:
+          caps = outer.get("capabilities") or {}
+          if caps.get("truth_version") != os.environ["TRUTH_VERSION"] or caps.get("compiler_sha") != os.environ["COMPILER_SHA"]:
+              raise SystemExit(f"Invalid capabilities metadata: {caps}")
+          core_archive = outer["tiers"]["core"]["archive"]
+          with zipfile.ZipFile(root / core_archive) as core:
               entries = json.loads(core.read("const_text.json"))
               counts = json.loads(core.read("eris-pack.json"))["counts"]
               if not entries or len(entries) != counts["const_text"] or len(entries) != report["counts"]["const_text"]:
@@ -205,9 +294,10 @@ jobs:
                   targets = report["numeric_story_targets"]
                   expected = {prefix + name for name in scripts} | {prefix + "scripts.json"}
                   if (not scripts or len(scripts) != targets.get("13") or len(expected) != len(siblings)
-                          or set(siblings) != expected or report["failed_story_bundles"]):
+                          or set(siblings) != expected or report["failed_story_bundles"]
+                          or caps.get("full_stories") is not True or caps.get("android_story_bundles") != len(scripts)):
                       raise SystemExit("Incomplete Android story payload")
-              elif siblings:
+              elif siblings or caps.get("full_stories") is not False:
                   raise SystemExit("Unexpected story bundle in lean core")
           PY
 
@@ -220,3 +310,79 @@ jobs:
             dist/pack/eris-pack-en-*.zip
             dist/pack/build-report.json
           if-no-files-found: error
+
+  publish-pack-release:
+    name: Publish Rolling EN Pack Release (pack-en-latest)
+    needs: [check-pack-inputs, build-en-pack]
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.skip_textures != true)
+    concurrency:
+      group: publish-pack-en-latest
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: eris-pack-en
+          path: /tmp/pack-release
+
+      - name: Fetch existing pack-en-latest manifest (if any) & check freshness
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view pack-en-latest --json assets > /tmp/existing-assets.json 2>/dev/null; then
+            echo "RELEASE_EXISTS=true" >> "$GITHUB_ENV"
+            gh release download pack-en-latest --pattern eris-pack.json --dir /tmp/existing-pack || true
+          else
+            echo "RELEASE_EXISTS=false" >> "$GITHUB_ENV"
+            echo '{"assets":[]}' > /tmp/existing-assets.json
+          fi
+          python3 scripts/ci/prune_rolling_assets.py check-monotonic \
+            --kind pack \
+            --incoming /tmp/pack-release/eris-pack.json \
+            --existing /tmp/existing-pack/eris-pack.json \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Publish pack-en-latest release (two-phase atomic upload, --latest=false)
+        if: steps.guard.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PACK_VER="$(jq -r '.version' /tmp/pack-release/eris-pack.json)"
+          UPSTREAM_SHA="$(jq -r '.upstream_commit' /tmp/pack-release/eris-pack.json)"
+          TRUTH_VER="$(jq -r '.capabilities.truth_version // "unknown"' /tmp/pack-release/eris-pack.json)"
+          STORIES="$(jq -r '.capabilities.android_story_bundles // 0' /tmp/pack-release/eris-pack.json)"
+          NOTES="$(printf 'Automated EN translation pack (`%s`).\n\n- Upstream `PriconneRe-TL`: `%s`\n- JP TruthVersion: `%s`\n- Android Story Bundles: `%s`\n- Feed URL: `ImaterialC/Eris@pack-en-latest`' "$PACK_VER" "$UPSTREAM_SHA" "$TRUTH_VER" "$STORIES")"
+
+          if [ "$RELEASE_EXISTS" != "true" ]; then
+            gh release create pack-en-latest \
+              --title "Translation Pack · EN (Latest)" \
+              --notes "$NOTES" \
+              --latest=false \
+              /tmp/pack-release/eris-pack-en-*.zip \
+              /tmp/pack-release/eris-pack.json
+          else
+            # Phase 1: Upload hash-stamped ZIPs before updating eris-pack.json pointer.
+            gh release upload pack-en-latest /tmp/pack-release/eris-pack-en-*.zip --clobber
+            # Phase 2: Atomically flip eris-pack.json last.
+            gh release upload pack-en-latest /tmp/pack-release/eris-pack.json --clobber
+            gh release edit pack-en-latest --title "Translation Pack · EN (Latest)" --notes "$NOTES" --latest=false
+            # Phase 3: Prune ZIPs older than 1 previous build.
+            gh release view pack-en-latest --json assets --jq '.assets' > /tmp/attached-after.json
+            STALE=$(python3 scripts/ci/prune_rolling_assets.py list-stale \
+              --kind pack \
+              --manifest-name eris-pack.json \
+              --current /tmp/pack-release/eris-pack.json \
+              --previous /tmp/existing-pack/eris-pack.json \
+              --attached-json /tmp/attached-after.json)
+            for asset in $STALE; do
+              echo "Pruning stale pack asset: $asset"
+              gh release delete-asset pack-en-latest "$asset" --yes || true
+            done
+          fi

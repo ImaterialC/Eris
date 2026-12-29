@@ -22,8 +22,17 @@ data class PackManifest(
     @SerialName("generated_at") val generatedAt: String,
     val counts: PackCounts,
     val tiers: PackTiers? = null,
+    val capabilities: PackManifestCapabilities? = null,
     val embedded: Boolean = false,
     @SerialName("checksums_file") val checksumsFile: String? = null,
+)
+
+@Serializable
+data class PackManifestCapabilities(
+    @SerialName("android_story_bundles") val androidStoryBundles: Int? = null,
+    @SerialName("full_stories") val fullStories: Boolean? = null,
+    @SerialName("truth_version") val truthVersion: String? = null,
+    @SerialName("compiler_sha") val compilerSha: String? = null,
 )
 
 @Serializable

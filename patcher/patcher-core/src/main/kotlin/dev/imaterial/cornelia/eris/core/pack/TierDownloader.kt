@@ -10,8 +10,8 @@ import java.io.IOException
 import java.security.MessageDigest
 
 /**
- * Streaming tier archive downloader with strict byte-size and SHA-256 verification.
- * Writes to `<dest>.part` and deletes on any mismatch so corrupt archives never persist.
+ * Streaming archive/asset downloader with strict byte-size and SHA-256 verification.
+ * Writes to `<dest>.part` and deletes on any mismatch so corrupt downloads never persist.
  */
 class TierDownloader(
     private val httpClient: OkHttpClient = GitHubReleaseClient.defaultClient(),
@@ -19,6 +19,24 @@ class TierDownloader(
     fun downloadVerified(
         url: String,
         tier: TierDescriptor,
+        destFile: File,
+        bearerToken: String? = null,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): File = downloadVerifiedFile(
+        url = url,
+        label = tier.archive,
+        expectedSizeBytes = tier.sizeBytes,
+        expectedSha256 = tier.sha256,
+        destFile = destFile,
+        bearerToken = bearerToken,
+        onProgress = onProgress,
+    )
+
+    fun downloadVerifiedFile(
+        url: String,
+        label: String,
+        expectedSizeBytes: Long,
+        expectedSha256: String,
         destFile: File,
         bearerToken: String? = null,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
@@ -31,7 +49,10 @@ class TierDownloader(
             .url(url)
             .header("User-Agent", "ProjectEris-Patcher/0.1")
         if (!bearerToken.isNullOrBlank()) {
-            reqBuilder.header("Authorization", "Bearer $bearerToken")
+            val parsed = reqBuilder.build().url
+            reqBuilder
+                .header("Authorization", "Bearer $bearerToken")
+                .tag(TokenOrigin::class.java, TokenOrigin.of(parsed))
         }
 
         try {
@@ -52,20 +73,20 @@ class TierDownloader(
                             out.write(buffer, 0, read)
                             digest.update(buffer, 0, read)
                             totalRead += read
-                            onProgress(totalRead, tier.sizeBytes)
+                            onProgress(totalRead, expectedSizeBytes)
                         }
                     }
                 }
 
-                if (totalRead != tier.sizeBytes) {
+                if (totalRead != expectedSizeBytes) {
                     throw IOException(
-                        "Tier '${tier.archive}' size mismatch: expected ${tier.sizeBytes} bytes, got $totalRead"
+                        "Download '$label' size mismatch: expected $expectedSizeBytes bytes, got $totalRead"
                     )
                 }
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                if (!actualSha.equals(tier.sha256, ignoreCase = true)) {
+                if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
                     throw IOException(
-                        "Tier '${tier.archive}' SHA-256 mismatch: expected ${tier.sha256}, got $actualSha"
+                        "Download '$label' SHA-256 mismatch: expected $expectedSha256, got $actualSha"
                     )
                 }
             }
@@ -74,7 +95,7 @@ class TierDownloader(
                 throw IOException("Failed to replace existing file: ${destFile.absolutePath}")
             }
             if (!partFile.renameTo(destFile)) {
-                throw IOException("Failed to move verified archive to ${destFile.absolutePath}")
+                throw IOException("Failed to move verified download to ${destFile.absolutePath}")
             }
             return destFile
         } catch (t: Throwable) {
