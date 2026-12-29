@@ -11,11 +11,12 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-CATALOG = Path(__file__).with_name("misora_greetings.json")
+CATALOG = Path(__file__).with_name("eris_greetings.json")
 RELEASES = "https://github.com/ImaterialC/Eris-Release/releases/tag/"
+# Public copy of patcher/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
 AVATAR = (
-    "https://raw.githubusercontent.com/ImaterialC/Misora-Editor/"
-    "81751ec8cb44aaa7aea6cee5fb1de506edeb97a5/assets/icons/caravan_buddy_icon_118201.png"
+    "https://raw.githubusercontent.com/ImaterialC/Eris-Release/"
+    "edac40a319db2083d130d37aeaf02e23ee2967f8/assets/eris-avatar.png"
 )
 JST = timezone(timedelta(hours=9))
 COLORS = {"nightly": 0x8874CB, "stable": 0xDE638E, "pack": 0x38A893, "lean": 0x38A893}
@@ -67,7 +68,7 @@ def pick(lines: list[str], key: str, turn: int) -> str:
 
 
 def greeting(data: dict, day: date, turn: int) -> str:
-    # Give birthday scenes priority. Feb 14 and 15 have joint scenes.
+    # Eris's birthday takes priority on Feb 14–16. Its lines include the overlapping holidays.
     for name, birthday in data["Birthdays"].items():
         delta = (day - date.fromisoformat(f"{day.year}-{birthday['Date']}")).days
         if -1 <= delta <= 1:
@@ -103,7 +104,7 @@ def payload(manifest: dict, day: date, run: int) -> dict:
             raise ValueError("Unexpected link in announcement text")
 
     return {
-        "username": "Misora",
+        "username": "Eris",
         "avatar_url": AVATAR,
         "allowed_mentions": {"parse": []},
         "content": content,

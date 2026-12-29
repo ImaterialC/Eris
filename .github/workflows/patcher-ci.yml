@@ -854,7 +854,7 @@ jobs:
             "/tmp/release-out/eris-patcher-cli-${STAMP}.jar" \
             /tmp/release-out/eris-release.json
 
-      - name: Announce published app release privately as Misora
+      - name: Announce published app release privately as Eris
         if: steps.publish_nightly.outcome == 'success' || steps.publish_stable.outcome == 'success'
         continue-on-error: true
         env:

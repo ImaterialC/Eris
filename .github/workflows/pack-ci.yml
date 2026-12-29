@@ -407,7 +407,7 @@ jobs:
             done
           fi
 
-      - name: Announce published EN pack privately as Misora
+      - name: Announce published EN pack privately as Eris
         if: steps.publish_pack.outcome == 'success'
         continue-on-error: true
         env:
