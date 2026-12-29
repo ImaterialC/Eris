@@ -1,6 +1,9 @@
 package dev.imaterial.cornelia.eris.core.apk
 
 import com.reandroid.arsc.chunk.xml.AndroidManifestBlock
+import com.reandroid.arsc.chunk.xml.ResXmlAttribute
+import com.reandroid.arsc.chunk.xml.ResXmlElement
+import com.reandroid.arsc.value.ValueType
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.zip.ZipFile
@@ -13,6 +16,7 @@ object InputSplitDetector {
     const val PRICONNE_JP_PACKAGE = "jp.co.cygames.princessconnectredive"
 
     private const val ATTR_VERSION_CODE = 0x0101021b
+    private const val ATTR_VERSION_CODE_MAJOR = 0x01010576
     private const val ATTR_VERSION_NAME = 0x0101021c
     private const val ATTR_EXTRACT_NATIVE_LIBS = 0x010104ea
 
@@ -58,6 +62,19 @@ object InputSplitDetector {
         }.getOrDefault(false)
     }
 
+    private fun ResXmlAttribute.versionPart(): Long? = when (valueType) {
+        ValueType.DEC, ValueType.HEX -> data.toLong() and 0xffff_ffffL
+        ValueType.STRING -> valueAsString?.toUIntOrNull()?.toLong()
+        else -> null
+    }
+
+    private fun ResXmlElement.longVersionCode(): Long? {
+        val low = searchAttributeByResourceId(ATTR_VERSION_CODE)?.versionPart() ?: return null
+        val major = searchAttributeByResourceId(ATTR_VERSION_CODE_MAJOR) ?: return low
+        val high = major.versionPart() ?: return null
+        return (high shl 32) or low
+    }
+
     fun inspectApk(apkFile: File): ApkInspection {
         ZipFile(apkFile).use { zf ->
             var hasClassesDex = false
@@ -86,7 +103,7 @@ object InputSplitDetector {
             val pkg = manifest.packageName
             val splitName = root?.searchAttributeByName("split")?.valueAsString?.takeIf { it.isNotBlank() }
             val versionName = root?.searchAttributeByResourceId(ATTR_VERSION_NAME)?.valueAsString?.takeIf { it.isNotBlank() }
-            val versionCode = root?.searchAttributeByResourceId(ATTR_VERSION_CODE)?.valueAsString?.toLongOrNull()
+            val versionCode = root?.longVersionCode()
             val extractNativeLibs = manifest.applicationElement
                 ?.searchAttributeByResourceId(ATTR_EXTRACT_NATIVE_LIBS)
                 ?.valueAsBoolean

@@ -93,7 +93,15 @@ internal object AppSelfUpdater {
             apkFile.delete()
             "Downloaded APK has unexpected package '${inspected.packageName}'"
         }
-        val incomingVersionCode = inspected.versionCode ?: 0L
+        val incomingVersionCode = checkNotNull(inspected.versionCode) {
+            apkFile.delete()
+            "Downloaded APK versionCode is missing or unreadable"
+        }
+        val expectedVersionCode = release.manifest.app.versionCode.toLong()
+        check(incomingVersionCode == expectedVersionCode) {
+            apkFile.delete()
+            "Downloaded APK versionCode ($incomingVersionCode) does not match eris-release.json ($expectedVersionCode)"
+        }
         check(incomingVersionCode >= BuildConfig.VERSION_CODE.toLong()) {
             apkFile.delete()
             "Downloaded APK versionCode ($incomingVersionCode) is older than installed (${BuildConfig.VERSION_CODE})"
