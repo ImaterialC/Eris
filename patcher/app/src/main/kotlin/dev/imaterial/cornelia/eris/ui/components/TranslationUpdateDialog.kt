@@ -13,6 +13,7 @@ import dev.imaterial.cornelia.eris.BuildConfig
 import dev.imaterial.cornelia.eris.core.pack.PackManifest
 import dev.imaterial.cornelia.eris.core.pack.PackManifestParser
 import dev.imaterial.cornelia.eris.ui.ErisAppViewModel
+import dev.imaterial.cornelia.eris.ui.RuntimeUpdateStatus
 import dev.imaterial.cornelia.eris.ui.Toggle
 
 @Composable
@@ -24,6 +25,9 @@ fun TranslationUpdateDialog(vm: ErisAppViewModel, pack: PackManifest, enabled: B
     val textures = tiers.textures
     var include by remember(pack) { mutableStateOf(textures != null && vm.textures) }
     var credits by remember(pack) { mutableStateOf(false) }
+    val storiesCount = pack.capabilities?.androidStoryBundles
+    val downgradeToLean = (vm.health.pack?.androidStoryBundles ?: 0) > 0 &&
+        pack.capabilities?.fullStories == false
     fun close() { vm.preview = null }
     AlertDialog(onDismissRequest = ::close, title = { Text("Translation update") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -35,8 +39,26 @@ fun TranslationUpdateDialog(vm: ErisAppViewModel, pack: PackManifest, enabled: B
             val from = vm.installed?.let { "${it.packId} ${it.version}" } ?: if (vm.hasStorage) "Not installed" else "Unknown"
             Text("$from → ${pack.id} ${pack.version}", color = MaterialTheme.colorScheme.primary)
             Text("${pack.languageName ?: pack.language} · ${pack.author}")
+            storiesCount?.let { count ->
+                val storySummary = if (count > 0) "Full Stories (${"%,d".format(count)} Android bundles)"
+                else "Lean Stories (JSON only)"
+                Text(storySummary, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            }
+            if (downgradeToLean) {
+                Text(
+                    "Warning: this Lean pack will replace your installed Full Story bundles and pause Story bundle swap.",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             Text("Requires runtime ${pack.minRuntimeVersion} · Bundled $current")
             if (!compatible) Text("Update Eris before installing this pack.", color = MaterialTheme.colorScheme.error)
+            if (vm.localRuntimeStatus is RuntimeUpdateStatus.RepatchWithBundled) {
+                Text(
+                    "Note: Priconne JP still has an older liberis.so installed. Repatch Priconne JP in Updates to match Eris’s bundled runtime.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (!vm.hasStorage) Text("Grant storage access in Advanced first.")
             HorizontalDivider()
             Text("Core · ${Formatter.formatFileSize(context, tiers.core.sizeBytes)}")

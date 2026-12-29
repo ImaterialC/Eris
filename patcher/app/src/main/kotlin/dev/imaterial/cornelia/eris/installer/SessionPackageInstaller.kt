@@ -19,11 +19,14 @@ object SessionPackageInstaller {
     val confirmation = userAction.asStateFlow()
     internal val pending = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
 
-    suspend fun install(context: Context, files: List<File>) {
+    suspend fun install(context: Context, files: List<File>, targetPackage: String = GAME) {
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
-            setAppPackageName(GAME)
+            setAppPackageName(targetPackage)
             setSize(files.sumOf { it.length() })
+            if (Build.VERSION.SDK_INT >= 31 && targetPackage == context.packageName) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
         }
         val id = installer.createSession(params)
         val done = CompletableDeferred<Unit>()

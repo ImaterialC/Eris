@@ -1,48 +1,51 @@
 package dev.imaterial.cornelia.eris.ui
 
+import android.content.Intent
 import android.content.res.Configuration
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
-import dev.imaterial.cornelia.eris.BuildConfig
-import dev.imaterial.cornelia.eris.data.StartTab
-import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
-import kotlinx.serialization.json.JsonPrimitive
-import dev.imaterial.cornelia.eris.installer.SignaturePreflightCheck.*
-import dev.imaterial.cornelia.eris.ui.components.*
-import kotlinx.coroutines.delay
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.imaterial.cornelia.eris.BuildConfig
 import dev.imaterial.cornelia.eris.R
+import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
+import dev.imaterial.cornelia.eris.data.StartTab
 import dev.imaterial.cornelia.eris.data.StorageMode
+import dev.imaterial.cornelia.eris.installer.SessionPackageInstaller
+import dev.imaterial.cornelia.eris.installer.SignaturePreflightCheck.*
 import dev.imaterial.cornelia.eris.service.PatchingService
 import dev.imaterial.cornelia.eris.service.Stage
+import dev.imaterial.cornelia.eris.ui.components.*
 import dev.imaterial.cornelia.eris.ui.screens.*
+import kotlinx.coroutines.delay
+import kotlinx.serialization.json.JsonPrimitive
 
 private enum class Tab(val icon: Int) {
     About(R.drawable.avatar_eris), Home(R.drawable.home), Patcher(R.drawable.packs), Advanced(R.drawable.settings)
 }
 
-internal enum class Section { GAME, STORAGE, PACKS, DEBUG, CONFIG }
+internal enum class Section { GAME, STORAGE, PACKS, DEBUG, CONFIG, UPDATES }
 
 internal class SectionLinks(
     private val target: Section?,
@@ -55,6 +58,7 @@ internal class SectionLinks(
 
 @Composable
 fun ErisApp(vm: ErisAppViewModel) {
+    val context = LocalContext.current
     var tab by rememberSaveable { mutableStateOf(if (vm.firstTab == StartTab.ABOUT) Tab.About else Tab.Home) }
     var intro by rememberSaveable { mutableStateOf(vm.introAtLaunch) }
     val states = rememberSaveableStateHolder()
@@ -67,7 +71,7 @@ fun ErisApp(vm: ErisAppViewModel) {
         tab = when (section) {
             Section.GAME -> Tab.Patcher
             Section.STORAGE, Section.DEBUG -> Tab.Advanced
-            Section.PACKS, Section.CONFIG -> Tab.Home
+            Section.PACKS, Section.CONFIG, Section.UPDATES -> Tab.Home
             null -> tab
         }
     }) { local.launch(arrayOf("*/*")) }
@@ -79,6 +83,7 @@ fun ErisApp(vm: ErisAppViewModel) {
         if (!intro && tab == Tab.About) vm.aboutSeen()
     }
     val job by PatchingService.state.collectAsStateWithLifecycle()
+    val installConfirmation by SessionPackageInstaller.confirmation.collectAsStateWithLifecycle()
     val snack = remember { SnackbarHostState() }
     LifecycleResumeEffect(Unit) {
         vm.refresh()
@@ -101,7 +106,7 @@ fun ErisApp(vm: ErisAppViewModel) {
     Scaffold(topBar = {
         Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(
             WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
-            if (!landscape) StatusHeader(vm)
+            if (!landscape) StatusHeader(vm, links)
             vm.mismatchedMode?.let { gameMode -> StorageWarning(vm, gameMode, enabled) }
         }
     }, floatingActionButton = { LaunchGameFab(vm) },
@@ -129,13 +134,18 @@ fun ErisApp(vm: ErisAppViewModel) {
                 Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().verticalScroll(scroll)
                     .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 92.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (landscape) StatusHeader(vm)
+                    if (landscape) StatusHeader(vm, links)
+                    installConfirmation?.let { prompt ->
+                        Button(onClick = { vm.attempt { context.startActivity(Intent(prompt)) } }) {
+                            Text("Continue Android installation")
+                        }
+                    }
                     if (!enabled) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                         Text(if (vm.busy) vm.progress else job.log.lastOrNull().orEmpty())
                     }
                     when (tab) {
-                        Tab.About -> AboutScreen(vm)
+                        Tab.About -> AboutScreen(vm, links)
                         Tab.Home -> HomeScreen(vm, enabled, links)
                         Tab.Patcher -> PatcherScreen(vm, job, enabled, links) { tab = Tab.Advanced }
                         Tab.Advanced -> AdvancedScreen(vm, enabled, links)
@@ -167,7 +177,7 @@ private fun StorageWarning(vm: ErisAppViewModel, gameMode: StorageMode, enabled:
 }
 
 @Composable
-private fun StatusHeader(vm: ErisAppViewModel) {
+private fun StatusHeader(vm: ErisAppViewModel, links: SectionLinks) {
     val installed = vm.installed
     val pack = if (!vm.hasStorage) "Unknown" else installed?.version ?: "Not installed"
     val textures = when (installed?.texturesEnabled) {
@@ -192,6 +202,17 @@ private fun StatusHeader(vm: ErisAppViewModel) {
             Text("Assets / Pack  $pack   ·   Textures  $textures", style = MaterialTheme.typography.bodySmall,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                vm.updateBadge?.let { badge ->
+                    Surface(
+                        onClick = { links.open(Section.UPDATES) },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                    ) {
+                        Text("↑ $badge", Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer)
+                    }
+                }
                 listOf(signature, if (vm.runtime) "liberis.so" else "Runtime needed",
                     if (vm.hasStorage) "${vm.mode.label} access" else "No access",
                     if (BuildConfig.INCLUDE_SENBEI) "Senbei · On-device" else "AGPL-free").forEach { status ->

@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.dp
 import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
 import dev.imaterial.cornelia.eris.ui.*
 import dev.imaterial.cornelia.eris.ui.components.CollapsibleGradientCard
+import dev.imaterial.cornelia.eris.ui.components.UpdatesCard
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.math.roundToInt
@@ -46,6 +47,7 @@ internal fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLi
         ConfigFlag(vm, editable, "Text settings", "enable_text_settings")
         CategoryReset(vm, enabled, Store.Category.BASIC)
     }
+    UpdatesCard(vm, enabled, links)
     PacksScreen(vm, enabled, links)
     CollapsibleGradientCard("Story & runtime modules", initiallyExpanded = false) {
         ConfigFlag(vm, editable, "Story Instant & Auto", "enabled")

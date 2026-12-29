@@ -7,8 +7,6 @@ import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import dev.imaterial.cornelia.eris.data.Delivery
@@ -28,12 +26,6 @@ internal fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Bo
         if (job.single) "application/vnd.android.package-archive" else "application/zip"
     )) { it?.let(vm::patch) }
 
-    val confirmation by SessionPackageInstaller.confirmation.collectAsStateWithLifecycle()
-    confirmation?.let { prompt ->
-        Button(onClick = { vm.attempt { context.startActivity(Intent(prompt)) } }) {
-            Text("Continue Android installation")
-        }
-    }
     CollapsibleGradientCard("Game files", reveal = links.reveal(Section.GAME)) {
         Text("Choose a merged APK, all APK splits together, or one XAPK. Use files from a trusted source.")
         OutlinedButton(onClick = { inputs.launch(arrayOf("*/*")) }, enabled = enabled) { Text("Choose files") }

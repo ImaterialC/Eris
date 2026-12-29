@@ -12,11 +12,13 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import dev.imaterial.cornelia.eris.MainActivity
 import dev.imaterial.cornelia.eris.R
+import dev.imaterial.cornelia.eris.core.apk.Elf16KbValidator
 import dev.imaterial.cornelia.eris.core.apk.InputSplitDetector
 import dev.imaterial.cornelia.eris.core.apk.ZipSafeExtractor
 import dev.imaterial.cornelia.eris.core.pipeline.ErisPatchPipeline
 import dev.imaterial.cornelia.eris.crypto.KeystoreManager
 import dev.imaterial.cornelia.eris.data.Delivery
+import dev.imaterial.cornelia.eris.data.StorageMode
 import dev.imaterial.cornelia.eris.installer.*
 import dev.imaterial.cornelia.eris.storage.copyDocument
 import dev.imaterial.cornelia.eris.unpack.SenbeiJniUnpacker
@@ -68,10 +70,18 @@ class PatchingService : Service() {
             NotificationChannel("patch", getString(R.string.patch_channel), NotificationManager.IMPORTANCE_LOW)
         )
         val inspect = intent.action == INSPECT
-        val initial = if (inspect) "Inspecting game files" else "Preparing patch"
+        val repatchInstalled = intent.action == REPATCH_INSTALLED
+        val initial = when {
+            inspect -> "Inspecting game files"
+            repatchInstalled -> "Preparing in-place runtime repatch"
+            else -> "Preparing patch"
+        }
         startForeground(7, notification(initial))
-        mutable.value = PatchJobState(if (inspect) Stage.Inspecting else Stage.Patching,
-            if (inspect) emptyList() else mutable.value.splits, listOf(initial))
+        mutable.value = PatchJobState(
+            stage = if (inspect) Stage.Inspecting else Stage.Patching,
+            splits = if (inspect || repatchInstalled) emptyList() else mutable.value.splits,
+            log = listOf(initial),
+        )
         job = scope.launch {
             val current = coroutineContext
             val logger: (String) -> Unit = { line ->
@@ -81,19 +91,30 @@ class PatchingService : Service() {
             }
             var result: PatchJobState? = null
             try {
-                val dir = if (inspect) {
-                    check(work.deleteRecursively())
-                    File(work, UUID.randomUUID().toString()).apply { check(mkdirs()) }
-                } else requireNotNull(mutable.value.splits.firstOrNull()?.file?.parentFile) { "Choose game files first" }
+                val dir = when {
+                    inspect || repatchInstalled -> {
+                        check(work.deleteRecursively())
+                        File(work, UUID.randomUUID().toString()).apply { check(mkdirs()) }
+                    }
+                    else -> requireNotNull(mutable.value.splits.firstOrNull()?.file?.parentFile) { "Choose game files first" }
+                }
                 workspace = if (dir.name == "splits") dir.parentFile else dir
-                if (inspect) {
-                    val splits = inspectInputs(intent, dir, logger)
-                    logger("Ready to patch ${splits.size} APK(s)")
-                    result = mutable.value.copy(stage = Stage.Ready, splits = splits)
-                } else {
-                    val share = patch(intent, dir, logger)
-                    logger("Completed")
-                    result = mutable.value.copy(stage = Stage.Finished, splits = emptyList(), share = share)
+                result = when {
+                    inspect -> {
+                        val splits = inspectInputs(intent, dir, logger)
+                        logger("Ready to patch ${splits.size} APK(s)")
+                        mutable.value.copy(stage = Stage.Ready, splits = splits)
+                    }
+                    repatchInstalled -> {
+                        val share = repatchFromInstalled(intent, dir, logger)
+                        logger("Completed")
+                        mutable.value.copy(stage = Stage.Finished, splits = emptyList(), share = share)
+                    }
+                    else -> {
+                        val share = patch(intent, dir, logger)
+                        logger("Completed")
+                        mutable.value.copy(stage = Stage.Finished, splits = emptyList(), share = share)
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -137,6 +158,60 @@ class PatchingService : Service() {
         return splits
     }
 
+    private suspend fun repatchFromInstalled(intent: Intent, dir: File, log: (String) -> Unit): File? {
+        val delivery = Delivery.valueOf(requireNotNull(intent.getStringExtra("delivery")))
+        val key = KeystoreManager(this).material()
+        val game = InstalledGame.inspect(packageManager, null)
+        check(game != null && game.mode != null) {
+            "Priconne JP is not patched with Eris. Patch the game from Patcher first."
+        }
+        if (delivery == Delivery.SESSION || delivery == Delivery.SHIZUKU) {
+            check(SignaturePreflightCheck.inspect(this, key.primaryCertSha256) == SignaturePreflightCheck.CompatibleErisSignature) {
+                "Signing key mismatch with installed Priconne JP. Import your matching key first."
+            }
+            if (delivery == Delivery.SESSION && Build.VERSION.SDK_INT >= 26)
+                check(packageManager.canRequestPackageInstalls()) { "Allow installs from Eris first" }
+            if (delivery == Delivery.SHIZUKU) check(ShizukuInstaller.status() == ShizukuInstaller.Status.Ready) {
+                "Grant Shizuku permission first"
+            }
+        }
+
+        // Read installed /data/app/ splits directly as read-only inputs (no duplicate split copy).
+        val inputApks = game.sourceApkPaths.map(::File)
+        check(inputApks.isNotEmpty() && inputApks.all { it.isFile && it.canRead() }) {
+            "Cannot read installed Priconne JP splits; select the game XAPK in Patcher instead."
+        }
+        log("Reading ${inputApks.size} installed Priconne JP split(s) in place")
+
+        val customRuntimePath = intent.getStringExtra("runtime_file")
+        val runtime = if (!customRuntimePath.isNullOrBlank()) {
+            File(customRuntimePath).also {
+                Elf16KbValidator.requireAarch6416Kb(it, "liberis.so")
+            }
+        } else {
+            File(dir, "liberis.so").also { dest ->
+                assets.open(RUNTIME).use { input -> dest.outputStream().use { input.copyTo(it, 256 * 1024) } }
+            }
+        }
+
+        // Preserve the installed game's active storage mode during routine runtime repatches.
+        val preserveInternal = intent.getBooleanExtra("internal", game.mode == StorageMode.INTERNAL_PROVIDER)
+        val export = delivery == Delivery.SAVE || delivery == Delivery.SHARE
+        val out = if (export) File(dir, exportName(inputApks.size == 1)) else File(dir, "result")
+        val result = ErisPatchPipeline.run(ErisPatchPipeline.PatchOptions(
+            inputs = inputApks,
+            liberisArm64 = runtime,
+            outputTarget = out,
+            workDir = File(dir, "pipeline"),
+            signingMaterial = key,
+            unpacker = SenbeiJniUnpacker,
+            preUnpackedOverrides = emptyMap(),
+            enableInternalStorageMode = preserveInternal,
+            logger = log,
+        ))
+        return deliver(delivery, result, out, intent, log)
+    }
+
     private suspend fun patch(intent: Intent, dir: File, log: (String) -> Unit): File? {
         val current = currentCoroutineContext()
         val delivery = Delivery.valueOf(requireNotNull(intent.getStringExtra("delivery")))
@@ -171,6 +246,16 @@ class PatchingService : Service() {
             signingMaterial = key, unpacker = SenbeiJniUnpacker, preUnpackedOverrides = overrides,
             enableInternalStorageMode = intent.getBooleanExtra("internal", false), logger = log,
         ))
+        return deliver(delivery, result, out, intent, log)
+    }
+
+    private suspend fun deliver(
+        delivery: Delivery,
+        result: ErisPatchPipeline.PatchResult,
+        out: File,
+        intent: Intent,
+        log: (String) -> Unit,
+    ): File? {
         log(delivery.label)
         when (delivery) {
             Delivery.SESSION -> SessionPackageInstaller.install(this, result.patchedSplitFiles)
@@ -206,6 +291,7 @@ class PatchingService : Service() {
     companion object {
         const val RUNTIME = "runtime/arm64-v8a/liberis.so"
         private const val INSPECT = "inspect"
+        private const val REPATCH_INSTALLED = "repatch_installed"
         private val mutable = MutableStateFlow(PatchJobState())
         val state = mutable.asStateFlow()
         fun exportName(single: Boolean) = if (single) "Eris-Priconne.apk" else "Eris-Priconne.xapk"
@@ -219,6 +305,24 @@ class PatchingService : Service() {
             val intent = Intent(context, PatchingService::class.java)
                 .putExtra("delivery", delivery.name).putExtra("internal", internal).putExtra("dest", dest?.toString())
             libraries.forEach { (name, uri) -> intent.putExtra(name, uri.toString()) }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun repatchInstalled(
+            context: Context,
+            delivery: Delivery,
+            preserveInternalStorage: Boolean,
+            runtimeFile: File? = null,
+            dest: Uri? = null,
+        ) {
+            val intent = Intent(context, PatchingService::class.java)
+                .setAction(REPATCH_INSTALLED)
+                .putExtra("delivery", delivery.name)
+                .putExtra("internal", preserveInternalStorage)
+                .putExtra("dest", dest?.toString())
+            if (runtimeFile != null) {
+                intent.putExtra("runtime_file", runtimeFile.absolutePath)
+            }
             ContextCompat.startForegroundService(context, intent)
         }
     }

@@ -3,6 +3,8 @@ package dev.imaterial.cornelia.eris.data
 import android.content.Context
 import android.net.Uri
 import android.util.AtomicFile
+import dev.imaterial.cornelia.eris.BuildConfig
+import dev.imaterial.cornelia.eris.core.release.UpdateChannel
 import kotlinx.serialization.json.Json
 import java.io.File
 
@@ -28,6 +30,28 @@ class AppPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("eris", Context.MODE_PRIVATE)
     private val repos = AtomicFile(File(context.filesDir, "pack_repos.json"))
 
+    init {
+        migrateLegacyDefaultRepo()
+    }
+
+    private fun migrateLegacyDefaultRepo() {
+        if (prefs.getBoolean(KEY_MIGRATED_DEFAULT_REPO, false)) return
+        if (repos.baseFile.exists()) {
+            val stored = runCatching {
+                repos.openRead().bufferedReader().use { Json.decodeFromString<List<String>>(it.readText()) }
+            }.getOrNull()
+            if (stored == listOf(LEGACY_DEFAULT_REPO)) {
+                repositories = listOf(DEFAULT_REPO)
+                if (prefs.getString("selected", null) == LEGACY_DEFAULT_REPO) {
+                    selected = DEFAULT_REPO
+                }
+            }
+        } else if (prefs.getString("selected", null) == LEGACY_DEFAULT_REPO) {
+            selected = DEFAULT_REPO
+        }
+        prefs.edit().putBoolean(KEY_MIGRATED_DEFAULT_REPO, true).apply()
+    }
+
     var appearance: Appearance
         get() = Appearance(
             if (prefs.getBoolean("autoOrientation", false)) AppOrientation.AUTO else AppOrientation.PORTRAIT,
@@ -50,8 +74,12 @@ class AppPreferences(context: Context) {
         get() = prefs.getBoolean("seenAboutLanding", false)
         set(value) { prefs.edit().putBoolean("seenAboutLanding", value).apply() }
     var autoCheckPackUpdates: Boolean
-        get() = prefs.getBoolean("autoCheck", false)
+        get() = prefs.getBoolean("autoCheck", true)
         set(value) { prefs.edit().putBoolean("autoCheck", value).apply() }
+
+    var updateChannel: UpdateChannel
+        get() = UpdateChannel.fromIdOrNull(prefs.getString("updateChannel", null)) ?: defaultChannel()
+        set(value) { prefs.edit().putString("updateChannel", value.id).apply() }
 
     var mode: StorageMode
         get() = StorageMode.valueOf(prefs.getString("mode", null) ?: StorageMode.ANDROID_MEDIA.name)
@@ -84,5 +112,16 @@ class AppPreferences(context: Context) {
             }
         }
 
-    companion object { const val DEFAULT_REPO = "ImaterialC/PriconneRe-TL" }
+    companion object {
+        const val DEFAULT_REPO = "ImaterialC/Eris@pack-en-latest"
+        private const val LEGACY_DEFAULT_REPO = "ImaterialC/PriconneRe-TL"
+        private const val KEY_MIGRATED_DEFAULT_REPO = "migratedDefaultPackRepo"
+
+        fun defaultChannel(): UpdateChannel =
+            if (BuildConfig.APP_CHANNEL.equals("nightly", ignoreCase = true)) {
+                UpdateChannel.NIGHTLY
+            } else {
+                UpdateChannel.STABLE
+            }
+    }
 }

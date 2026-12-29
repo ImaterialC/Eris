@@ -1,19 +1,22 @@
 package dev.imaterial.cornelia.eris.ui
 
 import android.app.Application
-import android.os.Build
 import android.net.Uri
+import android.os.Build
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.imaterial.cornelia.eris.BuildConfig
+import dev.imaterial.cornelia.eris.core.apk.Elf16KbValidator
 import dev.imaterial.cornelia.eris.core.pack.*
-import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
-import dev.imaterial.cornelia.eris.storage.PackCapabilities
+import dev.imaterial.cornelia.eris.core.release.ErisReleaseClient
+import dev.imaterial.cornelia.eris.core.release.UpdateChannel
 import dev.imaterial.cornelia.eris.crypto.KeystoreManager
 import dev.imaterial.cornelia.eris.data.*
+import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
 import dev.imaterial.cornelia.eris.installer.*
 import dev.imaterial.cornelia.eris.service.PatchingService
+import dev.imaterial.cornelia.eris.storage.PackCapabilities
 import dev.imaterial.cornelia.eris.storage.StorageAccessManager
 import dev.imaterial.cornelia.eris.unpack.SenbeiJniUnpacker
 import kotlinx.coroutines.*
@@ -23,6 +26,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import rikka.shizuku.Shizuku
+import java.io.File
 
 class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     private val prefs = AppPreferences(app)
@@ -33,6 +37,8 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     var initialRefreshDone by mutableStateOf(false)
         private set
     var autoCheck by mutableStateOf(prefs.autoCheckPackUpdates)
+        private set
+    var updateChannel by mutableStateOf(prefs.updateChannel)
         private set
     private var checkOnLaunch = autoCheck
     val contributorsClient = ContributorsClient(app)
@@ -73,6 +79,12 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleAutoCheck(value: Boolean) { autoCheck = value; prefs.autoCheckPackUpdates = value }
+    fun chooseUpdateChannel(value: UpdateChannel) {
+        if (updateChannel == value) return
+        updateChannel = value
+        prefs.updateChannel = value
+        updates = null
+    }
 
     private val keys = KeystoreManager(app)
     val storage = StorageAccessManager(app, prefs)
@@ -106,8 +118,36 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
     var log by mutableStateOf("")
     var runtime by mutableStateOf(false)
+    var bundledRuntimeSha by mutableStateOf<String?>(null)
+        private set
     var senbei by mutableStateOf(false)
     var busy by mutableStateOf(false)
+    var checkingUpdates by mutableStateOf(false)
+        private set
+    internal var updates by mutableStateOf<UnifiedUpdateSummary?>(null)
+        private set
+    internal var selfUpdateMismatch by mutableStateOf<AppSelfUpdater.Result.SignatureMismatch?>(null)
+    internal val localRuntimeStatus by derivedStateOf {
+        UpdateEvaluator.evaluateRuntime(
+            game = game,
+            signature = signature,
+            bundledRuntimeSha = bundledRuntimeSha,
+            bundledRuntimeVersion = BuildConfig.ERIS_RUNTIME_VERSION,
+            appStatus = updates?.app ?: AppUpdateStatus.Unknown,
+            release = (updates?.app as? AppUpdateStatus.UpdateAvailable)?.release
+                ?: (updates?.runtime as? RuntimeUpdateStatus.DownloadAndRepatch)?.release,
+        )
+    }
+    internal val updateBadge by derivedStateOf {
+        val summary = updates
+        if (summary != null) {
+            summary.copy(runtime = localRuntimeStatus).badgeLabel
+        } else if (localRuntimeStatus is RuntimeUpdateStatus.RepatchWithBundled) {
+            "Repatch ready"
+        } else {
+            null
+        }
+    }
     var progress by mutableStateOf("")
     var message by mutableStateOf<String?>(null)
     var importUri by mutableStateOf<Uri?>(null)
@@ -116,11 +156,17 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     private val configLock = Mutex()
     private val packLock = Mutex()
     private var refreshJob: Job? = null
+    private var updateCheckJob: Job? = null
     private val permission = Shizuku.OnRequestPermissionResultListener { _, _ -> refresh() }
     private val binder = Shizuku.OnBinderReceivedListener { refresh() }
     private val disconnected = Shizuku.OnBinderDeadListener { refresh() }
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            AppSelfUpdater.cleanupStaleUpdates(app)
+            val runtimeSha = InstalledGame.computeBundledRuntimeSha256(app)
+            withContext(Dispatchers.Main) { bundledRuntimeSha = runtimeSha }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 contributorsClient.load { people ->
@@ -148,7 +194,10 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
             canInstall = Build.VERSION.SDK_INT < 26 || app.packageManager.canRequestPackageInstalls()
             shizuku = ShizukuInstaller.status()
             senbei = withContext(Dispatchers.IO) { SenbeiJniUnpacker.isAvailable }
-            runtime = withContext(Dispatchers.IO) {
+            if (bundledRuntimeSha == null) {
+                bundledRuntimeSha = withContext(Dispatchers.IO) { InstalledGame.computeBundledRuntimeSha256(app) }
+            }
+            runtime = bundledRuntimeSha != null || withContext(Dispatchers.IO) {
                 runCatching { app.assets.open(PatchingService.RUNTIME).close() }.isSuccess
             }
             try {
@@ -176,11 +225,136 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                 message = e.message ?: "Could not refresh status"
             }
             initialRefreshDone = true
+            // Simple once-per-app-open silent auto-check (badge only, no modal pop-up or error snackbars).
             if (checkOnLaunch && !busy && !PatchingService.state.value.busy) {
                 checkOnLaunch = false
-                val repo = selected
-                if (repo.isNotEmpty()) previewPack(repo, automatic = true)
+                checkAllUpdates(automatic = true)
             }
+        }
+    }
+
+    fun checkAllUpdates(automatic: Boolean = false) {
+        if (checkingUpdates) return
+        updateCheckJob?.cancel()
+        checkingUpdates = true
+        val targetChannel = updateChannel
+        val repo = selected
+        val token = tokens[repo]
+        updateCheckJob = viewModelScope.launch {
+            try {
+                val currentGame = withContext(Dispatchers.IO) { InstalledGame.inspect(app.packageManager, game) }
+                game = currentGame
+                val currentBundledSha = bundledRuntimeSha ?: withContext(Dispatchers.IO) {
+                    InstalledGame.computeBundledRuntimeSha256(app)
+                }.also { bundledRuntimeSha = it }
+
+                val (releaseResult, packResult) = withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        val relDeferred = async {
+                            runCatching { ErisReleaseClient().fetchLatest(targetChannel) }
+                        }
+                        val packDeferred = async {
+                            if (repo.isBlank()) null
+                            else runCatching { GitHubReleaseClient().fetchLatestManifest(repo, token).manifest }
+                        }
+                        relDeferred.await() to packDeferred.await()
+                    }
+                }
+
+                val appStatus = UpdateEvaluator.evaluateApp(
+                    channel = targetChannel,
+                    release = releaseResult.getOrNull(),
+                    error = releaseResult.exceptionOrNull(),
+                    localVersionCode = BuildConfig.VERSION_CODE,
+                    localGitSha = BuildConfig.GIT_SHA,
+                    includeSenbei = BuildConfig.INCLUDE_SENBEI,
+                    bundledRuntimeSha = currentBundledSha,
+                )
+                val runtimeStatus = UpdateEvaluator.evaluateRuntime(
+                    game = currentGame,
+                    signature = signature,
+                    bundledRuntimeSha = currentBundledSha,
+                    bundledRuntimeVersion = BuildConfig.ERIS_RUNTIME_VERSION,
+                    appStatus = appStatus,
+                    release = releaseResult.getOrNull(),
+                )
+                val packStatus = UpdateEvaluator.evaluatePack(
+                    selectedRepo = repo,
+                    installed = pack,
+                    remoteManifest = packResult?.getOrNull(),
+                    error = packResult?.exceptionOrNull(),
+                    texturesWanted = textures,
+                    activeRuntimeVersion = BuildConfig.ERIS_RUNTIME_VERSION,
+                )
+
+                updates = UnifiedUpdateSummary(
+                    channel = targetChannel,
+                    app = appStatus,
+                    runtime = runtimeStatus,
+                    pack = packStatus,
+                    checkedAtMs = System.currentTimeMillis(),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!automatic) {
+                    message = e.message ?: "Update check failed"
+                }
+            } finally {
+                checkingUpdates = false
+            }
+        }
+    }
+
+    internal fun startAppSelfUpdate(release: ErisReleaseClient.RemoteReleaseDescriptor) = work("Updating Eris", refreshAfter = false) {
+        val result = withContext(Dispatchers.IO) {
+            AppSelfUpdater.downloadAndInstall(app, release) { text ->
+                viewModelScope.launch { progress = text }
+            }
+        }
+        when (result) {
+            AppSelfUpdater.Result.Installed -> message = "Eris update committed."
+            is AppSelfUpdater.Result.SignatureMismatch -> selfUpdateMismatch = result
+        }
+    }
+
+    internal fun repatchInstalledGame(
+        remoteRuntimeRelease: ErisReleaseClient.RemoteReleaseDescriptor? = null,
+        dest: Uri? = null,
+    ) {
+        val installedGame = game
+        val gameMode = installedGame?.mode
+        if (installedGame == null || gameMode == null) {
+            message = "Patch Priconne JP from the Patcher tab first."
+            return
+        }
+        val preserveInternal = gameMode == StorageMode.INTERNAL_PROVIDER
+        if (remoteRuntimeRelease == null) {
+            attempt {
+                PatchingService.repatchInstalled(app, delivery, preserveInternal, null, dest)
+            }
+            return
+        }
+        work("Downloading liberis.so", refreshAfter = false) {
+            val runtimeAsset = remoteRuntimeRelease.manifest.runtime.arm64V8a
+            val runtimeFile = withContext(Dispatchers.IO) {
+                val target = File(File(app.cacheDir, "updates"), runtimeAsset.asset)
+                ErisReleaseClient().downloadVerifiedAsset(
+                    release = remoteRuntimeRelease,
+                    assetName = runtimeAsset.asset,
+                    expectedSizeBytes = runtimeAsset.sizeBytes,
+                    expectedSha256 = runtimeAsset.sha256,
+                    destFile = target,
+                ) { done, total ->
+                    if (total > 0L) {
+                        val pct = ((done * 100L) / total).coerceIn(0L, 100L)
+                        viewModelScope.launch { progress = "Downloading liberis.so ($pct%)" }
+                    }
+                }
+                Elf16KbValidator.requireAarch6416Kb(target, "liberis.so")
+                target
+            }
+            PatchingService.repatchInstalled(app, delivery, preserveInternal, runtimeFile, dest)
         }
     }
 
@@ -321,7 +495,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
         val repo = input.trim().trimEnd('/')
         val url = GitHubReleaseClient.resolveManifestUrl(repo).toHttpUrl()
         require(url.isHttps && url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null) {
-            "Use owner/repo or a public HTTPS URL. Enter credentials separately."
+            "Use owner/repo, owner/repo@tag, or a public HTTPS URL. Enter credentials separately."
         }
         require(repo == original || repo !in repos) { "Repository already listed" }
         val next = if (original == null) repos + repo else repos.map { if (it == original) repo else it }
@@ -358,6 +532,18 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             pack = withContext(Dispatchers.IO) { storage.installed() }
             installedResult
+        }
+        updates?.let { current ->
+            updates = current.copy(
+                pack = UpdateEvaluator.evaluatePack(
+                    selectedRepo = repo,
+                    installed = pack,
+                    remoteManifest = (current.pack as? PackUpdateStatus.UpdateAvailable)?.manifest,
+                    error = null,
+                    texturesWanted = textures,
+                    activeRuntimeVersion = BuildConfig.ERIS_RUNTIME_VERSION,
+                )
+            )
         }
         val next = mismatchedMode?.let { "Priconne JP uses ${it.label}. Repatch to use this pack." }
             ?: "Restart Priconne to load it."
