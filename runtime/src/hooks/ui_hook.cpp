@@ -1,4 +1,5 @@
 #include "hooks/ui_hook.h"
+#include "hooks/monster_probe.h"
 #include "hooks/story_hook.h"
 
 #include "core/config.h"
@@ -612,6 +613,7 @@ void* Hook_UIFont_get_dynamicFont(void* self, const void* method) {
 }
 
 void Hook_UIPanel_LateUpdate(Il2CppObject* self, const void* method) {
+    monster::PanelTick();
     metadata::TickVersion();
     graphics::MaintainMenuFps();
     if (o_UIPanel_LateUpdate) o_UIPanel_LateUpdate(self, method);

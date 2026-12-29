@@ -9,6 +9,23 @@ from eris_compiler.guards import has_unexpanded_backreferences, validate_placeho
 from eris_compiler.xunity_parser import ParsedCorpus, RegexMatcher
 
 
+_PREFERRED_COLUMNS = {
+    ("skill_data", "46"),
+    ("unit_enemy_data", "12"),
+    ("enemy_comment_override", "1"),
+}
+
+
+def _valid_translation(source: str, value: str) -> bool:
+    return bool(
+        value
+        and value != source
+        and value.strip()
+        and not has_unexpanded_backreferences(value)
+        and validate_placeholder_parity(source, value)
+    )
+
+
 @dataclass
 class MasterBuildResult:
     table_count: int
@@ -42,13 +59,15 @@ def build_master(
                     continue
                 if not isinstance(jp_text, str) or not jp_text:
                     continue
-                tr = corpus.lookup(jp_text, primary_map=corpus.master_map, regex_matcher=regex_matcher)
-                if not tr or tr == jp_text or not tr.strip():
-                    continue
-                if has_unexpanded_backreferences(tr):
-                    continue
-                if not validate_placeholder_parity(jp_text, tr):
-                    continue
+                tr = None
+                if (tbl_name, str(col_str)) in _PREFERRED_COLUMNS:
+                    tr = corpus.preferred_master_literal(jp_text)
+                    if tr is not None and not _valid_translation(jp_text, tr):
+                        tr = None
+                if tr is None:
+                    tr = corpus.lookup(jp_text, primary_map=corpus.master_map, regex_matcher=regex_matcher)
+                    if tr is None or not _valid_translation(jp_text, tr):
+                        continue
                 row_out[str(col_str)] = tr
                 entry_count += 1
             if row_out:

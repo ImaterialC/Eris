@@ -1,4 +1,5 @@
 #include "hooks/db_hook.h"
+#include "hooks/monster_probe.h"
 
 #include "core/config.h"
 #include "core/logger.h"
@@ -264,16 +265,21 @@ Il2CppString* Hook_Query_GetText(Il2CppObject* self, int32_t idx, const void* me
         : std::to_string(col0);
 
     auto& store = data::TranslationStore::Instance();
+    auto outcome = monster::Return::Disabled;
     if (cfg.enable_master_translation) {
+        outcome = monster::Return::Miss;
         std::string translated;
         if (store.TranslateMasterDB(tableName, rowKey, idx, translated)) {
             store.RecordTranslatedOutput(translated);
             if (Il2CppString* trStr = api::Utf8ToString(translated)) {
+                monster::ObserveReturn(tableName, col0, idx, trStr, monster::Return::Translated);
                 return trStr;
             }
+            outcome = monster::Return::AllocationFailed;
         }
     }
 
+    monster::ObserveReturn(tableName, col0, idx, result, outcome);
     if (cfg.dump_missing_strings) {
         const std::string orig = api::StringToUtf8(result);
         if (!orig.empty() && utf::ContainsJapanese(orig)) {

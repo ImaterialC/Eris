@@ -37,6 +37,7 @@ add_library(eris_core STATIC
     src/unity/font_manager.cpp
     src/unity/texture_manager.cpp
     src/hooks/db_hook.cpp
+    src/hooks/monster_probe.cpp
     src/hooks/ui_hook.cpp
     src/hooks/story_hook.cpp
     src/hooks/texture_hook.cpp

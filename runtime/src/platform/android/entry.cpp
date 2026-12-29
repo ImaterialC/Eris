@@ -5,6 +5,7 @@
 #include "hooks/bundle_hook.h"
 #include "hooks/db_hook.h"
 #include "hooks/graphics_hook.h"
+#include "hooks/monster_probe.h"
 #include "hooks/story_hook.h"
 #include "hooks/texture_hook.h"
 #include "hooks/ui_hook.h"
@@ -14,10 +15,14 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <dlfcn.h>
+#include <elf.h>
 #include <jni.h>
+#include <link.h>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -63,6 +68,37 @@ void EnsureStorageBootstrapped(const char* trigger) {
     });
 }
 
+#if defined(__aarch64__)
+// JP 330 QA only. Match a GNU build-id note in a readable load segment of the
+// actual loaded image (including APK-backed mappings). Never select hooks by RVA.
+bool IsMonsterProbeBuild() {
+    return dl_iterate_phdr([](dl_phdr_info* info, size_t, void*) {
+        if (!info->dlpi_name) return 0;
+        const char* base = std::strrchr(info->dlpi_name, '/');
+        if (std::strcmp(base ? base + 1 : info->dlpi_name, "libil2cpp.so")) return 0;
+        // ELF64 little endian, namesz=4, descsz=20, NT_GNU_BUILD_ID.
+        constexpr unsigned char id[] = {
+            4,0,0,0, 20,0,0,0, 3,0,0,0, 'G','N','U',0,
+            0xff,0xab,0x83,0x2d,0xe0,0x70,0xe0,0xb9,0xcc,0xf8,
+            0xbb,0xf0,0xe8,0xdc,0x7c,0x8a,0x71,0xce,0x97,0x03};
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            const auto& note = info->dlpi_phdr[i];
+            if (note.p_type != PT_NOTE || note.p_filesz > 65536) continue;
+            for (int j = 0; j < info->dlpi_phnum; ++j) {
+                const auto& seg = info->dlpi_phdr[j];
+                if (seg.p_type != PT_LOAD || !(seg.p_flags & PF_R) || note.p_vaddr < seg.p_vaddr ||
+                    note.p_filesz > seg.p_memsz || note.p_vaddr - seg.p_vaddr > seg.p_memsz - note.p_filesz) continue;
+                auto p = reinterpret_cast<const unsigned char*>(info->dlpi_addr + note.p_vaddr);
+                for (size_t n = 0; n + sizeof(id) <= note.p_filesz; n += 4) {
+                    if (!std::memcmp(p + n, id, sizeof(id))) return 1;
+                }
+            }
+        }
+        return 0;
+    }, nullptr) == 1;
+}
+#endif
+
 void InitializeRuntime() {
     if (g_hooksInitialized.exchange(true, std::memory_order_acq_rel)) {
         return;
@@ -91,6 +127,15 @@ void InitializeRuntime() {
     eris::il2cpp::metadata::ResolveAll();
     eris::hook::Init();
 
+#if defined(__aarch64__)
+    struct stat traceFile{};
+    if (eris::log::GetLevel() == eris::log::Level::Debug &&
+        stat((eris::config::GetModDirectory() + "/monster_detail.trace").c_str(), &traceFile) == 0 &&
+        S_ISREG(traceFile.st_mode)) {
+        if (IsMonsterProbeBuild()) eris::hooks::monster::InstallProbe();
+        else eris::log::Warn("[Monster] JP 330 build ID not verified. Probe disabled.");
+    }
+#endif
     eris::hooks::db::Install();
     eris::hooks::ui::Install();
     eris::hooks::story::Install();
