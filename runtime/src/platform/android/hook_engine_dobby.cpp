@@ -84,15 +84,4 @@ const char* BackendName() {
     return "Dobby";
 }
 
-#if defined(__aarch64__)
-// Worst-case ARM64 Dobby absolute trampoline (ldr x17, #8; br x17; .quad addr)
-// when near-trampoline is disabled (12 bytes within +/-4 GB, 16 bytes beyond).
-constexpr size_t kMinInlineHookBytes = 16;
-#elif defined(__x86_64__)
-// Worst-case x86_64 Dobby absolute indirect jump (jmp [rip+0]; .quad addr).
-constexpr size_t kMinInlineHookBytes = 14;
-#else
-constexpr size_t kMinInlineHookBytes = 0;
-#endif
-
 }  // namespace eris::hook

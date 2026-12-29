@@ -129,6 +129,79 @@ int main() {
     page("");
     registry.Reset();  // manual advance, skip, choice or exit
     assert(!tick(30000));
+    // Blocker-mask polarity (JP 330 libil2cpp.so: IsWaitTouchFeedPage && !IsEnableFeedPage).
+    assert(StoryBlockerMask(false, true, false) == kBlockNone);
+    assert(StoryBlockerMask(true, true, false) == kBlockBacklog);
+    assert(StoryBlockerMask(false, false, false) == kBlockNotWaiting);
+    assert(StoryBlockerMask(false, false, true) == (kBlockNotWaiting | kBlockFeedBusy));
+    assert(StoryBlockerMask(true, false, true) == (kBlockBacklog | kBlockNotWaiting | kBlockFeedBusy));
+
+    // Step() transition telemetry: 40 vs 60 ms/char, voice 0->1->0 + post-voice pad,
+    // watchdog timeout, and backlog pause/resume without permanent latch.
+    cfg.story = {};
+    cfg.story.enabled = true;
+    registry.ApplyConfig(cfg);
+    auto reveal = [&](std::string_view text, bool expected = false, bool playing = false, bool blocked = false) {
+        assert(story.OnPrintReady(++token, true));
+        return story.OnPageRevealed({token, 1, 0, true, blocked, expected, playing}, text);
+    };
+    auto step = [&](int ms, bool playing = false, bool blocked = false, bool automatic = true) {
+        return story.Step({token, ms + 2, ms, automatic, blocked, false, playing});
+    };
+
+    // 50-char silent line: 40 ms/char -> 2450 ms; 60 ms/char -> 3450 ms.
+    auto r40 = reveal(line);
+    assert(r40.chars == 50 && r40.read_ms == 2450);
+    auto t40a = step(2449);
+    assert(!t40a.advance && !t40a.voice_changed && !t40a.voice_timeout && t40a.elapsed_ms == 2449);
+    auto t40b = step(2450);
+    assert(t40b.advance && t40b.elapsed_ms == 2450 && t40b.read_ms == 2450);
+
+    cfg.story.auto_ms_per_char = 60;
+    registry.ApplyConfig(cfg);
+    auto r60 = reveal(line);
+    assert(r60.chars == 50 && r60.read_ms == 3450);
+    assert(!step(3449).advance);
+    auto t60 = step(3450);
+    assert(t60.advance && t60.elapsed_ms == 3450 && t60.read_ms == 3450);
+
+    // Voice polling 0 -> 1 -> 0 transition + auto_post_voice_pad_ms (300 ms).
+    cfg.story.auto_ms_per_char = 40;
+    cfg.story.auto_post_voice_pad_ms = 300;
+    cfg.story.auto_voice_timeout_ms = 5000;
+    registry.ApplyConfig(cfg);
+    auto rv = reveal("Hello!", true, false);
+    assert(rv.chars == 6 && rv.read_ms == 1000);
+    auto tv0 = step(100, false);
+    assert(!tv0.voice_changed && !tv0.advance);
+    auto tv1 = step(200, true);
+    assert(tv1.voice_changed && tv1.voice_playing && !tv1.advance);
+    auto tv2 = step(1500, true);
+    assert(!tv2.voice_changed && !tv2.advance);
+    auto tv3 = step(2000, false);
+    assert(tv3.voice_changed && !tv3.voice_playing && !tv3.advance && tv3.elapsed_ms == 2000);
+    assert(!step(2299, false).advance);
+    auto tv4 = step(2300, false);
+    assert(tv4.advance && !tv4.voice_changed && !tv4.voice_timeout && tv4.elapsed_ms == 2300);
+
+    // Watchdog expiry logs voice_timeout once and releases voice wait.
+    reveal("Stuck voice", true, true);
+    auto tw0 = step(4999, true);
+    assert(!tw0.voice_timeout && !tw0.advance);
+    auto tw1 = step(5000, true);
+    assert(tw1.voice_timeout && tw1.advance && tw1.elapsed_ms == 5000);
+
+    // Backlog blocker enter -> pause elapsed -> leave -> resume -> advance (no latch).
+    reveal("Short", false, false, StoryBlockerMask(false, true, false) != kBlockNone);
+    assert(!step(400, false, StoryBlockerMask(false, true, false) != kBlockNone).advance);
+    // Enter backlog at t=500 -> blocked; hold until t=10000 -> elapsed stays frozen at 400.
+    assert(!step(500, false, StoryBlockerMask(true, true, false) != kBlockNone).advance);
+    auto tb = step(10000, false, StoryBlockerMask(false, true, false) != kBlockNone);
+    assert(!tb.advance && tb.elapsed_ms == 400);
+    assert(!step(10599, false, StoryBlockerMask(false, true, false) != kBlockNone).advance);
+    auto ta = step(10600, false, StoryBlockerMask(false, true, false) != kBlockNone);
+    assert(ta.advance && ta.elapsed_ms == 1000 && ta.read_ms == 1000);
+
     page("");
     cfg.story.enabled = false;
     registry.ApplyConfig(cfg);

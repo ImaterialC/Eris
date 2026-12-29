@@ -346,13 +346,29 @@ void Ready() {
 
 modules::Registry registry;
 bool backlog = false;
-void CancelPage();
+uintptr_t logDialog = 0;
+bool logSeenActive = false;
+void CancelPage(const char* reason = nullptr);
+
+void ClearBacklog() {
+    if (logDialog && api::il2cpp_gchandle_free) api::il2cpp_gchandle_free(logDialog);
+    logDialog = 0;
+    logSeenActive = false;
+    backlog = false;
+}
+
+void TrackBacklog(void* dialog) {
+    ClearBacklog();
+    backlog = true;
+    if (dialog && api::il2cpp_gchandle_new_weakref)
+        logDialog = api::il2cpp_gchandle_new_weakref(static_cast<Il2CppObject*>(dialog), false);
+}
 
 template<int I>
 void Start(void* self, Method m) {
     api::Observed(I ? "Tutorial.StartStory" : "StartStory",self);
-    CancelPage();
-    backlog = false;
+    CancelPage("exit");
+    ClearBacklog();
     Clear();
     unsigned token = ++session;
     manager = self;
@@ -366,10 +382,11 @@ template<int I>
 void Exit(void* self, Method m) {
     api::Observed(I ? "Tutorial.ExitStory" : "ExitStory",self);
     unsigned token = session;
-    if (manager == self) CancelPage();
+    if (manager == self) CancelPage("exit");
     finish[I](self,m);
     if (manager == self && token == session) {
-        CancelPage();
+        CancelPage("exit");
+        ClearBacklog();
         Clear();
         manager = nullptr;
         playing = false;
@@ -416,8 +433,9 @@ void TutorialExec(void* self, Method m) {
 }
 // Only the main thread touches managed page state.
 struct Playback {
-    Method writing{}, automatic{}, waiting{}, enabled{}, fast{}, voicePage{}, noVoice{}, voice{};
+    Method writing{}, automatic{}, waiting{}, feedBusy{}, fast{}, voicePage{}, noVoice{}, voice{};
     Method frame{}, menu{}, menuOpen{}, finish{}, next{};
+    Method getGameObject{}, activeInHierarchy{};
     FieldOffset labelText;
 } methods;
 struct ActivePage {
@@ -429,6 +447,7 @@ struct ActivePage {
     bool finishing = false;
     bool finished = false;
     unsigned completions = 0;
+    uint32_t lastMask = modules::kBlockNone;
 } page;
 constexpr unsigned kMaxNestedPrintDepth = 16;
 unsigned printDepth = 0;
@@ -442,7 +461,10 @@ VoidFn updateAuto, update, skip, showLog, hideLog, complete;
 BoolFn clickNext, finishType;
 void* autoScene = nullptr;
 
-void CancelPage() {
+void CancelPage(const char* reason) {
+    if (page.token && reason)
+        log::Debug("[StoryAuto] cancel page=%llu reason=%s",
+                   static_cast<unsigned long long>(page.token), reason);
     if (page.print) api::il2cpp_gchandle_free(page.print);
     page = {};
     registry.Reset();
@@ -450,8 +472,8 @@ void CancelPage() {
 
 void Fallback(const char* reason) {
     log::Warn("[StoryAuto] page=%llu native fallback: %s",
-              static_cast<unsigned long long>(page.token),reason);
-    CancelPage();
+              static_cast<unsigned long long>(page.token), reason);
+    CancelPage("fallback");
 }
 
 template<class T>
@@ -464,23 +486,69 @@ bool Read(Method getter, void* owner, T& out) {
     return true;
 }
 
-bool Sample(modules::Tick& t) {
+bool BacklogOpen() {
+    if (!backlog) return false;
+    if (!logDialog || !api::il2cpp_gchandle_get_target) return true;
+    auto dialog = api::il2cpp_gchandle_get_target(logDialog);
+    if (!dialog || !metadata::IsUnityObjectAlive(dialog)) {
+        ClearBacklog();
+        return false;
+    }
+    if (methods.getGameObject && methods.activeInHierarchy && api::il2cpp_runtime_invoke) {
+        Il2CppObject* error = nullptr;
+        auto go = api::il2cpp_runtime_invoke(methods.getGameObject, dialog, nullptr, &error);
+        if (error || !go || !metadata::IsUnityObjectAlive(go)) {
+            ClearBacklog();
+            return false;
+        }
+        bool active = false;
+        if (Read(methods.activeInHierarchy, go, active)) {
+            if (active) logSeenActive = true;
+            else if (logSeenActive) {
+                ClearBacklog();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+struct SampleInfo {
+    modules::Tick tick{};
+    uint32_t mask = modules::kBlockNone;
+    bool backlog = false;
+    bool menu = false;
+    bool wait = false;
+    bool feed = false;
+    bool fast = false;
+};
+
+bool Sample(SampleInfo& s) {
     auto owner = manager;
     auto scene = page.scene;
     if (!playing || tutorial || !owner || !scene || SceneOf(owner) != scene) return false;
-    Il2CppObject* error = nullptr;
-    auto menu = api::il2cpp_runtime_invoke(methods.menu,scene,nullptr,&error);
-    bool open, waiting, enabled, fast, voicePage, noVoice;
-    if (!menu || error || !Read(methods.menuOpen,menu,open) ||
-        !Read(methods.fast,owner,fast) || fast ||
-        !Read(methods.automatic,scene,t.automatic) ||
-        !Read(methods.waiting,owner,waiting) || !Read(methods.enabled,owner,enabled) ||
-        !Read(methods.frame,nullptr,t.frame) || !Read(methods.voicePage,owner,voicePage) ||
-        !Read(methods.noVoice,owner,noVoice) || !Read(methods.voice,owner,t.playing)) return false;
+    if (!Read(methods.fast, owner, s.fast)) return false;
+    if (s.fast) return true;
+    bool voicePage = false, noVoice = false;
+    if (!Read(methods.automatic, scene, s.tick.automatic) ||
+        !Read(methods.waiting, owner, s.wait) ||
+        !Read(methods.feedBusy, owner, s.feed) ||
+        !Read(methods.frame, nullptr, s.tick.frame) ||
+        !Read(methods.voicePage, owner, voicePage) ||
+        !Read(methods.noVoice, owner, noVoice) ||
+        !Read(methods.voice, owner, s.tick.playing)) return false;
+    // StoryMenu.get_IsOpen() is sampled for DEBUG telemetry only (non-blocking drawer).
+    if (methods.menu && methods.menuOpen) {
+        Il2CppObject* error = nullptr;
+        auto menu = api::il2cpp_runtime_invoke(methods.menu, scene, nullptr, &error);
+        if (menu && !error) Read(methods.menuOpen, menu, s.menu);
+    }
     using namespace std::chrono;
-    t.now_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-    t.blocked = backlog || open || !waiting || !enabled;
-    t.expect_voice = voicePage && !noVoice;
+    s.tick.now_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    s.backlog = BacklogOpen();
+    s.mask = modules::StoryBlockerMask(s.backlog, s.wait, s.feed);
+    s.tick.blocked = s.mask != modules::kBlockNone;
+    s.tick.expect_voice = voicePage && !noVoice;
     return true;
 }
 
@@ -488,12 +556,17 @@ void Drive(bool first) {
     const auto token = page.token;
     if (!token || page.printing || page.finishing) return;
     auto print = api::il2cpp_gchandle_get_target(page.print);
-    modules::Tick tick{token};
-    if (!print || !Sample(tick)) {
+    SampleInfo sample{};
+    sample.tick.page = token;
+    if (!print || !Sample(sample)) {
         if (token == page.token) Fallback("scene or playback state unavailable");
         return;
     }
     if (token != page.token) return;
+    if (sample.fast) {
+        CancelPage("fast_forward");
+        return;
+    }
     auto& policy = registry.Story();
     if (!page.revealed) {
         bool writing;
@@ -513,16 +586,38 @@ void Drive(bool first) {
         auto label = *metadata::Layout().print_textLabel.Ptr<void*>(print);
         if (!label) return Fallback("missing dialogue label");
         auto text = *methods.labelText.Ptr<Str>(label);
-        policy.OnPageRevealed(tick,text ? api::StringToUtf8(text) : std::string{});
+        const auto summary = policy.OnPageRevealed(sample.tick, text ? api::StringToUtf8(text) : std::string{});
         page.revealed = true;
-        log::Debug("[StoryAuto] revealed page=%llu frame=%d",static_cast<unsigned long long>(token),tick.frame);
+        log::Debug("[StoryAuto] revealed page=%llu frame=%d chars=%zu read_ms=%d expect_voice=%d playing=%d",
+                   static_cast<unsigned long long>(token), sample.tick.frame, summary.chars,
+                   summary.read_ms, int(sample.tick.expect_voice), int(sample.tick.playing));
         return;
     }
-    if (!policy.OnTick(tick) || token != page.token) return;
+    if (sample.mask != page.lastMask) {
+        page.lastMask = sample.mask;
+        log::Debug("[StoryAuto] blocked page=%llu mask=0x%x (backlog=%d menu=%d wait=%d feed=%d)",
+                   static_cast<unsigned long long>(token), static_cast<unsigned>(sample.mask),
+                   int(sample.backlog), int(sample.menu), int(sample.wait), int(sample.feed));
+    }
+    const auto trace = policy.Step(sample.tick);
+    if (token != page.token) return;
+    if (trace.voice_changed) {
+        log::Debug("[StoryAuto] voice page=%llu playing=%d elapsed_ms=%lld",
+                   static_cast<unsigned long long>(token), int(trace.voice_playing),
+                   static_cast<long long>(trace.elapsed_ms));
+    }
+    if (trace.voice_timeout) {
+        log::Debug("[StoryAuto] voice_timeout page=%llu elapsed_ms=%lld",
+                   static_cast<unsigned long long>(token),
+                   static_cast<long long>(trace.elapsed_ms));
+    }
+    if (!trace.advance) return;
     // Sample is taken after the native Update. No managed calls between the
     // final voice/feed checks and committing this single automatic click.
     auto scene = page.scene;
-    log::Debug("[StoryAuto] advance page=%llu frame=%d",static_cast<unsigned long long>(token),tick.frame);
+    log::Debug("[StoryAuto] advance page=%llu frame=%d elapsed_ms=%lld read_ms=%d",
+               static_cast<unsigned long long>(token), sample.tick.frame,
+               static_cast<long long>(trace.elapsed_ms), trace.read_ms);
     CancelPage();
     clickNext(scene,true,methods.next);
 }
@@ -545,7 +640,7 @@ void Print(void* self, void* callback, Method m) {
     PrintDepthGuard depthGuard(printDepth);
     uint64_t token = 0;
     if (registry.Story().Active().timer && playing && !tutorial) {
-        CancelPage();
+        CancelPage("new_page");
         auto field = metadata::Layout().print_storyManager;
         if (self && manager && *field.Ptr<void*>(self) == manager) {
             page.scene = SceneOf(manager);
@@ -565,7 +660,7 @@ void Print(void* self, void* callback, Method m) {
 
 void Choice(void* self, Str value, int tag, int affect, bool automatic, int index, Method m) {
     api::Observed("OpenChoiceButton",self);
-    CancelPage();
+    CancelPage("choice");
     Ready();
     for (const auto& e : current.edits) {
         if (e.slot.choice && e.slot.command == index && value == e.slot.before) {
@@ -577,20 +672,23 @@ void Choice(void* self, Str value, int tag, int affect, bool automatic, int inde
 }
 
 void Update(void* self, Method m) {
+    api::Observed("StoryScene.Update", self);
     update(self,m);
     if (page.token && self == page.scene) Drive(false);
 }
 void Skip(void* self, Method m) {
-    if (self == manager) CancelPage();
+    if (self == manager) CancelPage("skip");
     skip(self,m);
 }
 void ShowLog(void* self, Method m) {
-    backlog = true;
+    api::Observed("PartsDialogStoryLog.StartShow", self);
+    TrackBacklog(self);
     showLog(self,m);
 }
 void HideLog(void* self, Method m) {
+    api::Observed("PartsDialogStoryLog.StartHide", self);
     hideLog(self,m);
-    backlog = false;
+    ClearBacklog();
 }
 void Complete(void* self, Method m) {
     api::Observed("OnCompleteTypewrite",self);
@@ -610,9 +708,10 @@ void Next(void* self, bool value, Method m) {
     api::Observed(value ? "onClickNextCommand(true)" : "onClickNextCommand(false)",self);
     if (page.token && self == page.scene) {
         bool automatic = false;
-        if (value && autoScene == self && manager && SceneOf(manager) == self &&
+        if (value && autoScene == self && registry.Story().Active().timer &&
+            manager && SceneOf(manager) == self &&
             Read(methods.automatic,self,automatic) && automatic) return;
-        CancelPage();
+        CancelPage("manual");
     }
     clickNext(self,value,m);
 }
@@ -679,15 +778,20 @@ bool Install() {
         a.writing = flag(print,"IsTypeWriting");
         a.automatic = flag(scene,"get_IsAutoPlay");
         a.waiting = flag(normal,"IsWaitTouchFeedPage");
-        a.enabled = flag(normal,"IsEnableFeedPage");
+        // IsEnableFeedPage() returns true while busy/skippable and false when ready to advance.
+        a.feedBusy = flag(normal,"IsEnableFeedPage");
         a.fast = flag(normal,"get_IsExecutionFastForwardMode");
         a.voicePage = flag(normal,"get_IsVoicePage");
         a.noVoice = flag(normal,"get_NoVoice");
         a.voice = flag(normal,"IsVoicePlay");
         a.menu = api::Resolve(scene,"get_MenuBar",false,"Elements.StoryMenu",{});
         a.menuOpen = flag(game("StoryMenu"),"get_IsOpen");
-        a.frame = api::Resolve(api::GetClass("UnityEngine.CoreModule.dll","UnityEngine","Time"),
-                               "get_frameCount",true,"System.Int32",{});
+        auto unity = [](const char* name) {
+            return api::GetClass("UnityEngine.CoreModule.dll","UnityEngine",name);
+        };
+        a.getGameObject = api::Resolve(unity("Component"),"get_gameObject",false,"UnityEngine.GameObject",{});
+        a.activeInHierarchy = flag(unity("GameObject"),"get_activeInHierarchy");
+        a.frame = api::Resolve(unity("Time"),"get_frameCount",true,"System.Int32",{});
         a.labelText = metadata::TypedField(api::GetClass("Assembly-CSharp.dll","","UILabel"),
                                            "mText","System.String");
         const auto& l = metadata::Layout();
@@ -696,8 +800,8 @@ bool Install() {
             api::il2cpp_runtime_invoke && api::il2cpp_object_unbox && api::il2cpp_gchandle_new &&
             api::il2cpp_gchandle_free && api::il2cpp_gchandle_get_target &&
             (getScene || l.storyMgr_storyScene) && l.print_storyManager && l.print_textLabel &&
-            a.labelText && a.writing && a.automatic && a.waiting && a.enabled && a.fast &&
-            a.voicePage && a.noVoice && a.voice && a.menu && a.menuOpen && a.frame &&
+            a.labelText && a.writing && a.automatic && a.waiting && a.feedBusy && a.fast &&
+            a.voicePage && a.noVoice && a.voice && a.frame &&
             Bind(normal,"SkipStory",Skip,skip) && Bind(dialog,"StartShow",ShowLog,showLog) &&
             Bind(dialog,"StartHide",HideLog,hideLog) && Bind(scene,"Update",Update,update);
         available.reveal = available.timer && reveal &&

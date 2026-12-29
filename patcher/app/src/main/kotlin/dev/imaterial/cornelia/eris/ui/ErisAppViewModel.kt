@@ -112,8 +112,9 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     var message by mutableStateOf<String?>(null)
     var importUri by mutableStateOf<Uri?>(null)
     var exportUri by mutableStateOf<Uri?>(null)
-    // Serialize resume refreshes with writes so late reads cannot roll back the displayed config.
+    // Serialize resume refreshes with writes so late reads cannot roll back displayed config or pack state.
     private val configLock = Mutex()
+    private val packLock = Mutex()
     private var refreshJob: Job? = null
     private val permission = Shizuku.OnRequestPermissionResultListener { _, _ -> refresh() }
     private val binder = Shizuku.OnBinderReceivedListener { refresh() }
@@ -163,7 +164,9 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 hasStorage = withContext(Dispatchers.IO) { storage.hasAccess() }
                 configLock.withLock { loadConfig() }
-                pack = withContext(Dispatchers.IO) { storage.installed() }
+                packLock.withLock {
+                    pack = withContext(Dispatchers.IO) { storage.installed() }
+                }
                 log = withContext(Dispatchers.IO) { runCatching { storage.logTail() }.getOrDefault("") }
             } catch (e: CancellationException) {
                 throw e
@@ -344,10 +347,17 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun install(local: List<Uri> = emptyList()) = work("Preparing pack") {
+        // Cancel any in-flight resume refresh (e.g. returning from the SAF picker) and serialize
+        // pack state updates so PackPills refreshes immediately without stale overwrites.
+        refreshJob?.cancel()
         val repo = selected
         val token = tokens[repo]
-        val result = withContext(Dispatchers.IO) {
-            storage.install(repo, token, local) { text -> viewModelScope.launch { progress = text } }
+        val result = packLock.withLock {
+            val installedResult = withContext(Dispatchers.IO) {
+                storage.install(repo, token, local) { text -> viewModelScope.launch { progress = text } }
+            }
+            pack = withContext(Dispatchers.IO) { storage.installed() }
+            installedResult
         }
         val next = mismatchedMode?.let { "Priconne JP uses ${it.label}. Repatch to use this pack." }
             ?: "Restart Priconne to load it."
