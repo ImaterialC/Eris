@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -12,6 +13,22 @@ from zipfile import ZIP_STORED, ZipFile
 JNI = "lib/arm64-v8a/libsenbei_jni.so"
 RUNTIME = "assets/runtime/arm64-v8a/liberis.so"
 BRIDGE = "dev/imaterial/cornelia/eris/bridge/eris-bridge.dex"
+SIGNER_SHA_RE = re.compile(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})")
+
+
+def verify_signature(apk: Path, apksigner: str) -> str:
+    proc = subprocess.run(
+        [apksigner, "verify", "--verbose", "--print-certs", "--min-sdk-version", "24", str(apk)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(f"apksigner verify failed for {apk}:\n{proc.stdout}\n{proc.stderr}")
+    match = SIGNER_SHA_RE.search(proc.stdout)
+    if not match:
+        raise ValueError(f"Could not extract Signer #1 SHA-256 digest from apksigner output:\n{proc.stdout}")
+    return match.group(1).lower()
 
 
 def verify(apk: Path, include_senbei: bool) -> None:
@@ -45,6 +62,15 @@ def verify(apk: Path, include_senbei: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--senbei", required=True, choices=["true", "false"])
+    parser.add_argument("--verify-signature", action="store_true")
+    parser.add_argument("--apksigner", default="apksigner")
+    parser.add_argument("--write-signer-sha", type=Path, default=None)
     parser.add_argument("apk", type=Path)
     args = parser.parse_args()
     verify(args.apk, args.senbei == "true")
+    if args.verify_signature:
+        digest = verify_signature(args.apk, args.apksigner)
+        print(f"Verified APK signature SHA-256: {digest}")
+        if args.write_signer_sha is not None:
+            args.write_signer_sha.parent.mkdir(parents=True, exist_ok=True)
+            args.write_signer_sha.write_text(digest + "\n", encoding="utf-8")

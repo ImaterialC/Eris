@@ -10,6 +10,24 @@ val runtime = file(runtimePath.orNull ?: "../../runtime/build-arm64/liberis.so")
 val senbei = file(providers.gradleProperty("erisSenbeiJniPath").orNull
     ?: "../senbei-bridge/target/aarch64-linux-android/release/libsenbei_jni.so")
 
+val runtimeCmake = file("../../runtime/CMakeLists.txt")
+val detectedRuntimeVersion = if (runtimeCmake.isFile) {
+    Regex("""project\(eris\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)""")
+        .find(runtimeCmake.readText())?.groupValues?.get(1) ?: "0.1.0"
+} else "0.1.0"
+
+val appVersionCode = providers.gradleProperty("erisVersionCode").orNull?.toIntOrNull() ?: 1
+val appVersionName = providers.gradleProperty("erisVersionName").orNull?.takeIf { it.isNotBlank() } ?: detectedRuntimeVersion
+val appChannel = providers.gradleProperty("erisAppChannel").orNull?.takeIf { it.isNotBlank() } ?: "local"
+val appGitSha = providers.gradleProperty("erisGitSha").orNull?.takeIf { it.isNotBlank() } ?: "local"
+
+fun quoteBuildConfig(value: String): String =
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+val signingStorePath = providers.gradleProperty("erisSigningStoreFile")
+    .orElse(providers.environmentVariable("ERIS_ANDROID_KEYSTORE_FILE")).orNull
+val signingStoreFile = signingStorePath?.takeIf { it.isNotBlank() }?.let(::file)?.takeIf { it.isFile }
+
 // A plain task (not Copy/Sync) also runs its guard when the source is absent.
 fun stageNative(name: String, source: File, output: String, required: Boolean, hint: String) =
     tasks.register(name) {
@@ -47,11 +65,13 @@ android {
         applicationId = "dev.imaterial.cornelia.eris"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
         ndk.abiFilters += "arm64-v8a"
         buildConfigField("boolean", "INCLUDE_SENBEI", includeSenbei.toString())
-        buildConfigField("String", "ERIS_RUNTIME_VERSION", "\"0.1.0\"")
+        buildConfigField("String", "ERIS_RUNTIME_VERSION", quoteBuildConfig(detectedRuntimeVersion))
+        buildConfigField("String", "APP_CHANNEL", quoteBuildConfig(appChannel))
+        buildConfigField("String", "GIT_SHA", quoteBuildConfig(appGitSha))
     }
     buildFeatures {
         compose = true
@@ -77,10 +97,26 @@ android {
             "META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/versions/**/OSGI-INF/**"
         )
     }
+    if (signingStoreFile != null) {
+        signingConfigs {
+            create("release") {
+                storeFile = signingStoreFile
+                storePassword = providers.gradleProperty("erisSigningStorePassword")
+                    .orElse(providers.environmentVariable("ERIS_ANDROID_KEYSTORE_PASSWORD")).orNull
+                keyAlias = providers.gradleProperty("erisSigningKeyAlias")
+                    .orElse(providers.environmentVariable("ERIS_ANDROID_KEY_ALIAS")).orNull
+                keyPassword = providers.gradleProperty("erisSigningKeyPassword")
+                    .orElse(providers.environmentVariable("ERIS_ANDROID_KEY_PASSWORD")).orNull
+            }
+        }
+    }
     buildTypes.named("release") {
         isMinifyEnabled = true
         isShrinkResources = true
         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        if (signingStoreFile != null) {
+            signingConfig = signingConfigs.getByName("release")
+        }
     }
 }
 

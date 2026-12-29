@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ImaterialC/Eris/docs/specs/eris-release.schema.json",
+  "title": "Eris App & Runtime Release Manifest (v1)",
+  "description": "Zero-API-quota release descriptor published alongside Eris Android APKs, liberis.so, and patcher CLI.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "channel",
+    "tag",
+    "commit_sha",
+    "published_at",
+    "app",
+    "runtime"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "channel": {
+      "type": "string",
+      "enum": ["stable", "nightly"]
+    },
+    "tag": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "published_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "release_url": {
+      "type": "string",
+      "pattern": "^https://github\\.com/ImaterialC/Eris/releases/tag/[A-Za-z0-9._-]+$"
+    },
+    "notes": {
+      "type": "string"
+    },
+    "app": {
+      "type": "object",
+      "required": ["version_name", "version_code", "signer_sha256", "flavors"],
+      "properties": {
+        "version_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version_code": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "signer_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "flavors": {
+          "type": "object",
+          "required": ["senbei", "agpl_free"],
+          "properties": {
+            "senbei": {
+              "allOf": [
+                { "$ref": "#/$defs/asset" },
+                {
+                  "type": "object",
+                  "required": ["senbei_jni_sha256"],
+                  "properties": {
+                    "senbei_jni_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    }
+                  }
+                }
+              ]
+            },
+            "agpl_free": {
+              "$ref": "#/$defs/asset"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": true
+    },
+    "runtime": {
+      "type": "object",
+      "required": ["version", "commit_sha", "arm64_v8a"],
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "commit_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "arm64_v8a": {
+          "$ref": "#/$defs/asset"
+        }
+      },
+      "additionalProperties": true
+    },
+    "cli": {
+      "$ref": "#/$defs/asset"
+    }
+  },
+  "$defs": {
+    "asset": {
+      "type": "object",
+      "required": ["asset", "size_bytes", "sha256"],
+      "properties": {
+        "asset": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

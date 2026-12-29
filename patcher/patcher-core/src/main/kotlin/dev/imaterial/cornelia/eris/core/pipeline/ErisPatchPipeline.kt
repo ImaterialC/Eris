@@ -151,8 +151,11 @@ object ErisPatchPipeline {
                         injectedDexName = dexRes.dexFileName
                         forceStored += dexRes.dexFileName
                         log(
-                            if (dexRes.alreadyPresent) "Bridge DEX already present in ${dexRes.dexFileName}"
-                            else "Injected Eris bridge DEX as ${dexRes.dexFileName}"
+                            when {
+                                dexRes.refreshed -> "Refreshed Eris bridge DEX in ${dexRes.dexFileName}"
+                                dexRes.alreadyPresent -> "Bridge DEX already present in ${dexRes.dexFileName}"
+                                else -> "Injected Eris bridge DEX as ${dexRes.dexFileName}"
+                            }
                         )
 
                         removedStubs += removePackerStubs(splitWork, log)

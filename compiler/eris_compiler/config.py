@@ -91,6 +91,8 @@ class BuildOptions:
     version_override: Optional[str] = None
     cache_dir: Optional[Path] = None
     emit_unpacked: Optional[Path] = None
+    compiler_sha: Optional[str] = None
+    stamp_archives: bool = False
 
     @property
     def effective_story_fallback_mode(self) -> str:

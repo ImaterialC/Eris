@@ -1,15 +1,20 @@
-name: Patcher CI (Phase 3A Core, Senbei Bridge, CLI & 327 Gate)
+name: Patcher CI (Core, Senbei, Android App & Releases)
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
     paths:
       - "patcher/**"
       - "runtime/**"
+      - "scripts/ci/**"
+      - "docs/specs/eris-release.schema.json"
       - ".github/workflows/patcher-ci.yml"
   pull_request:
     paths:
       - "patcher/**"
+      - "scripts/ci/**"
+      - "docs/specs/eris-release.schema.json"
       - ".github/workflows/patcher-ci.yml"
   workflow_dispatch:
     inputs:
@@ -18,10 +23,16 @@ on:
         required: false
         type: boolean
         default: false
+      publish_channel:
+        description: "Optional GitHub Release publish channel (requires signing secrets)"
+        required: false
+        type: choice
+        options: ["none", "nightly"]
+        default: "none"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
 
 permissions:
   contents: read
@@ -59,6 +70,18 @@ jobs:
           name: eris-patcher-cli
           path: patcher/patcher-cli/build/libs/eris-patcher-cli.jar
           if-no-files-found: error
+
+  runtime-host-tests:
+    name: Runtime Host Core Tests (CTest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure, build & run eris_core CTest
+        run: |
+          cmake -S runtime -B build-host -DCMAKE_BUILD_TYPE=Debug -DERIS_BUILD_TESTS=ON
+          cmake --build build-host --parallel
+          ctest --test-dir build-host --output-on-failure
 
   three-way-pack-contract:
     name: 3-Way Pack Contract (Compiler -> PackInstaller -> C++ Runtime)
@@ -359,11 +382,19 @@ jobs:
           if-no-files-found: error
 
   android-app-apk:
-    name: Android debug and unsigned R8 release
+    name: Android Senbei APK (debug & R8 release)
     needs: [senbei-bridge-rust, build-runtime-arm64]
     runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      version_name: ${{ steps.meta.outputs.version_name }}
+      app_channel: ${{ steps.meta.outputs.app_channel }}
+      runtime_version: ${{ steps.meta.outputs.runtime_version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -384,39 +415,117 @@ jobs:
         with:
           name: senbei-bridge
           path: /tmp/eris-senbei
+      - name: Compute deterministic build metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          RUNTIME_VERSION="$(sed -nE 's/^project\(eris VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' runtime/CMakeLists.txt | head -n1)"
+          RUNTIME_VERSION="${RUNTIME_VERSION:-0.1.0}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            APP_CHANNEL="stable"
+            VERSION_CODE="$((COMMIT_COUNT * 10 + 1))"
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" || "${{ inputs.publish_channel }}" == "nightly" ]]; then
+            APP_CHANNEL="nightly"
+            VERSION_CODE="$((COMMIT_COUNT * 10))"
+            VERSION_NAME="${RUNTIME_VERSION}-nightly.${SHORT_SHA}"
+          else
+            APP_CHANNEL="local"
+            VERSION_CODE="$((COMMIT_COUNT * 10))"
+            VERSION_NAME="${RUNTIME_VERSION}-pr.${SHORT_SHA}"
+          fi
+          {
+            echo "version_code=$VERSION_CODE"
+            echo "version_name=$VERSION_NAME"
+            echo "app_channel=$APP_CHANNEL"
+            echo "runtime_version=$RUNTIME_VERSION"
+          } >> "$GITHUB_OUTPUT"
+          echo "Build metadata: channel=$APP_CHANNEL versionName=$VERSION_NAME versionCode=$VERSION_CODE"
+      - name: Decode release keystore when available
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ERIS_ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/eris-release.keystore"
+            chmod 600 "$RUNNER_TEMP/eris-release.keystore"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Enforce Priconne-only source
         run: |
           grep -Einr 'umamusume|tracen|hachimi|libsu|hachidroid|\bUPE\b' patcher/app/src && exit 1 || test "$?" = 1
-      - name: Assemble debug and unsigned release
+      - name: Assemble debug and R8 release
+        env:
+          ERIS_ANDROID_KEYSTORE_FILE: ${{ steps.signing.outputs.signed == 'true' && format('{0}/eris-release.keystore', runner.temp) || '' }}
+          ERIS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ERIS_ANDROID_KEYSTORE_PASSWORD }}
+          ERIS_ANDROID_KEY_ALIAS: ${{ secrets.ERIS_ANDROID_KEY_ALIAS }}
+          ERIS_ANDROID_KEY_PASSWORD: ${{ secrets.ERIS_ANDROID_KEY_PASSWORD }}
         run: |
           gradle -p patcher :app:assembleDebug :app:assembleRelease \
             -PerisIncludeSenbei=true \
+            -PerisVersionCode="${{ steps.meta.outputs.version_code }}" \
+            -PerisVersionName="${{ steps.meta.outputs.version_name }}" \
+            -PerisAppChannel="${{ steps.meta.outputs.app_channel }}" \
+            -PerisGitSha="${{ github.sha }}" \
             -PerisSenbeiJniPath=/tmp/eris-senbei/libsenbei_jni.so \
             -PerisRuntimeLibPath=/tmp/eris-runtime/liberis-arm64-v8a.so --stacktrace
-      - name: Verify alignment, ELF, bridge DEX and Senbei packaging
+      - name: Verify alignment, ELF, bridge DEX, Senbei packaging and signature
         run: |
-          for path in debug/app-debug.apk release/app-release-unsigned.apk; do
-            apk="patcher/app/build/outputs/apk/$path"
-            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk"
-            python3 patcher/app/verify_apk.py --senbei true "$apk"
-          done
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          DEBUG_APK="patcher/app/build/outputs/apk/debug/app-debug.apk"
+          "$BT/zipalign" -c -P 16 -v 4 "$DEBUG_APK"
+          python3 patcher/app/verify_apk.py --senbei true "$DEBUG_APK"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            REL_APK="patcher/app/build/outputs/apk/release/app-release.apk"
+            "$BT/zipalign" -c -P 16 -v 4 "$REL_APK"
+            python3 patcher/app/verify_apk.py --senbei true --verify-signature \
+              --apksigner "$BT/apksigner" \
+              --write-signer-sha patcher/app/build/outputs/apk/release/signer-sha256.txt \
+              "$REL_APK"
+          else
+            REL_APK="patcher/app/build/outputs/apk/release/app-release-unsigned.apk"
+            "$BT/zipalign" -c -P 16 -v 4 "$REL_APK"
+            python3 patcher/app/verify_apk.py --senbei true "$REL_APK"
+          fi
+      - name: Clean temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/eris-release.keystore"
       - uses: actions/upload-artifact@v4
         with:
           name: eris-android-app-debug
           path: patcher/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.signed == 'true'
+        with:
+          name: eris-android-app-release-signed
+          path: |
+            patcher/app/build/outputs/apk/release/app-release.apk
+            patcher/app/build/outputs/apk/release/signer-sha256.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.signed != 'true'
         with:
           name: eris-android-app-release-unsigned
           path: patcher/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
 
   android-app-agpl-free:
-    name: Android debug without Senbei
+    name: Android AGPL-free APK (debug, tests & R8 release)
     needs: [build-runtime-arm64]
     runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -433,20 +542,300 @@ jobs:
         with:
           name: liberis-arm64-v8a
           path: /tmp/eris-runtime
-      - name: Assemble and run app unit tests without JNI
+      - name: Compute deterministic build metadata
+        id: meta
         run: |
-          gradle -p patcher :app:assembleDebug :app:testDebugUnitTest \
+          set -euo pipefail
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          RUNTIME_VERSION="$(sed -nE 's/^project\(eris VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' runtime/CMakeLists.txt | head -n1)"
+          RUNTIME_VERSION="${RUNTIME_VERSION:-0.1.0}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            APP_CHANNEL="stable"
+            VERSION_CODE="$((COMMIT_COUNT * 10 + 1))"
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" || "${{ inputs.publish_channel }}" == "nightly" ]]; then
+            APP_CHANNEL="nightly"
+            VERSION_CODE="$((COMMIT_COUNT * 10))"
+            VERSION_NAME="${RUNTIME_VERSION}-nightly.${SHORT_SHA}"
+          else
+            APP_CHANNEL="local"
+            VERSION_CODE="$((COMMIT_COUNT * 10))"
+            VERSION_NAME="${RUNTIME_VERSION}-pr.${SHORT_SHA}"
+          fi
+          {
+            echo "version_code=$VERSION_CODE"
+            echo "version_name=$VERSION_NAME"
+            echo "app_channel=$APP_CHANNEL"
+          } >> "$GITHUB_OUTPUT"
+      - name: Decode release keystore when available
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ERIS_ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/eris-release.keystore"
+            chmod 600 "$RUNNER_TEMP/eris-release.keystore"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Assemble debug, release, and run app unit tests without JNI
+        env:
+          ERIS_ANDROID_KEYSTORE_FILE: ${{ steps.signing.outputs.signed == 'true' && format('{0}/eris-release.keystore', runner.temp) || '' }}
+          ERIS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ERIS_ANDROID_KEYSTORE_PASSWORD }}
+          ERIS_ANDROID_KEY_ALIAS: ${{ secrets.ERIS_ANDROID_KEY_ALIAS }}
+          ERIS_ANDROID_KEY_PASSWORD: ${{ secrets.ERIS_ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle -p patcher :app:assembleDebug :app:assembleRelease :app:testDebugUnitTest \
             -PerisIncludeSenbei=false \
+            -PerisVersionCode="${{ steps.meta.outputs.version_code }}" \
+            -PerisVersionName="${{ steps.meta.outputs.version_name }}" \
+            -PerisAppChannel="${{ steps.meta.outputs.app_channel }}" \
+            -PerisGitSha="${{ github.sha }}" \
             -PerisRuntimeLibPath=/tmp/eris-runtime/liberis-arm64-v8a.so --stacktrace
-      - name: Verify alignment, ELF, bridge DEX and Senbei absence
+      - name: Verify alignment, ELF, bridge DEX, Senbei absence and signature
         run: |
-          for path in debug/app-debug.apk; do
-            apk="patcher/app/build/outputs/apk/$path"
-            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk"
-            python3 patcher/app/verify_apk.py --senbei false "$apk"
-          done
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          DEBUG_APK="patcher/app/build/outputs/apk/debug/app-debug.apk"
+          "$BT/zipalign" -c -P 16 -v 4 "$DEBUG_APK"
+          python3 patcher/app/verify_apk.py --senbei false "$DEBUG_APK"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            REL_APK="patcher/app/build/outputs/apk/release/app-release.apk"
+            "$BT/zipalign" -c -P 16 -v 4 "$REL_APK"
+            python3 patcher/app/verify_apk.py --senbei false --verify-signature \
+              --apksigner "$BT/apksigner" \
+              --write-signer-sha patcher/app/build/outputs/apk/release/signer-sha256.txt \
+              "$REL_APK"
+          else
+            REL_APK="patcher/app/build/outputs/apk/release/app-release-unsigned.apk"
+            "$BT/zipalign" -c -P 16 -v 4 "$REL_APK"
+            python3 patcher/app/verify_apk.py --senbei false "$REL_APK"
+          fi
+      - name: Clean temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/eris-release.keystore"
       - uses: actions/upload-artifact@v4
         with:
           name: eris-android-app-agpl-free-debug
           path: patcher/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.signed == 'true'
+        with:
+          name: eris-android-app-agpl-free-release-signed
+          path: |
+            patcher/app/build/outputs/apk/release/app-release.apk
+            patcher/app/build/outputs/apk/release/signer-sha256.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.signed != 'true'
+        with:
+          name: eris-android-app-agpl-free-release-unsigned
+          path: patcher/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Signed GitHub Release (nightly or v* stable)
+    needs: [jvm-core-and-cli, three-way-pack-contract, runtime-host-tests, senbei-bridge-rust, build-runtime-arm64, android-app-apk, android-app-agpl-free]
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'workflow_dispatch' && inputs.publish_channel == 'nightly')
+    concurrency:
+      group: publish-eris-release-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'nightly' }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify signing prerequisites
+        id: prereq
+        run: |
+          set -euo pipefail
+          SIGNED="${{ needs.android-app-apk.outputs.signed == 'true' && needs.android-app-agpl-free.outputs.signed == 'true' }}"
+          if [ "$SIGNED" != "true" ]; then
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "::error::Cannot publish stable tag ${GITHUB_REF_NAME} without ERIS_ANDROID_KEYSTORE_* signing secrets."
+              exit 1
+            fi
+            echo "::warning::Skipping nightly GitHub Release publish: configure ERIS_ANDROID_KEYSTORE_B64, ERIS_ANDROID_KEYSTORE_PASSWORD, ERIS_ANDROID_KEY_ALIAS, and ERIS_ANDROID_KEY_PASSWORD in repository secrets."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.prereq.outputs.ready == 'true'
+        with:
+          name: eris-android-app-release-signed
+          path: /tmp/rel/senbei-apk
+
+      - uses: actions/download-artifact@v4
+        if: steps.prereq.outputs.ready == 'true'
+        with:
+          name: eris-android-app-agpl-free-release-signed
+          path: /tmp/rel/agpl-apk
+
+      - uses: actions/download-artifact@v4
+        if: steps.prereq.outputs.ready == 'true'
+        with:
+          name: liberis-arm64-v8a
+          path: /tmp/rel/runtime
+
+      - uses: actions/download-artifact@v4
+        if: steps.prereq.outputs.ready == 'true'
+        with:
+          name: senbei-bridge
+          path: /tmp/rel/senbei
+
+      - uses: actions/download-artifact@v4
+        if: steps.prereq.outputs.ready == 'true'
+        with:
+          name: eris-patcher-cli
+          path: /tmp/rel/cli
+
+      - name: Stage SHA/tag-stamped assets and build eris-release.json
+        if: steps.prereq.outputs.ready == 'true'
+        id: stage
+        run: |
+          set -euo pipefail
+          SIGNER_A="$(tr -d '[:space:]' < /tmp/rel/senbei-apk/signer-sha256.txt)"
+          SIGNER_B="$(tr -d '[:space:]' < /tmp/rel/agpl-apk/signer-sha256.txt)"
+          if [ "$SIGNER_A" != "$SIGNER_B" ]; then
+            echo "::error::Signer mismatch between Senbei ($SIGNER_A) and AGPL-free ($SIGNER_B) APKs."
+            exit 1
+          fi
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          CHANNEL="${{ needs.android-app-apk.outputs.app_channel }}"
+          if [ "$CHANNEL" = "stable" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            STAMP="${TAG}"
+          else
+            TAG="nightly"
+            STAMP="${SHORT_SHA}"
+          fi
+          mkdir -p /tmp/release-out
+          cp /tmp/rel/senbei-apk/app-release.apk "/tmp/release-out/eris-app-senbei-${STAMP}.apk"
+          cp /tmp/rel/agpl-apk/app-release.apk "/tmp/release-out/eris-app-agpl-free-${STAMP}.apk"
+          cp /tmp/rel/runtime/liberis-arm64-v8a.so "/tmp/release-out/liberis-arm64-v8a-${STAMP}.so"
+          cp /tmp/rel/cli/eris-patcher-cli.jar "/tmp/release-out/eris-patcher-cli-${STAMP}.jar"
+
+          NOTES="$(git log -n 5 --pretty=format:'- %h %s')"
+          python3 scripts/ci/build_release_manifest.py \
+            --channel "$CHANNEL" \
+            --tag "$TAG" \
+            --commit-sha "${{ github.sha }}" \
+            --version-name "${{ needs.android-app-apk.outputs.version_name }}" \
+            --version-code "${{ needs.android-app-apk.outputs.version_code }}" \
+            --runtime-version "${{ needs.android-app-apk.outputs.runtime_version }}" \
+            --signer-sha256 "$SIGNER_A" \
+            --senbei-apk "/tmp/release-out/eris-app-senbei-${STAMP}.apk" \
+            --senbei-jni /tmp/rel/senbei/libsenbei_jni.so \
+            --agpl-free-apk "/tmp/release-out/eris-app-agpl-free-${STAMP}.apk" \
+            --runtime-arm64 "/tmp/release-out/liberis-arm64-v8a-${STAMP}.so" \
+            --patcher-cli "/tmp/release-out/eris-patcher-cli-${STAMP}.jar" \
+            --notes "$NOTES" \
+            --schema docs/specs/eris-release.schema.json \
+            --out /tmp/release-out/eris-release.json
+
+          {
+            echo "channel=$CHANNEL"
+            echo "tag=$TAG"
+            echo "stamp=$STAMP"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check nightly monotonicity guard
+        if: steps.prereq.outputs.ready == 'true' && steps.stage.outputs.channel == 'nightly'
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view nightly --json assets > /tmp/existing-nightly.json 2>/dev/null; then
+            echo "NIGHTLY_EXISTS=true" >> "$GITHUB_ENV"
+            gh release download nightly --pattern eris-release.json --dir /tmp/existing-nightly-manifest || true
+          else
+            echo "NIGHTLY_EXISTS=false" >> "$GITHUB_ENV"
+          fi
+          python3 scripts/ci/prune_rolling_assets.py check-monotonic \
+            --kind release \
+            --incoming /tmp/release-out/eris-release.json \
+            --existing /tmp/existing-nightly-manifest/eris-release.json \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Publish rolling nightly prerelease
+        if: steps.prereq.outputs.ready == 'true' && steps.stage.outputs.channel == 'nightly' && steps.guard.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          STAMP="${{ steps.stage.outputs.stamp }}"
+          VER="${{ needs.android-app-apk.outputs.version_name }}"
+          CODE="${{ needs.android-app-apk.outputs.version_code }}"
+          NOTES="$(printf 'Automated `main` nightly build (`%s`, versionCode `%s`, commit `%s`).\n\n%s' "$VER" "$CODE" "${{ github.sha }}" "$(jq -r '.notes' /tmp/release-out/eris-release.json)")"
+
+          if [ "$NIGHTLY_EXISTS" != "true" ]; then
+            gh release create nightly \
+              --title "Eris Nightly ($VER)" \
+              --notes "$NOTES" \
+              --prerelease \
+              --latest=false \
+              --target "${{ github.sha }}" \
+              "/tmp/release-out/eris-app-senbei-${STAMP}.apk" \
+              "/tmp/release-out/eris-app-agpl-free-${STAMP}.apk" \
+              "/tmp/release-out/liberis-arm64-v8a-${STAMP}.so" \
+              "/tmp/release-out/eris-patcher-cli-${STAMP}.jar" \
+              /tmp/release-out/eris-release.json
+          else
+            # Phase 1: Upload SHA-stamped binaries before updating eris-release.json pointer.
+            gh release upload nightly \
+              "/tmp/release-out/eris-app-senbei-${STAMP}.apk" \
+              "/tmp/release-out/eris-app-agpl-free-${STAMP}.apk" \
+              "/tmp/release-out/liberis-arm64-v8a-${STAMP}.so" \
+              "/tmp/release-out/eris-patcher-cli-${STAMP}.jar" \
+              --clobber
+            # Phase 2: Flip eris-release.json atomically last.
+            gh release upload nightly /tmp/release-out/eris-release.json --clobber
+            gh release edit nightly --title "Eris Nightly ($VER)" --notes "$NOTES" --prerelease --latest=false
+            # Phase 3: Prune binaries older than 1 previous build.
+            gh release view nightly --json assets --jq '.assets' > /tmp/nightly-attached.json
+            STALE=$(python3 scripts/ci/prune_rolling_assets.py list-stale \
+              --kind release \
+              --manifest-name eris-release.json \
+              --current /tmp/release-out/eris-release.json \
+              --previous /tmp/existing-nightly-manifest/eris-release.json \
+              --attached-json /tmp/nightly-attached.json)
+            for asset in $STALE; do
+              echo "Pruning stale nightly asset: $asset"
+              gh release delete-asset nightly "$asset" --yes || true
+            done
+          fi
+
+      - name: Publish immutable stable v* release
+        if: steps.prereq.outputs.ready == 'true' && steps.stage.outputs.channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.stage.outputs.tag }}"
+          STAMP="${{ steps.stage.outputs.stamp }}"
+          VER="${{ needs.android-app-apk.outputs.version_name }}"
+          CODE="${{ needs.android-app-apk.outputs.version_code }}"
+          NOTES="$(printf 'Eris `%s` (versionCode `%s`, commit `%s`).\n\n%s' "$TAG" "$CODE" "${{ github.sha }}" "$(jq -r '.notes' /tmp/release-out/eris-release.json)")"
+          FLAGS="--latest=true"
+          if [[ "$TAG" == *-* ]]; then
+            FLAGS="--prerelease --latest=false"
+          fi
+          gh release create "$TAG" \
+            --title "Eris $TAG" \
+            --notes "$NOTES" \
+            $FLAGS \
+            "/tmp/release-out/eris-app-senbei-${STAMP}.apk" \
+            "/tmp/release-out/eris-app-agpl-free-${STAMP}.apk" \
+            "/tmp/release-out/liberis-arm64-v8a-${STAMP}.so" \
+            "/tmp/release-out/eris-patcher-cli-${STAMP}.jar" \
+            /tmp/release-out/eris-release.json

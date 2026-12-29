@@ -129,6 +129,16 @@
         "textures": { "$ref": "#/$defs/tier" }
       },
       "additionalProperties": false
+    },
+    "capabilities": {
+      "type": "object",
+      "properties": {
+        "android_story_bundles": { "type": "integer", "minimum": 0 },
+        "full_stories": { "type": "boolean" },
+        "truth_version": { "type": "string", "minLength": 1 },
+        "compiler_sha": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": true
     }
   },
   "$defs": {
