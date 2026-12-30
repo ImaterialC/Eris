@@ -10,7 +10,8 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
-    "UnityPy>=1.10.0",
+    # Pin below 1.26.0 to avoid upstream UnityPy 1.26.2 TypeTreeNode finalization SIGSEGV (K0lb3/UnityPy#412).
+    "UnityPy>=1.10.0,<1.26.0",
     "Pillow>=10.0.0",
 ]
 
