@@ -88,6 +88,8 @@ android {
     }
     sourceSets.named("main") {
         // Package the bridge as a Java resource. R8 cannot consume a JAR containing DEX.
+        // Compile the shared downloader without passing the DEX-bearing bridge JAR to R8.
+        java.srcDir(project(":game-bridge").file("src/main/java"))
         resources.srcDir(bridgeResources.get().asFile)
         assets.srcDir(layout.buildDirectory.dir("generated/erisRuntimeAssets").get().asFile)
         if (includeSenbei) jniLibs.srcDir(layout.buildDirectory.dir("generated/senbeiJniLibs").get().asFile)
