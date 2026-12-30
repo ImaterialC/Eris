@@ -133,10 +133,15 @@ void ResolveAll() {
                                                 {"curTextId", "_curTextId", "mTextId", "textId"});
     g_layout.customLabel_isInit = TrackField(g_layout.customUILabelClass, "CustomUILabel.isInit",
                                              {"isInit", "_isInit"});
-    g_layout.customLabel_trueTypeFont = TrackField(g_layout.customUILabelClass, "CustomUILabel.mTrueTypeFont",
-                                                   {"mTrueTypeFont", "defaultFont", "trueTypeFont"});
-    g_layout.customLabel_dynamicFont = TrackField(g_layout.customUILabelClass, "CustomUILabel.mDynamicFont",
-                                                  {"mDynamicFont", "dynamicFont", "mDefaultTrueTypeFont"});
+    auto fontField = [](std::initializer_list<const char*> names) {
+        for (auto name : names) {
+            auto field = TypedField(g_layout.customUILabelClass, name, "UnityEngine.Font");
+            if (field) return field;
+        }
+        return FieldOffset{};
+    };
+    g_layout.customLabel_trueTypeFont = fontField({"mTrueTypeFont", "defaultFont", "trueTypeFont"});
+    g_layout.customLabel_dynamicFont = fontField({"mDynamicFont", "dynamicFont", "mDefaultTrueTypeFont"});
 
     // Elements.PartsEquipmentDetail
     Il2CppClass* equipKlass = api::GetClass("Assembly-CSharp.dll", "Elements", "PartsEquipmentDetail");

@@ -6,6 +6,39 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RuntimeConfigStoreTest {
+    @Test fun textureAndTextResetsOnlyTouchTheirOwnSwitch() {
+        val raw = """{"modules":{"mod_ui_regex":{"extra":42}}}"""
+        val off = Store.mergeSwitch(raw, Store.REGEX, false)
+        val both = Store.mergeSwitch(off.toString(), Store.ALIAS, false)
+        val local = Store.merge(both.toString(), Store.REMOTE, JsonPrimitive(false))
+        val reset = Store.resetModule(local.toString(), Store.REGEX).updated
+        val modules = reset.getValue("modules").jsonObject
+        assertEquals(JsonPrimitive(true), modules.getValue(Store.REGEX).jsonObject["enabled"])
+        assertEquals(JsonPrimitive(42), modules.getValue(Store.REGEX).jsonObject["extra"])
+        assertEquals(JsonPrimitive(false), modules.getValue(Store.ALIAS).jsonObject["enabled"])
+        assertEquals(JsonPrimitive(false), reset[Store.REMOTE])
+        val online = Store.resetCategory(reset.toString(), listOf(Store.REMOTE)).updated
+        assertEquals(JsonPrimitive(true), online[Store.REMOTE])
+        assertEquals(modules, online["modules"])
+    }
+
+    @Test fun monsterEditsValidateAndResetIndependently() {
+        val raw = """{"modules":{"mod_monster_detail":{"shadow_bullet_symbol":"[tag]","extra":42}}}"""
+        assertTrue(Store.monsterEnabled(Store.parse(raw)))
+        assertEquals("►", Store.bullet(Store.parse(raw)))
+        for (bad in listOf("", " ", "a\n", "<b>", "[x]", "\u200B")) assertNull(Store.normalizeSymbol(bad))
+        val edited = Store.mergeMonster(raw, Store.BULLET, JsonPrimitive(" * "))
+        assertEquals("*", Store.bullet(edited))
+        val off = Store.mergeMonster(edited.toString(), "enabled", JsonPrimitive(false))
+        val reset = Store.resetModule(off.toString(), Store.MONSTER)
+        assertTrue(Store.monsterEnabled(reset.updated))
+        val latest = Store.merge(reset.updated.toString(), "enabled", JsonPrimitive(true))
+        val restored = reset.undo(latest.toString())
+        assertFalse(Store.monsterEnabled(restored))
+        assertTrue(Store.flag(restored, "enabled"))
+        assertEquals(off["modules"]!!.jsonObject[Store.MONSTER], restored["modules"]!!.jsonObject[Store.MONSTER])
+    }
+
     @Test fun storySwapDefaultsOnAndRespectsSavedOptOut() {
         val key = "enable_story_bundle_swap"
         assertTrue(Store.flag(Store.parse(null), key))

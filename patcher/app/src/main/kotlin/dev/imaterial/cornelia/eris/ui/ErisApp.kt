@@ -188,7 +188,7 @@ private fun StatusHeader(vm: ErisAppViewModel, links: SectionLinks) {
     val pack = if (!vm.hasStorage) "Unknown" else installed?.version ?: "Not installed"
     val textures = when (installed?.texturesEnabled) {
         true -> "Enabled"
-        false -> "Core only"
+        false -> if ((vm.health.pack?.counts?.texturesIndex ?: 0) > 0) "Indexed" else "Core only"
         null -> "Unknown"
     }
     val signature = when (vm.health.signature) {

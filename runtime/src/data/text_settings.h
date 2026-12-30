@@ -9,6 +9,7 @@ namespace eris::data {
 
 struct TextSetting {
     std::string font;
+    int32_t EffectiveSize(int32_t original) const;
 
     bool hasFontSize = false;
     int32_t fontSize = 0;

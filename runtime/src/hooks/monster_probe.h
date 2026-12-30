@@ -91,7 +91,8 @@ DbTable ClassifyDbCell(std::string_view table, int column);
 
 // QA only. No hooks or per-dialog state until the Android startup gates pass.
 // Empty traceFileContent enables wildcard capture for any opened boss/shadow.
-void InstallProbe(std::string_view traceFileContent = {});
+bool Installed();
+void InstallProbe(std::string_view traceFileContent = {}, bool diagnostics = true);
 void PanelTick();
 void ObserveReturn(std::string_view table, int id, int column,
                    const il2cpp::Il2CppString* value, Return outcome);

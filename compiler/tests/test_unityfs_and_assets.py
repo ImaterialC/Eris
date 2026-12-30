@@ -77,3 +77,28 @@ def test_build_bundles_prefers_full_lipsync_over_partial(tmp_path: Path) -> None
     assert (out_dir / "bundles" / "lipsyncothers_lipsync_love_1004.unity3d").read_bytes() == full_bytes
     assert len(res.deduplicated_bundles) == 1
     assert "lipsync_love_Partial" in res.deduplicated_bundles[0]["dropped"]
+
+
+def test_only_verified_android_fonts_get_runtime_digest(tmp_path: Path, monkeypatch) -> None:
+    import hashlib
+    from types import SimpleNamespace
+
+    import UnityPy
+
+    src = tmp_path / "en" / "Font"
+    src.mkdir(parents=True)
+    out = tmp_path / "out"
+    out.mkdir()
+    bundle = _make_unityfs("6000.0.62f1", 8)
+    (src / "font_base.unity3d").write_bytes(bundle)
+    asset = SimpleNamespace(target_platform=13)
+    font = SimpleNamespace(type=SimpleNamespace(name="Font"), read=lambda: SimpleNamespace(m_Name="Nunito"))
+    monkeypatch.setattr(UnityPy, "load", lambda _: SimpleNamespace(assets=[asset], objects=[font]))
+    result = build_fonts(src.parent, out, target_unity_major=6000)
+    assert result.included_fonts == ["font_base.unity3d"]
+    digest = out / "android_fonts.sha256"
+    assert digest.read_text().splitlines() == [hashlib.sha256(bundle).hexdigest()]
+    asset.target_platform = 19
+    result = build_fonts(src.parent, out, target_unity_major=6000)
+    assert not result.included_fonts and "19" in result.skipped_fonts[0]["reason"]
+    assert not digest.exists() and not (out / "fonts" / "font_base.unity3d").exists()

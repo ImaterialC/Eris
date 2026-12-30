@@ -3,6 +3,7 @@
 #include <string>
 
 namespace eris::hooks::bundle {
+std::string TextureScope(void* texture);
 enum class Source { Original, Replacement, Unknown };
 Source Classify(int32_t id, void* list);
 // Only the enclosing synchronous manager call may inherit an immediate load.

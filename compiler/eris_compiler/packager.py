@@ -15,7 +15,8 @@ from eris_compiler import master_deobfuscator as master
 from eris_compiler.builders.assets import build_bundles, build_fonts
 from eris_compiler.builders.master import build_master
 from eris_compiler.builders.stories import _collect_story_bundles, build_stories
-from eris_compiler.builders.textures import build_textures
+from eris_compiler.builders.textures import build_textures, build_texture_index
+from eris_compiler.builders.dynamic import build_dynamic
 from eris_compiler.builders.ui_and_const import build_ui_and_const
 from eris_compiler.config import BuildOptions, detect_git_commit, resolve_translation_root
 from eris_compiler.extractors import (
@@ -254,7 +255,13 @@ def build_pack(
         tex_quarantined: list[dict[str, Any]] = []
         tex_skipped: list[str] = []
         has_textures_tier = False
-        if not opts.skip_textures:
+        dynamic = build_dynamic(en_root, core_dir, corpus)
+        indexed = not opts.skip_textures and upstream_commit != "unknown" and not opts.effective_texture_test_mode
+        if indexed:
+            tex_counts = build_texture_index(en_root, core_dir, opts.profile, upstream_commit,
+                                             tex_stage_dir if opts.emit_textures_zip else None)
+            has_textures_tier = opts.emit_textures_zip and bool(tex_counts["textures_index"])
+        elif not opts.skip_textures:  # Legacy local fixtures and explicit test profiles.
             tex_stage_dir.mkdir(parents=True, exist_ok=True)
             tex_res = build_textures(
                 en_root,
@@ -289,9 +296,8 @@ def build_pack(
             "text_settings": ui_res.text_settings_count,
             "fonts": len(fonts_res.included_fonts),
             "bundles": len(bundles_res.staged_bundles),
-            "atlas_pngs": tex_counts["atlas_pngs"],
-            "atlas_jsons": tex_counts["atlas_jsons"],
-            "texture2d": tex_counts["texture2d"],
+            **tex_counts,
+            **dynamic,
         }
 
         android_story_bundles = sum(
@@ -306,6 +312,9 @@ def build_pack(
                     break
 
         capabilities: dict[str, Any] = {
+            "textures_index": indexed,
+            "ui_regex": bool(dynamic["ui_regex"]),
+            "unit_aliases": bool(dynamic["unit_aliases"]),
             "android_story_bundles": android_story_bundles,
             "full_stories": bool(opts.passthrough_story_bundles and android_story_bundles > 0),
         }

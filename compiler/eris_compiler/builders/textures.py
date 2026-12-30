@@ -290,3 +290,95 @@ def build_textures(
             })
 
     return res
+
+
+def raw_prefix(repo: str, commit: str) -> str:
+    slug = repo.removeprefix("https://github.com/").removesuffix(".git")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*", slug) or not re.fullmatch(
+        r"[0-9a-f]{40}", commit
+    ):
+        raise ValueError("Remote textures require a GitHub repository and pinned commit")
+    return f"{slug}/{commit}/"
+
+
+def build_texture_index(en: Path, core: Path, profile: PackProfile, commit: str,
+                        offline: Optional[Path] = None) -> dict[str, int]:
+    from PIL import Image
+
+    index: dict[str, Any] = {
+        "schema_version": 1, "upstream_repo": profile.upstream_repo, "upstream_commit": commit,
+        "raw_host": "raw.githubusercontent.com", "raw_prefix": raw_prefix(profile.upstream_repo, commit),
+        "atlases": {}, "textures": {}, "duplicates": {}, "alpha": {}, "alpha_prefixes": [],
+    }
+    cfg = en.parents[1] / "config/local.alphaswap.cfg"
+    if cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8-sig").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "NamePrefixes":
+                index["alpha_prefixes"] = [s.strip() for s in value.split(",") if s.strip()]
+    groups: dict[str, list[Path]] = {}
+    uv: dict[str, str] = {}
+    count = 0
+
+    def image_row(path: Path, duplicate: bool = False) -> dict[str, Any]:
+        nonlocal count
+        digest = _sha256_file(path)
+        rel = path.relative_to(en).as_posix()
+        row = dict(path=f"{profile.translation_subpath.strip('/')}/{rel}", sha256=digest,
+                   size_bytes=path.stat().st_size)
+        with Image.open(path) as im:
+            row.update(width=im.width, height=im.height)
+            if duplicate:
+                # Match a single bilinear GPU blit (pixel centres), top row first.
+                thumb = im.convert("RGBA").transform(
+                    (8, 8), Image.Transform.EXTENT, (0, 0, im.width, im.height), Image.Resampling.BILINEAR
+                )
+                hint = path.parent.relative_to(en / "Texture").as_posix().lower()
+                event = re.fullmatch(r"event/(\d+)(?: [^/]*)?", hint)
+                scope = f"event/{int(event[1])}" if event else hint
+                row.update(id=rel, sig8=thumb.tobytes().hex(), scope_hint=hint, bundle_scope=scope,
+                           xunity_hash=_strip_hash_suffix(path.stem)[1])
+        if offline:
+            target = offline / "textures/Cache" / f"{digest}.png"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists():
+                shutil.copyfile(path, target)
+        count += 1
+        return row
+
+    for folder in ("Other/atlases", "Other/Alpha", "Texture"):
+        for path in sorted((en / folder).rglob("*")):
+            if not path.is_file() or "foramd" in {p.lower() for p in path.relative_to(en).parts}:
+                continue
+            name, _ = _strip_hash_suffix(path.stem)
+            ext = path.suffix.lower()
+            if not name:
+                continue
+            if folder == "Other/atlases" and ext == ".json":
+                normalized = _normalize_atlas_json(json.loads(path.read_text(encoding="utf-8-sig")), name)
+                uv[name] = f"textures/Atlas/{name}.json"
+                dest = core / uv[name]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode())
+            elif ext in IMAGE_EXTENSIONS:
+                if folder == "Other/Alpha":
+                    if name in index["alpha"]:
+                        raise ValueError(f"Ambiguous AlphaSwap stem {name}")
+                    index["alpha"][name] = dict(stem=name, **image_row(path))
+                elif folder == "Other/atlases" or path.relative_to(en).parts[1].lower() == "atlas":
+                    if name not in index["atlases"]:
+                        index["atlases"][name] = image_row(path)
+                    else:
+                        groups.setdefault(name, []).append(path)
+                else:
+                    groups.setdefault(name, []).append(path)
+    for name, row in index["atlases"].items():
+        row["json_file"] = uv.get(name)
+    for name, paths in groups.items():
+        if len(paths) == 1:
+            index["textures"][name] = image_row(paths[0])
+        else:
+            index["duplicates"][name] = [image_row(p, True) for p in paths]
+    (core / "textures-index.json").write_bytes(json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode())
+    return dict(atlas_pngs=len(index["atlases"]), atlas_jsons=len(uv), texture2d=sum(map(len, groups.values())),
+                duplicate_textures=len(index["duplicates"]), alpha=len(index["alpha"]), textures_index=count)

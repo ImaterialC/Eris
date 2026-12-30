@@ -9,6 +9,7 @@
 #include "il2cpp/metadata_resolver.h"
 
 #include "modules/registry.h"
+#include "hooks/monster_probe.h"
 
 #include <atomic>
 #include <chrono>
@@ -426,7 +427,7 @@ void Ready() {
     if (!Apply(pages,cfg)) { Clear(); Reject("edit validation failed",id); }
 }
 
-modules::Registry registry;
+auto& registry = modules::Builtins();
 bool backlog = false;
 uintptr_t logDialog = 0;
 bool logSeenActive = false;
@@ -889,6 +890,7 @@ bool Install() {
         available.reveal = available.timer && reveal &&
             Bind(print,"OnCompleteTypewrite",Complete,complete);
     }
+    available.monster = monster::Installed();
     registry.Install(available,cfg);
     return true;
 }

@@ -67,6 +67,41 @@ internal fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLi
         }
         ResetFooter(Store.isModuleCustomized(config, Store.STORY), editable, vm::resetStoryModule)
     }
+    CollapsibleGradientCard("Texture downloads", initiallyExpanded = false) {
+        ConfigFlag(vm, editable, "Fetch missing textures in game", Store.REMOTE)
+        Text("Downloads use GitHub. Cached files remain available offline.")
+        ResetFooter(Store.isCategoryCustomized(config, setOf(Store.REMOTE)), editable, vm::resetRemote)
+        val indexed = (health.pack?.counts?.texturesIndex ?: 0) > 0
+        val sync = enabled && vm.hasStorage && indexed
+        if (!indexed) Text("Install a core pack with a texture index to sync files.")
+        Button(enabled = sync, onClick = { vm.syncTextures(false) }) { Text("Sync UI Atlases") }
+        OutlinedButton(enabled = sync, onClick = { vm.syncTextures(true) }) { Text("Download all textures offline") }
+    }
+    CollapsibleGradientCard("Dynamic text and unit search", initiallyExpanded = false) {
+        for ((id, label) in listOf(Store.REGEX to "Dynamic UI translations", Store.ALIAS to "English unit search")) {
+            Toggle(label, Store.moduleEnabled(config, id), editable) { vm.editSwitch(id, it) }
+            ResetFooter(Store.isModuleCustomized(config, id), editable) { vm.resetSwitch(id, label) }
+        }
+    }
+    CollapsibleGradientCard("Monster Details", initiallyExpanded = false) {
+        Toggle("Enable improved Monster Details", Store.monsterEnabled(config), editable) {
+            vm.editMonster("enabled", JsonPrimitive(it))
+        }
+        val saved = Store.bullet(config)
+        var symbol by remember(config, vm.mode) { mutableStateOf(saved) }
+        val normalized = Store.normalizeSymbol(symbol)
+        OutlinedTextField(
+            value = symbol, onValueChange = { symbol = it }, singleLine = true,
+            enabled = editable, isError = normalized == null,
+            label = { Text("Shadow bullet symbol") },
+            supportingText = { Text("Use 1–8 characters without spaces or markup. Default ►") }
+        )
+        OutlinedButton(
+            enabled = editable && normalized != null && normalized != saved,
+            onClick = { vm.editMonster(Store.BULLET, JsonPrimitive(symbol)) }
+        ) { Text("Save symbol") }
+        ResetFooter(Store.isModuleCustomized(config, Store.MONSTER), editable, vm::resetMonsterModule)
+    }
     CollapsibleGradientCard(Store.Category.GRAPHICS.title) {
         ConfigFlag(vm, editable, "Unlock FPS in menus and stories", "fps_unlock")
         val unlocked = Store.flag(config, "fps_unlock")

@@ -65,6 +65,8 @@ fun TranslationUpdateDialog(vm: ErisAppViewModel, pack: PackManifest, enabled: B
             if (textures != null) {
                 Toggle("Include textures · ${Formatter.formatFileSize(context, textures.sizeBytes)}",
                     include, enabled) { include = it }
+            } else if (pack.counts.texturesIndex > 0) {
+                Text("Textures are indexed. Sync them from Home or fetch them in game.")
             } else Text("This release does not include textures.",
                 color = if (expectFull) MaterialTheme.colorScheme.error else LocalContentColor.current)
             if (!include && vm.installed?.texturesEnabled == true) Text("This will remove previously managed textures.")

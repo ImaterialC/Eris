@@ -117,6 +117,11 @@
         "bundles": { "type": "integer", "minimum": 0 },
         "atlas_pngs": { "type": "integer", "minimum": 0 },
         "atlas_jsons": { "type": "integer", "minimum": 0 },
+        "duplicate_textures": { "type": "integer", "minimum": 0 },
+        "alpha": { "type": "integer", "minimum": 0 },
+        "ui_regex": { "type": "integer", "minimum": 0 },
+        "unit_aliases": { "type": "integer", "minimum": 0 },
+        "textures_index": { "type": "integer", "minimum": 0 },
         "texture2d": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
@@ -134,6 +139,9 @@
       "type": "object",
       "properties": {
         "android_story_bundles": { "type": "integer", "minimum": 0 },
+        "textures_index": { "type": "boolean" },
+        "ui_regex": { "type": "boolean" },
+        "unit_aliases": { "type": "boolean" },
         "full_stories": { "type": "boolean" },
         "truth_version": { "type": "string", "minLength": 1 },
         "compiler_sha": { "type": "string", "minLength": 1 }

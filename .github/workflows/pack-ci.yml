@@ -1,15 +1,8 @@
 name: Pack CI (Eris Compiler, Pack Spec & Pack Releases)
 
 on:
-  push:
-    paths:
-      - "compiler/**"
-      - "docs/specs/**"
-      - "runtime/src/data/**"
-      - "runtime/tests/test_translation_store.cpp"
-      - "scripts/ci/**"
-      - ".github/workflows/pack-ci.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "compiler/**"
       - "docs/specs/**"
@@ -18,7 +11,7 @@ on:
       - "scripts/ci/**"
       - ".github/workflows/pack-ci.yml"
   schedule:
-    - cron: "0 4 * * *"
+    - cron: "0 4 * * 1"
   workflow_dispatch:
     inputs:
       retl_ref:
@@ -35,7 +28,7 @@ on:
         type: boolean
         default: true
       skip_textures:
-        description: "Skip textures tier for fast core-only smoke build"
+        description: "Skip the texture index and UV metadata for a fast core-only smoke build"
         required: false
         type: boolean
         default: false
@@ -45,6 +38,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -53,8 +50,15 @@ env:
 
 jobs:
   compiler-unit-and-contract:
+    needs: check-pack-inputs
+    if: >-
+      ${{ !cancelled() && (
+        (github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+        (needs.check-pack-inputs.result == 'success' &&
+          (github.event_name == 'workflow_dispatch' || needs.check-pack-inputs.outputs.should_build == 'true'))) }}
     name: Compiler Tests & C++ Contract Parity
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -84,6 +88,7 @@ jobs:
     name: Resolve Pack Inputs & Smart-Skip Check
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
       truth_version: ${{ steps.resolve.outputs.truth_version }}
@@ -207,6 +212,7 @@ jobs:
     needs: [compiler-unit-and-contract, check-pack-inputs]
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && needs.check-pack-inputs.outputs.should_build == 'true')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -245,7 +251,7 @@ jobs:
 
       - name: Compile EN translation pack
         run: |
-          EXTRA_FLAGS=""
+          EXTRA_FLAGS="--full-textures"
           if [ "$SKIP_TEXTURES" = "true" ]; then
             EXTRA_FLAGS="--skip-textures"
           fi
@@ -294,6 +300,10 @@ jobs:
           caps = outer.get("capabilities") or {}
           if caps.get("truth_version") != os.environ["TRUTH_VERSION"] or caps.get("compiler_sha") != os.environ["COMPILER_SHA"]:
               raise SystemExit(f"Invalid capabilities metadata: {caps}")
+          if "textures" in outer["tiers"]:
+              raise SystemExit("Remote builds must not ship a textures ZIP")
+          if os.environ.get("SKIP_TEXTURES") != "true" and not caps.get("textures_index"):
+              raise SystemExit("Remote build missing pinned texture index")
           core_archive = outer["tiers"]["core"]["archive"]
           with zipfile.ZipFile(root / core_archive) as core:
               entries = json.loads(core.read("const_text.json"))
@@ -340,6 +350,7 @@ jobs:
       group: publish-pack-en-latest
       cancel-in-progress: false
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 

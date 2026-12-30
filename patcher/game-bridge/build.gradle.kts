@@ -65,7 +65,7 @@ val androidPlatformJar: File = resolvePlatformJar(androidSdkDir)
 val androidD8Jar: File = resolveD8Jar(androidSdkDir)
 
 val compileBridgeJava = tasks.register<JavaCompile>("compileBridgeJava") {
-    source(bridgeSrcDir)
+    source(bridgeSrcDir, file("src/main/java"))
     include("**/*.java")
     classpath = files(androidPlatformJar)
     destinationDirectory.set(bridgeClassesDir)

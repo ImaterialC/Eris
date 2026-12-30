@@ -9,6 +9,7 @@ namespace eris::modules {
 struct Capabilities {
     bool reveal = false;
     bool timer = false;
+    bool monster = false;
 };
 
 enum class Health { Uninstalled, Disabled, Invalid, Unavailable, Degraded, Ready };

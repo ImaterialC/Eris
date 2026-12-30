@@ -36,6 +36,10 @@ add_library(eris_core STATIC
     src/il2cpp/metadata_resolver.cpp
     src/unity/font_manager.cpp
     src/unity/texture_manager.cpp
+    src/unity/thumbnail.cpp
+    src/data/texture_index.cpp
+    src/modules/mod_ui_regex.cpp
+    src/modules/mod_unit_search_alias.cpp
     src/hooks/db_hook.cpp
     src/hooks/monster_probe.cpp
     src/hooks/ui_hook.cpp
@@ -44,6 +48,7 @@ add_library(eris_core STATIC
     src/hooks/bundle_hook.cpp
     src/hooks/graphics_hook.cpp
     src/modules/registry.cpp
+    src/modules/mod_monster_detail.cpp
     src/modules/mod_story_instant_auto.cpp
     src/core/logger.cpp
     src/core/config.cpp
@@ -250,6 +255,8 @@ if(ERIS_BUILD_TESTS)
     endfunction()
 
     eris_add_test(test_eh_frame tests/test_eh_frame.cpp)
+    eris_add_test(test_phase4c tests/test_phase4c.cpp)
+    eris_add_test(test_monster_detail tests/test_monster_detail.cpp)
     eris_add_test(test_story_modules tests/test_story_modules.cpp)
     eris_add_test(test_utf_and_text tests/test_utf_and_text.cpp)
     eris_add_test(test_config_and_manifest tests/test_config_and_manifest.cpp)

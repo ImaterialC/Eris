@@ -19,9 +19,9 @@
   "story_fallback_mode": "uncovered",
   "texture_collision_policy": "skip-ambiguous",
   "exclude_texture_dirs": ["ForAMD"],
-  "exclude_texture_substrings": ["bg_tex_01_chara3"],
+  "exclude_texture_substrings": [],
   "exclude_text_dirs": ["OLD_MasterDB"],
-  "texture_test_mode": true,
+  "texture_test_mode": false,
   "test_include_atlas_stems": ["AtlasTitle"],
   "test_include_texture_dirs": ["Banner"],
   "require_credits": true

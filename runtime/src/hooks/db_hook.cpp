@@ -270,8 +270,8 @@ Il2CppString* Hook_Query_GetText(Il2CppObject* self, int32_t idx, const void* me
         outcome = monster::Return::Miss;
         std::string translated;
         if (store.TranslateMasterDB(tableName, rowKey, idx, translated)) {
-            store.RecordTranslatedOutput(translated);
             if (Il2CppString* trStr = api::Utf8ToString(translated)) {
+                store.RecordTranslatedOutput(translated);
                 monster::ObserveReturn(tableName, col0, idx, trStr, monster::Return::Translated);
                 return trStr;
             }

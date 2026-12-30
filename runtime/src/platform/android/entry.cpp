@@ -9,6 +9,8 @@
 #include "hooks/monster_probe.h"
 #include "hooks/story_hook.h"
 #include "hooks/texture_hook.h"
+#include "unity/texture_manager.h"
+#include "core/utf.h"
 #include "hooks/ui_hook.h"
 #include "il2cpp/il2cpp_api.h"
 #include "il2cpp/metadata_resolver.h"
@@ -159,26 +161,27 @@ void InitializeRuntime(bool onUnityMain) {
 #if defined(__aarch64__)
     const std::string tracePath = eris::config::GetModDirectory() + "/monster_detail.trace";
     struct stat traceFile{};
-    if (eris::log::GetLevel() == eris::log::Level::Debug &&
-        stat(tracePath.c_str(), &traceFile) == 0 &&
-        S_ISREG(traceFile.st_mode)) {
+    const bool diagnostics = eris::log::GetLevel() == eris::log::Level::Debug &&
+        stat(tracePath.c_str(), &traceFile) == 0 && S_ISREG(traceFile.st_mode);
+    if (diagnostics || eris::config::Snapshot().monster.enabled) {
         if (IsMonsterProbeBuild()) {
             std::string traceText;
-            std::ifstream in(tracePath, std::ios::binary);
-            if (in.is_open()) {
+            if (diagnostics) {
+                std::ifstream in(tracePath, std::ios::binary);
                 char buf[4096];
                 in.read(buf, sizeof(buf));
                 traceText.assign(buf, static_cast<size_t>(in.gcount()));
             }
-            eris::hooks::monster::InstallProbe(traceText);
+            eris::hooks::monster::InstallProbe(traceText, diagnostics);
         } else {
-            eris::log::Warn("[Monster] JP 330 build ID not verified. Probe disabled.");
+            eris::log::Warn("[Monster] JP 330 build ID not verified. Monster Details disabled.");
         }
     }
 #endif
     eris::hooks::db::Install();
     eris::hooks::ui::Install();
     eris::hooks::story::Install();
+    if (onUnityMain) eris::hooks::texture::MarkMainThread();
     eris::hooks::texture::Install();
     eris::hooks::bundle::Install();
     eris::hooks::graphics::Install(onUnityMain);
@@ -338,6 +341,55 @@ bool ReadStaticStringField(JNIEnv* env, jclass cls, const char* fieldName, std::
     return !out.empty();
 }
 
+JavaVM* fetchVm = nullptr;
+jclass fetchClass = nullptr;
+jmethodID requestMethod = nullptr;
+
+void JNICALL AssetReady(JNIEnv* env, jclass, jstring sha) {
+    if (sha) eris::hooks::texture::Ready(JStringToStdString(env,sha));
+}
+
+bool RequestAsset(const std::string& prefix, const eris::data::ImageAsset& image) {
+    JNIEnv* env=nullptr;
+    if (!fetchVm || !fetchClass || !requestMethod) return false;
+    auto status=fetchVm->GetEnv(reinterpret_cast<void**>(&env),JNI_VERSION_1_6);
+    bool attach=status==JNI_EDETACHED;
+    if (attach && fetchVm->AttachCurrentThread(&env,nullptr)!=JNI_OK) return false;
+    if (!env) return false;
+    bool accepted=false;
+    if (env->PushLocalFrame(8)==0) {
+        auto string=[&](const std::string& s)->jstring {
+            if (env->ExceptionCheck()) return nullptr;
+            auto u=eris::utf::Utf8ToUtf16(s);
+            return env->NewString(reinterpret_cast<const jchar*>(u.data()),static_cast<jsize>(u.size()));
+        };
+        auto dir=string(eris::config::GetTranslationsDirectory());
+        auto repo=string(prefix), path=string(image.path), sha=string(image.sha);
+        if (dir && repo && path && sha)
+            accepted=env->CallStaticBooleanMethod(fetchClass,requestMethod,dir,repo,path,sha,image.size);
+        env->PopLocalFrame(nullptr);
+    }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); accepted=false; }
+    if (attach) fetchVm->DetachCurrentThread();
+    return accepted;
+}
+
+void BindAssets(JNIEnv* env, JavaVM* vm) {
+    auto cls=env->FindClass("dev/imaterial/cornelia/eris/bridge/ErisAssetFetcher");
+    JNINativeMethod ready{const_cast<char*>("nativeReady"),const_cast<char*>("(Ljava/lang/String;)V"),
+                          reinterpret_cast<void*>(&AssetReady)};
+    if (cls && env->RegisterNatives(cls,&ready,1)==0) {
+        requestMethod=env->GetStaticMethodID(cls,"request",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Z");
+        if (requestMethod) fetchClass=static_cast<jclass>(env->NewGlobalRef(cls));
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (cls) env->DeleteLocalRef(cls);
+    if (fetchClass) {
+        fetchVm=vm;
+        eris::unity::textures::SetFetcher(&RequestAsset);
+    } else eris::log::Warn("[Texture] Remote bridge unavailable, using local files");
+}
 }  // namespace
 
 // Native constructor: NEVER touches disk or opens eris.log (zero race with JNI_OnLoad).
@@ -359,6 +411,7 @@ jint JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
         return JNI_VERSION_1_6;
     }
 
+    BindAssets(env, vm);
     jclass bootstrapCls = env->FindClass(kBootstrapClassName);
     if (!bootstrapCls) {
         env->ExceptionClear();

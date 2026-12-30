@@ -93,7 +93,7 @@ private fun PackPills(pack: PackCapabilities) {
             0 -> "Lean Stories (JSON)"
             else -> "Full Stories (${"%,d".format(stories)})"
         },
-        if (pack.state.texturesEnabled) "Textures" else "No textures",
+        if (pack.state.texturesEnabled) "Textures" else if ((pack.counts?.texturesIndex ?: 0) > 0) "Indexed textures" else "No textures",
         counts?.let { "Fonts (${it.fonts})" } ?: "Fonts unknown",
         counts?.let { "ConstText (${"%,d".format(it.constText)})" } ?: "ConstText unknown"
     )

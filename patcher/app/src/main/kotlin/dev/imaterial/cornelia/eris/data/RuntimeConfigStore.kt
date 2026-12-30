@@ -4,6 +4,12 @@ import kotlinx.serialization.json.*
 
 /** Unedited values retain their original JSON types. */
 object RuntimeConfigStore {
+    const val REGEX = "mod_ui_regex"
+    const val ALIAS = "mod_unit_search_alias"
+    const val REMOTE = "enable_remote_textures"
+    const val MONSTER = "mod_monster_detail"
+    const val BULLET = "shadow_bullet_symbol"
+    const val DEFAULT_BULLET = "►"
     const val STORY = "mod_story_instant_auto"
     const val MIN = "auto_min_wait_ms"
     const val MAX = "auto_max_wait_ms"
@@ -30,13 +36,22 @@ object RuntimeConfigStore {
         put("enable_story_translation", true)
         put("enable_story_bundle_swap", true)
         put("enable_texture_replacement", true)
+        put(REMOTE, true)
         put("enable_custom_font", true)
         put("enable_text_settings", true)
         put("enable_bundle_redirection", true)
         put("dump_missing_strings", false)
         put("allow_legacy_font_bundles", false)
         put("log_level", "info")
-        putJsonObject("modules") { put(STORY, storyDefaults) }
+        putJsonObject("modules") {
+            put(STORY, storyDefaults)
+            putJsonObject(REGEX) { put("enabled", true) }
+            putJsonObject(ALIAS) { put("enabled", true) }
+            putJsonObject(MONSTER) {
+                put("enabled", true)
+                put(BULLET, DEFAULT_BULLET)
+            }
+        }
     }
 
     enum class Category(val title: String, vararg fields: String) {
@@ -148,7 +163,49 @@ object RuntimeConfigStore {
         require(modules == null || modules is JsonObject)
         val story = (modules as? JsonObject)?.get(STORY)
         require(story == null || story is JsonObject)
+        val monster = (modules as? JsonObject)?.get(MONSTER)
+        require(monster == null || monster is JsonObject)
+        for (id in listOf(REGEX, ALIAS)) {
+            val block = (modules as? JsonObject)?.get(id)
+            require(block == null || block is JsonObject)
+        }
         return root
+    }
+
+    fun moduleEnabled(root: JsonObject, id: String) =
+        (root.fields(id)["enabled"] ?: JsonPrimitive(true)) == JsonPrimitive(true)
+
+    fun mergeSwitch(text: String?, id: String, enabled: Boolean): JsonObject {
+        require(id == REGEX || id == ALIAS)
+        val root = parse(text)
+        return root.replaceFields(id, root.fields(id) + ("enabled" to JsonPrimitive(enabled)))
+    }
+
+    fun monsterEnabled(root: JsonObject) = (root.fields(MONSTER)["enabled"] ?: JsonPrimitive(true)) == JsonPrimitive(true)
+
+    fun normalizeSymbol(value: String): String? = value.trim(' ', '\u3000').takeIf { s ->
+        s.length in 1..8 && s.none {
+            it in "[]<>" || it.code <= 32 || it.code in 127..160 || it.code in 0x2000..0x200f ||
+                it.code in 0x2028..0x202f || it.code in 0x205f..0x206f ||
+                it.isSurrogate() || it in "\u3000\ufeff\ufffd"
+        }
+    }
+
+    fun bullet(root: JsonObject): String =
+        (root.fields(MONSTER)[BULLET] as? JsonPrimitive)?.takeIf { it.isString }
+            ?.let { normalizeSymbol(it.content) } ?: DEFAULT_BULLET
+
+    fun mergeMonster(text: String?, key: String, edit: JsonPrimitive): JsonObject {
+        val root = parse(text)
+        val next = when (key) {
+            BULLET -> {
+                require(edit.isString)
+                JsonPrimitive(requireNotNull(normalizeSymbol(edit.content)))
+            }
+            "enabled" -> edit.also { require(!it.isString && it.booleanOrNull != null) }
+            else -> error("Unknown Monster Details setting")
+        }
+        return root.replaceFields(MONSTER, root.fields(MONSTER) + (key to next))
     }
 
     private fun story(root: JsonObject) = root["modules"]?.jsonObject?.get(STORY)?.jsonObject
