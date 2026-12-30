@@ -5,9 +5,11 @@ import json
 import struct
 from pathlib import Path
 
+from eris_compiler.builders.stories import build_stories
 from eris_compiler.builders.textures import build_textures
 from eris_compiler.config import BuildOptions, PackProfile
 from eris_compiler.story_binary import decode_story_blocks, story_relative_path
+from eris_compiler.xunity_parser import parse_translation_corpus
 
 
 def _encode_arg(text: str) -> bytes:
@@ -27,23 +29,54 @@ def _encode_cmd(cmd_id: int, args: list[str]) -> bytes:
 
 def test_story_binary_decodes_to_trans_schema_and_rel_path() -> None:
     raw = b"".join([
-        _encode_cmd(0, ["Episode 1"]),
-        _encode_cmd(6, ["Pecorine", "Hello {playername}!"]),
-        _encode_cmd(6, ["Pecorine", "Ready to eat?"]),
-        _encode_cmd(11, ["Yes!"]),
+        _encode_cmd(0, ['Episode \\"1\\"']),
+        _encode_cmd(6, ["Pecorine", 'Hello {playername}! We fight as \\"characters.\\"']),
+        _encode_cmd(6, ["Pecorine", '\\\\ I AM A CYBORG. Ready to give \\"OK\\"?']),
+        _encode_cmd(11, ['Say \\"Yes!\\"']),
         _encode_cmd(10, []),
     ])
     tl = decode_story_blocks(raw, 1001001)
     assert tl is not None
     assert tl["story_id"] == 1001001
-    assert tl["title"] == "Episode 1"
+    assert tl["title"] == 'Episode "1"'
     assert len(tl["text_block_list"]) == 1
     blk = tl["text_block_list"][0]
     assert blk["name"] == "" and blk["text"] == ""
     assert blk["trans_name"] == "Pecorine"
-    assert blk["trans_text"] == "Hello {0}!\nReady to eat?"
-    assert blk["choice_data_list"] == ["Yes!"]
+    assert blk["trans_text"] == 'Hello {0}! We fight as "characters."\n\\\\ I AM A CYBORG. Ready to give "OK"?'
+    assert blk["choice_data_list"] == ['Say "Yes!"']
     assert story_relative_path("1001001") == "10/1001/storytimeline_1001001.json"
+
+
+def test_story_dict_rejects_introduced_placeholders_but_allows_dropped_playername(tmp_path: Path) -> None:
+    en_root = tmp_path / "en"
+    home_dir = en_root / "Text" / "Home Screen"
+    story_dir = en_root / "Text" / "Story"
+    home_dir.mkdir(parents=True)
+    story_dir.mkdir(parents=True)
+
+    (home_dir / "Nephi_HS.txt").write_text(
+        "騎士殿が相手であれば懐きましょうぞ=If it's to {playername}, she'll become attached.\n"
+        "おはよう、{playername}くん=Good morning, {playername}-kun\n",
+        encoding="utf-8",
+    )
+    (story_dir / "Sample.txt").write_text(
+        "{playername}くん、ありがとう=Knight-kun, thank you\n"
+        "時は遡る=Rewind time back to {playername}\n",
+        encoding="utf-8",
+    )
+
+    corpus = parse_translation_corpus(en_root)
+    out_dir = tmp_path / "out"
+    build_stories(en_root, None, corpus, corpus.build_regex_matcher(), [], "full", out_dir, story_sources={})
+    story_dict = json.loads((out_dir / "story.json").read_text(encoding="utf-8"))
+
+    # Introduced `{0}` absent from JP source must be excluded.
+    assert "騎士殿が相手であれば懐きましょうぞ" not in story_dict
+    assert "時は遡る" not in story_dict
+    # Balanced `{0}` -> `{0}` and dropped `{0}` -> "Knight-kun" are preserved.
+    assert story_dict["おはよう、{0}くん"] == "Good morning, {0}-kun"
+    assert story_dict["{0}くん、ありがとう"] == "Knight-kun, thank you"
 
 
 def test_textures_atlas_normalization_foramd_skip_and_collision_policy(tmp_path: Path) -> None:

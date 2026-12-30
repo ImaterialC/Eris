@@ -5,7 +5,11 @@ import struct
 from pathlib import Path
 from typing import Any, Optional
 
-from eris_compiler.guards import normalize_playername, normalize_story_newlines
+from eris_compiler.guards import (
+    normalize_playername,
+    normalize_story_newlines,
+    unescape_story_quotes,
+)
 
 
 def story_relative_path(story_id_str: str) -> str:
@@ -61,10 +65,10 @@ def decode_story_blocks(raw_bytes: bytes, story_id: int) -> Optional[dict[str, A
 
     def flush_page() -> None:
         nonlocal in_page, cur_speaker, cur_text, cur_choices
-        clean_name = normalize_playername(cur_speaker.strip())
-        clean_text = normalize_story_newlines(normalize_playername(cur_text))
+        clean_name = unescape_story_quotes(normalize_playername(cur_speaker.strip()))
+        clean_text = unescape_story_quotes(normalize_story_newlines(normalize_playername(cur_text)))
         clean_choices = [
-            normalize_story_newlines(normalize_playername(c)).strip()
+            unescape_story_quotes(normalize_story_newlines(normalize_playername(c))).strip()
             for c in cur_choices
             if c is not None
         ]
@@ -86,7 +90,7 @@ def decode_story_blocks(raw_bytes: bytes, story_id: int) -> Optional[dict[str, A
     for cmd_id, args in commands:
         if cmd_id in (0, 40) and args:  # TITLE / TITLE_TELOP
             if not title and args[0].strip():
-                title = normalize_story_newlines(normalize_playername(args[0].strip()))
+                title = unescape_story_quotes(normalize_story_newlines(normalize_playername(args[0].strip())))
         elif cmd_id == 6 and len(args) >= 2:  # PRINT
             speaker = args[0]
             text = args[1]
@@ -109,7 +113,7 @@ def decode_story_blocks(raw_bytes: bytes, story_id: int) -> Optional[dict[str, A
             if in_page:
                 cur_choices.append(args[0])
             elif blocks:
-                ch = normalize_story_newlines(normalize_playername(args[0])).strip()
+                ch = unescape_story_quotes(normalize_story_newlines(normalize_playername(args[0]))).strip()
                 blocks[-1].setdefault("choice_data_list", []).append(ch)
         elif cmd_id in (7, 10, 104):  # TAG / TOUCH / TOUCH_TO_START
             if in_page:

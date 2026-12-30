@@ -76,6 +76,30 @@ def validate_placeholder_parity(src_text: str, dst_text: str) -> bool:
     return src_cs == dst_cs and src_pf == dst_pf
 
 
+def has_introduced_placeholders(src_text: str, dst_text: str) -> bool:
+    """Return True if dst_text introduces any C# or printf placeholder absent from src_text."""
+    src_cs, src_pf = extract_placeholders(src_text)
+    dst_cs, dst_pf = extract_placeholders(dst_text)
+    if dst_cs - src_cs:
+        return True
+    if not dst_pf:
+        return False
+    src_counts: dict[str, int] = {}
+    for tok in src_pf:
+        src_counts[tok] = src_counts.get(tok, 0) + 1
+    dst_counts: dict[str, int] = {}
+    for tok in dst_pf:
+        dst_counts[tok] = dst_counts.get(tok, 0) + 1
+    return any(cnt > src_counts.get(tok, 0) for tok, cnt in dst_counts.items())
+
+
+def unescape_story_quotes(text: str) -> str:
+    """Unescape literal `\"` artifacts in story scripts without collapsing `\\`."""
+    if not text or '\\"' not in text:
+        return text
+    return text.replace('\\"', '"')
+
+
 def is_short_or_kana_row(src_text: str) -> bool:
     s = src_text.strip()
     return len(s) <= 1 or s in KANA_ROW_HEADERS

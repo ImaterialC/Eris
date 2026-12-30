@@ -126,6 +126,7 @@ struct LastConstTextEval {
     std::string origJp;
     int32_t textId = 0;
     bool wasTranslated = false;
+    bool isFormatted = false;
 };
 
 constexpr size_t kMaxTrackedLabels = 8192;
@@ -142,6 +143,11 @@ std::unordered_map<Il2CppObject*, TrackedLabelInfo> g_trackedLabels;
 thread_local LastConstTextEval t_lastConstText;
 struct FormatScope { int32_t id; bool translated; };
 thread_local FormatScope* t_format = nullptr;
+struct SetTextScope {
+    Il2CppObject* target = nullptr;
+    bool translated = false;
+};
+thread_local SetTextScope* t_setTextScope = nullptr;
 const MethodInfo* formatString = nullptr;
 thread_local bool t_inPartsEquipSetInfo = false;
 thread_local bool t_alertCalledInSetInfo = false;
@@ -481,11 +487,17 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
 
     const bool matchedLastConstText = (isFromSetText && inValue == t_lastConstText.returnedPtr);
     const bool provenByConstText = matchedLastConstText && t_lastConstText.wasTranslated;
-    const bool provenByHash = store.WasTranslatedOutput(currentStr);
+    const bool provenBySetText =
+        isFromSetText && t_setTextScope && t_setTextScope->target == self && t_setTextScope->translated;
+    if (provenBySetText) {
+        store.RecordTranslatedOutput(currentStr);
+    }
+    const bool provenByHash = provenBySetText || store.WasTranslatedOutput(currentStr);
 
     std::string hierarchyPath;
     int32_t constTextId = 0;
     bool hasCustomTextId = false;
+    bool hasLiveCustomTextId = false;
     bool isKnownLabelOutput = false;
 
     {
@@ -505,19 +517,25 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
             if (L.uiLabel_isRuby) info.origIsRuby = *L.uiLabel_isRuby.Ptr<bool>(self);
             if (L.uiLabel_isDot) info.origIsDot = *L.uiLabel_isDot.Ptr<bool>(self);
             info.hasCustomTextId = ReadCustomLabelTextId(self, info.constTextId);
+            hasLiveCustomTextId = info.hasCustomTextId;
             it = g_trackedLabels.emplace(self, std::move(info)).first;
         } else {
             int32_t cid = 0;
             if (ReadCustomLabelTextId(self, cid)) {
                 it->second.hasCustomTextId = true;
+                hasLiveCustomTextId = true;
                 if (cid != 0) it->second.constTextId = cid;
             }
         }
 
         TrackedLabelInfo& info = it->second;
         if (matchedLastConstText && t_lastConstText.textId != 0) {
-            info.constTextId = t_lastConstText.textId;
             info.hasCustomTextId = true;
+            // Never persist a ConstText.Format template ID onto the label; future
+            // updates would otherwise overwrite formatted values with raw `{0}` templates.
+            if (!t_lastConstText.isFormatted) {
+                info.constTextId = t_lastConstText.textId;
+            }
         }
         if (info.hierarchyPath.empty()) {
             info.hierarchyPath = ComputeHierarchyPath(self);
@@ -530,7 +548,7 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
     }
 
     // 1. Provenance-first styling check (CJK-safe: works for Hanzi, Hangul, Cyrillic, Thai, Latin).
-    if (provenByConstText || provenByHash || isKnownLabelOutput) {
+    if (provenByConstText || provenBySetText || provenByHash || isKnownLabelOutput) {
         std::lock_guard<std::mutex> lock(g_trackedMutex);
         auto it = g_trackedLabels.find(self);
         if (it != g_trackedLabels.end()) {
@@ -540,17 +558,27 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
         return nullptr;
     }
 
-    // 2. Translation lookup (ID-based ConstText works regardless of script; string lookup uses JP pre-filter).
+    // 2. Translation lookup (guard every UI sink against introducing unformatted placeholders).
     std::string targetText;
     bool shouldTranslate = false;
     const bool hasJp = utf::ContainsJapanese(currentStr);
+    auto acceptCandidate = [&](const std::string& candidate) -> bool {
+        return !candidate.empty() && !text::HasIntroducedPlaceholder(currentStr, candidate);
+    };
 
     if (cfg.enable_ui_translation) {
-        if (!hierarchyPath.empty() && store.TranslateUIPath(hierarchyPath, currentStr, targetText)) {
+        std::string cand;
+        if (!hierarchyPath.empty() && store.TranslateUIPath(hierarchyPath, currentStr, cand) &&
+            acceptCandidate(cand)) {
+            targetText = std::move(cand);
             shouldTranslate = true;
-        } else if (constTextId != 0 && store.TranslateConstText(constTextId, targetText)) {
+        } else if (hasJp && constTextId != 0 && store.TranslateConstText(constTextId, cand) &&
+                   acceptCandidate(cand)) {
+            targetText = std::move(cand);
             shouldTranslate = true;
-        } else if (hasJp && cfg.enable_story_translation && story::AllowUiFallback() && store.TranslateStoryFallback(currentStr, targetText)) {
+        } else if (hasJp && cfg.enable_story_translation && story::AllowUiFallback() &&
+                   store.TranslateStoryFallback(currentStr, cand) && acceptCandidate(cand)) {
+            targetText = std::move(cand);
             shouldTranslate = true;
         }
     }
@@ -588,6 +616,10 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
             ApplyTextSettingsToLabel(self, it->second, false);
             if (isFromSetText && !it->second.lastAppliedText.empty() && currentStr != it->second.lastAppliedText) {
                 it->second.lastAppliedText.clear();
+            }
+            if (isFromSetText && !hasLiveCustomTextId && it->second.constTextId != 0 &&
+                currentStr != it->second.lastAppliedText) {
+                it->second.constTextId = 0;
             }
         }
     }
@@ -690,6 +722,46 @@ void Hook_CustomUILabel_SetText(Il2CppObject* self, Il2CppString* str, void* arg
             return;
         }
     }
+
+    if (self && args && str && str->length > 0 && !IsStoryLabel(self)) {
+        auto& store = data::TranslationStore::Instance();
+        const std::string strUtf8 = api::StringToUtf8(str);
+        bool isTranslatedTemplate =
+            (str == t_lastConstText.returnedPtr && t_lastConstText.wasTranslated) ||
+            (!strUtf8.empty() && store.WasTranslatedOutput(strUtf8));
+
+        if (!isTranslatedTemplate && !strUtf8.empty() &&
+            config::Snapshot().enable_ui_translation && utf::ContainsJapanese(strUtf8)) {
+            std::string candidate;
+            const std::string path = ComputeHierarchyPath(self);
+            bool found = (!path.empty() && store.TranslateUIPath(path, strUtf8, candidate));
+            if (!found) {
+                int32_t cid = 0;
+                if (ReadCustomLabelTextId(self, cid) && cid != 0) {
+                    found = store.TranslateConstText(cid, candidate);
+                }
+            }
+            if (found && !candidate.empty() && candidate != strUtf8 &&
+                text::PlaceholderParityOk(strUtf8, candidate) &&
+                text::HasBalancedFormatBraces(candidate)) {
+                if (Il2CppString* trTemplate = api::Utf8ToString(candidate)) {
+                    store.RecordTranslatedOutput(candidate);
+                    str = trTemplate;
+                    isTranslatedTemplate = true;
+                }
+            }
+        }
+
+        SetTextScope scope{self, isTranslatedTemplate};
+        struct ScopeGuard {
+            SetTextScope* prev;
+            explicit ScopeGuard(SetTextScope* next) : prev(t_setTextScope) { t_setTextScope = next; }
+            ~ScopeGuard() { t_setTextScope = prev; }
+        } guard(&scope);
+        if (o_CustomUILabel_SetText) o_CustomUILabel_SetText(self, str, args, method);
+        return;
+    }
+
     if (o_CustomUILabel_SetText) o_CustomUILabel_SetText(self, str, args, method);
 }
 
@@ -703,7 +775,8 @@ void Hook_UIText_set_text(Il2CppObject* self, Il2CppString* value, const void* m
             std::string translated;
             if (cfg.enable_ui_translation &&
                 ((!path.empty() && store.TranslateUIPath(path, orig, translated)) ||
-                 (cfg.enable_story_translation && story::AllowUiFallback() && store.TranslateStoryFallback(orig, translated)))) {
+                 (cfg.enable_story_translation && story::AllowUiFallback() && store.TranslateStoryFallback(orig, translated))) &&
+                !text::HasIntroducedPlaceholder(orig, translated)) {
                 store.RecordTranslatedOutput(translated);
                 if (translated != orig) {
                     if (Il2CppString* trStr = api::Utf8ToString(translated)) {
@@ -734,7 +807,7 @@ Il2CppString* Hook_ConstText_Name(int32_t textId, const void* method) {
             if (Il2CppString* trStr = api::Utf8ToString(translated)) {
                 if (t_format && t_format->id == textId) t_format->translated = true;
                 store.RecordTranslatedOutput(translated);
-                t_lastConstText = {trStr, origUtf8, textId, true};
+                t_lastConstText = {trStr, origUtf8, textId, true, false};
                 return trStr;
             }
         }
@@ -744,7 +817,7 @@ Il2CppString* Hook_ConstText_Name(int32_t textId, const void* method) {
         store.QueueDumpConstText(textId, origUtf8);
     }
 
-    t_lastConstText = {origResult, origUtf8, textId, false};
+    t_lastConstText = {origResult, origUtf8, textId, false, false};
     return origResult;
 }
 
@@ -757,7 +830,8 @@ Il2CppString* Hook_ConstText_Format(int32_t textId, void* args, const void* meth
     t_format = parent;
     std::string translated;
     if (!scope.translated && args && result && formatString && api::il2cpp_runtime_invoke &&
-        config::Snapshot().enable_ui_translation && store.TranslateConstText(textId, translated)) {
+        config::Snapshot().enable_ui_translation && store.TranslateConstText(textId, translated) &&
+        text::HasBalancedFormatBraces(translated)) {
         if (auto pattern = api::Utf8ToString(translated)) {
             void* argv[] = {pattern, args};
             Il2CppObject* error = nullptr;
@@ -770,7 +844,7 @@ Il2CppString* Hook_ConstText_Format(int32_t textId, void* args, const void* meth
     }
     const bool success = result && scope.translated;
     if (success) store.RecordTranslatedOutput(api::StringToUtf8(result));
-    t_lastConstText = {result, "", success ? textId : 0, success};
+    t_lastConstText = {result, "", success ? textId : 0, success, true};
     return result;
 }
 

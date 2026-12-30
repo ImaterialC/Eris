@@ -281,6 +281,77 @@ bool Apply(const std::vector<Page>& pages, const config::RuntimeConfig& cfg) {
     return true;
 }
 
+bool HasUtf16EscapedQuote(Str s) {
+    if (!s || s->klass != stringClass || s->length < 2) return false;
+    for (int32_t i = 0; i + 1 < s->length; ++i) {
+        if (s->chars[i] == u'\\' && s->chars[i + 1] == u'"') return true;
+    }
+    return false;
+}
+
+bool SanitizeReplacementQuotes(void* array, int count) {
+    const auto& l = metadata::Layout();
+    std::vector<Edit> staged;
+    std::unordered_set<Str*> destinations;
+    auto data = static_cast<uint8_t*>(metadata::ArrayData(array));
+
+    for (int i = 0; i < count; ++i) {
+        void* cmd = data + size_t(i) * l.storyCmd_stride;
+        uint32_t number = 0;
+        std::memcpy(&number, l.storyCmd_number.Ptr<uint8_t>(cmd), l.storyCmd_numberWidth);
+        if (number != 0 && number != 1 && number != 6 && number != 11 && number != 40) continue;
+
+        auto args = *l.storyCmd_args.Ptr<void*>(cmd);
+        void* items = nullptr;
+        int32_t size = 0;
+        const int32_t minArgs = (number == 6) ? 2 : 1;
+        if (!metadata::ReadStoryListHeader(args, &items, &size) || size < minArgs || !items) continue;
+        auto* arr = static_cast<Il2CppArray*>(items);
+        if (!arr->klass || arr->bounds ||
+            api::il2cpp_class_get_element_class(arr->klass) != stringClass) {
+            return false;
+        }
+        auto strings = static_cast<Str*>(metadata::ArrayData(items));
+        const int32_t limit = (number == 6) ? 2 : 1;
+        for (int32_t argIdx = 0; argIdx < limit; ++argIdx) {
+            Str orig = strings[argIdx];
+            if (!HasUtf16EscapedQuote(orig)) continue;
+            const std::string beforeUtf8 = api::StringToUtf8(orig);
+            std::string cleaned = text::UnescapeLiteralQuotes(beforeUtf8);
+            if (cleaned == beforeUtf8) continue;
+
+            Str* ptr = strings + argIdx;
+            if (!destinations.insert(ptr).second || !current.Pin(items) || !current.Pin(orig)) {
+                return false;
+            }
+            Str after = api::Utf8ToString(cleaned);
+            if (!after || !current.Pin(after)) return false;
+            Slot slot{i, argIdx, items, ptr, orig, beforeUtf8, number == 11};
+            staged.push_back({std::move(slot), after, std::move(cleaned)});
+        }
+    }
+
+    if (staged.empty()) return true;
+
+    void* curItems = nullptr;
+    int32_t curCount = 0;
+    if (!metadata::ReadStoryListHeader(current.list, &curItems, &curCount) ||
+        current.items != curItems || current.count != curCount) {
+        return false;
+    }
+    for (const auto& e : staged) {
+        if (*e.slot.pointer != e.slot.before) return false;
+    }
+
+    auto& store = data::TranslationStore::Instance();
+    current.edits = std::move(staged);
+    for (const auto& e : current.edits) {
+        Generation::Store(e.slot.array, e.slot.pointer, e.after);
+        if (!e.output.empty()) store.RecordTranslatedOutput(e.output);
+    }
+    return true;
+}
+
 void Clear() {
     current.Clear();
     data::TranslationStore::Instance().ClearActiveStory();
@@ -329,6 +400,17 @@ void Ready() {
     current.count = count;
     auto source = bundle::Classify(id,list);
     if (source != bundle::Source::Original) {
+        if (source == bundle::Source::Replacement && cfg.enable_story_translation) {
+            if (!SanitizeReplacementQuotes(items, count)) {
+                Clear();
+                return Reject("replacement quote sanitize failed", id);
+            }
+            if (!current.edits.empty()) {
+                log::Info("[Story] session=%u id=%d list=%p selected script, sanitized %zu quote escapes",
+                          session, id, list, current.edits.size());
+                return;
+            }
+        }
         log::Info("[Story] session=%u id=%d list=%p %s, no writes",session,id,list,
                   source == bundle::Source::Replacement ? "selected script" : "uncertain source");
         return;

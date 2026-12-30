@@ -52,9 +52,28 @@ int main() {
     assert(text::StripOuterColorTag(inherited) == "Hello!");
     assert(text::InheritColorTag("[3C404E]元", "[FF0000]Already[-]").find("[FF0000]") == 0);
 
-    // 5. Literal escapes & {playername} -> {0}
+    // 5. Literal escapes (including `\"` -> `"` without collapsing `\\`) & {playername} -> {0}
     const std::string fixed = text::NormalizeStoryNewlines("Hello\\n{playername}!\\r\\n");
     assert(fixed == "Hello\n{0}!");
+    assert(text::FixLiteralEscapes("as \\\"characters.\\\" and \\\\ I AM A CYBORG.") ==
+           "as \"characters.\" and \\\\ I AM A CYBORG.");
+    assert(text::UnescapeLiteralQuotes("\\nWhen you see \\\"OK\\\" and \\\\ CYBORG") ==
+           "\\nWhen you see \"OK\" and \\\\ CYBORG");
+
+    // 5b. Format placeholder guards (UI `{0}` leak protection + C# brace balance)
+    assert(text::HasIntroducedPlaceholder("Stage 5", "Stage {0}"));
+    assert(text::HasIntroducedPlaceholder(u8"あと3日", "Remaining: {0}"));
+    assert(text::HasIntroducedPlaceholder("50", "%d pts"));
+    assert(!text::HasIntroducedPlaceholder(u8"残り{0}回", "Remaining: {0}"));
+    assert(!text::HasIntroducedPlaceholder(u8"{0}くん", "Knight-kun"));
+    assert(!text::HasIntroducedPlaceholder("100%", "100%"));
+    assert(!text::HasIntroducedPlaceholder("plain", "{{0}} escaped"));
+    assert(text::PlaceholderParityOk(u8"残り{0:F2}%", "Remaining {0:F2}%"));
+    assert(!text::PlaceholderParityOk(u8"残り{0:F2}%", "Remaining {0}%"));
+    assert(text::HasBalancedFormatBraces("Stage {0} ({1:F2}%) {{ok}}"));
+    assert(!text::HasBalancedFormatBraces("Bad {playername}"));
+    assert(!text::HasBalancedFormatBraces("Unclosed {0"));
+    assert(!text::HasBalancedFormatBraces("Stray } brace"));
 
     // 6. Continuation PRINT chunk splitting
     const auto chunks = text::SplitContinuationChunks("Line 1\nLine 2\nLine 3\nLine 4", 3);

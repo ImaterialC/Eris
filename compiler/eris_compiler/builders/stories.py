@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from eris_compiler.guards import (
+    has_introduced_placeholders,
     has_unexpanded_backreferences,
     normalize_newlines,
     normalize_playername,
     normalize_story_newlines,
+    unescape_story_quotes,
     validate_placeholder_parity,
 )
 from eris_compiler.story_binary import extract_story_from_unity3d, story_relative_path
@@ -89,8 +91,8 @@ def _align_with_dumped_jp(
     for d_blk, e_blk in zip(d_blocks, e_blocks):
         if not isinstance(d_blk, dict) or not isinstance(e_blk, dict):
             continue
-        jp_name = normalize_playername(str(d_blk.get("name", "")))
-        jp_text = normalize_story_newlines(normalize_playername(str(d_blk.get("text", ""))))
+        jp_name = unescape_story_quotes(normalize_playername(str(d_blk.get("name", ""))))
+        jp_text = unescape_story_quotes(normalize_story_newlines(normalize_playername(str(d_blk.get("text", "")))))
         if jp_name:
             e_blk["name"] = jp_name
         if jp_text:
@@ -124,8 +126,8 @@ def _match_dumped_timeline(
     for blk in blocks_in:
         if not isinstance(blk, dict):
             return None
-        jp_name = normalize_playername(str(blk.get("name", "")))
-        jp_text = normalize_story_newlines(normalize_playername(str(blk.get("text", ""))))
+        jp_name = unescape_story_quotes(normalize_playername(str(blk.get("name", ""))))
+        jp_text = unescape_story_quotes(normalize_story_newlines(normalize_playername(str(blk.get("text", "")))))
         jp_choices = blk.get("choice_data_list") if isinstance(blk.get("choice_data_list"), list) else []
 
         tr_text = (
@@ -151,7 +153,7 @@ def _match_dumped_timeline(
 
         choices_out: list[str] = []
         for ch in jp_choices:
-            jp_ch = normalize_story_newlines(normalize_playername(str(ch)))
+            jp_ch = unescape_story_quotes(normalize_story_newlines(normalize_playername(str(ch))))
             tr_ch = (
                 corpus.lookup(jp_ch, primary_map=corpus.story_event_map, regex_matcher=regex_matcher)
                 if jp_ch
@@ -284,12 +286,24 @@ def build_stories(
     # Lean single-key story.json fallback dictionary (zero 4x variant duplication).
     story_dict: dict[str, str] = {}
     for k, v in corpus.home_guild_map.items():
-        if k and v and v.strip() and not has_unexpanded_backreferences(v):
+        if (
+            k
+            and v
+            and v.strip()
+            and not has_unexpanded_backreferences(v)
+            and not has_introduced_placeholders(k, v)
+        ):
             story_dict[k] = v
 
     if story_fallback_mode in ("uncovered", "full"):
         for k, v in corpus.story_event_map.items():
-            if not k or not v or not v.strip() or has_unexpanded_backreferences(v):
+            if (
+                not k
+                or not v
+                or not v.strip()
+                or has_unexpanded_backreferences(v)
+                or has_introduced_placeholders(k, v)
+            ):
                 continue
             if story_fallback_mode == "uncovered":
                 if normalize_story_newlines(k) in covered_jp or normalize_newlines(k) in covered_jp:
