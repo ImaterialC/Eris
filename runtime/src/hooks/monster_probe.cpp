@@ -7,8 +7,11 @@
 
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <climits>
 #include <cstring>
+#include <mutex>
 
 namespace eris::hooks::monster {
 namespace {
@@ -27,19 +30,66 @@ void (*setText)(Object*, String*, Method);
 
 std::atomic<bool> enabled{false};
 std::atomic<unsigned> dbEvents{0};
+ProbeFilter g_filter;
+std::mutex g_dbMutex;
+DbRingBuffer g_dbRing;
+
 FieldOffset detailText, sizes, panel, clip, useFloat, floatX, floatY;
 Method hasCharacter;
 Il2CppClass* strings;
 
-constexpr int kBoss = 301803, kYui = 600201;
-constexpr unsigned kDbLimit = 32, kOpenLimit = 72;
+constexpr unsigned kDbLimit = 64, kOpenLimit = 72;
 
-// Same FNV-1a over UTF-16 code units at both observation points. Never log text.
-struct Sample {
-    uint32_t hash = 2166136261u;
-    int length = -1, breaks = 0;
-    const char* prefix = "other";
-};
+bool ContainsId(const std::array<int32_t, ProbeFilter::kMaxIds>& arr, size_t count, int32_t id) {
+    for (size_t i = 0; i < count; ++i) {
+        if (arr[i] == id) return true;
+    }
+    return false;
+}
+
+void AppendId(std::array<int32_t, ProbeFilter::kMaxIds>& arr, size_t& count,
+              int32_t id, bool& truncated) {
+    if (id <= 0 || ContainsId(arr, count, id)) return;
+    if (count < arr.size()) {
+        arr[count++] = id;
+    } else {
+        truncated = true;
+    }
+}
+
+bool ParsePositiveInt32(std::string_view sv, int32_t& out) {
+    if (sv.empty()) return false;
+    int64_t val = 0;
+    for (char c : sv) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + (c - '0');
+        if (val > INT32_MAX) return false;
+    }
+    if (val <= 0) return false;
+    out = static_cast<int32_t>(val);
+    return true;
+}
+
+bool StartsWithInsensitive(std::string_view sv, std::string_view prefix) {
+    if (sv.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(sv[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const char* ReturnStatusName(Return outcome) {
+    switch (outcome) {
+        case Return::Translated: return "translated";
+        case Return::Miss: return "original-miss";
+        case Return::AllocationFailed: return "original-allocation-failed";
+        case Return::Disabled: break;
+    }
+    return "original-disabled";
+}
 
 Sample Describe(const String* s) {
     Sample out;
@@ -112,7 +162,7 @@ struct Capture {
 };
 
 thread_local bool uiThread = false;
-thread_local int bossOpens = 0, yuiOpens = 0;
+thread_local OpenBudget budget;
 thread_local Capture trace;
 thread_local unsigned building = 0, shadowDepth = 0;
 
@@ -136,7 +186,7 @@ const T* Items(Object* list, int& count) {
 }
 
 Object* Detail(void* self, Object* unit, Object* enemy, Method method) {
-    if (!uiThread || trace.inInit || trace.sampling || (bossOpens >= 2 && yuiOpens >= 2))
+    if (!uiThread || trace.inInit || trace.sampling || budget.Exhausted())
         return detail(self, unit, enemy, method);
     Scope scope(building);
     if (building != 1) {
@@ -210,12 +260,22 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
     if (!uiThread || trace.inInit || trace.sampling || building)
         return initialize(self, list, enemy, unit, tags, method);
 
-    int& opens = unit == kYui ? yuiOpens : bossOpens;
-    if ((unit != kBoss && unit != kYui) || opens >= 2) {
+    if (!g_filter.AllowsDialog(unit, enemy)) {
         trace.clear();
         return initialize(self, list, enemy, unit, tags, method);
     }
-    int open = ++opens;
+
+    int open = 0;
+    bool newlyTruncated = false;
+    if (!budget.TryAcquire(unit, open, newlyTruncated)) {
+        if (newlyTruncated) {
+            log::Debug("[Monster] budget truncated=1 unit=%d tracked=%zu total=%d",
+                       unit, budget.entryCount, budget.totalOpens);
+        }
+        trace.clear();
+        return initialize(self, list, enemy, unit, tags, method);
+    }
+
     bool linked = Clock::now() < trace.expires && trace.list.matches(list);
     int count = -1;
     auto rows = linked ? Items<String*>(list, count) : nullptr;
@@ -231,14 +291,40 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
     trace.open = open;
     log::Debug("[Monster] unit=%d open=%d enemy=%d listMatch=1 shadowArg=%d blocks=%d rows=%d truncated=%d",
                unit, open, enemy, trace.shadowUnit, trace.blockCount, count, trace.truncated);
+
+    std::array<uint32_t, 32> blockHashes{};
+    size_t blockHashCount = 0;
     for (int i = 0; i < trace.blockCount; ++i) {
         auto& b = trace.blocks[i];
+        if (b.input.length > 0 && blockHashCount < blockHashes.size()) {
+            blockHashes[blockHashCount++] = b.input.hash;
+        }
         int first = FindBlock(b, rows, count);
         if (trace.emit())
             log::Debug("[Monster] unit=%d open=%d block=%d shadow=%d indent=%d len=%d lf=%d prefix=%s hash=%08x lines=%d first=%d",
                        unit, open, i, b.shadow, b.indent, b.input.length, b.input.breaks, b.input.prefix,
                        b.input.hash, b.rows, first);
     }
+
+    // Flush correlated DB returns observed prior to or during dialog construction.
+    std::array<DbRecord, 16> matchedDb{};
+    size_t matchedDbCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        matchedDbCount = g_dbRing.CollectMatches(
+            unit, enemy, trace.shadowUnit, blockHashes.data(), blockHashCount,
+            matchedDb.data(), matchedDb.size());
+    }
+    for (size_t i = 0; i < matchedDbCount; ++i) {
+        const auto& rec = matchedDb[i];
+        if (trace.emit()) {
+            log::Debug("[Monster] unit=%d open=%d db table=%s id=%d col=%d return=%s len=%d lf=%d hash=%08x",
+                       unit, open, TableName(rec.table), rec.id, rec.column,
+                       ReturnStatusName(rec.outcome), rec.sample.length,
+                       rec.sample.breaks, rec.sample.hash);
+        }
+    }
+
     // Reuse the bounded handle array for the final list, including separators.
     for (int i = count; i < trace.lineCount; ++i) trace.lines[i].reset();
     trace.lineCount = count;
@@ -343,7 +429,193 @@ Binding Candidate(Il2CppClass* owner, const char* name, const char* ret,
     return {name, api::GetMethodPointer(method), reinterpret_cast<void*>(detour),
             reinterpret_cast<void**>(&original)};
 }
+
 }  // namespace
+
+const char* TableName(DbTable table) {
+    switch (table) {
+        case DbTable::UnitEnemyComment: return "unit_enemy_data";
+        case DbTable::EnemyCommentOverride: return "enemy_comment_override";
+        case DbTable::SkillDescription: return "skill_data";
+        case DbTable::Unknown: break;
+    }
+    return "unknown";
+}
+
+DbTable ClassifyDbCell(std::string_view table, int column) {
+    if (column == 12 && table == "unit_enemy_data") return DbTable::UnitEnemyComment;
+    if (column == 1 && table == "enemy_comment_override") return DbTable::EnemyCommentOverride;
+    if (column == 46 && table == "skill_data") return DbTable::SkillDescription;
+    return DbTable::Unknown;
+}
+
+ProbeFilter ProbeFilter::Parse(std::string_view text) {
+    ProbeFilter out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string_view::npos) eol = text.size();
+        std::string_view line = text.substr(pos, eol - pos);
+        pos = (eol < text.size()) ? eol + 1 : text.size();
+
+        if (size_t hash = line.find('#'); hash != std::string_view::npos) {
+            line = line.substr(0, hash);
+        }
+
+        size_t i = 0;
+        while (i < line.size()) {
+            while (i < line.size() && (std::isspace(static_cast<unsigned char>(line[i])) ||
+                                       line[i] == ',' || line[i] == ';')) {
+                ++i;
+            }
+            size_t start = i;
+            while (i < line.size() && !std::isspace(static_cast<unsigned char>(line[i])) &&
+                   line[i] != ',' && line[i] != ';') {
+                ++i;
+            }
+            if (i <= start) continue;
+
+            std::string_view tok = line.substr(start, i - start);
+            int32_t id = 0;
+            if (StartsWithInsensitive(tok, "unit=")) {
+                if (ParsePositiveInt32(tok.substr(5), id)) {
+                    AppendId(out.units, out.unitCount, id, out.truncated);
+                }
+            } else if (StartsWithInsensitive(tok, "enemy=")) {
+                if (ParsePositiveInt32(tok.substr(6), id)) {
+                    AppendId(out.enemies, out.enemyCount, id, out.truncated);
+                }
+            } else if (StartsWithInsensitive(tok, "skill=")) {
+                if (ParsePositiveInt32(tok.substr(6), id)) {
+                    AppendId(out.skills, out.skillCount, id, out.truncated);
+                }
+            } else if (ParsePositiveInt32(tok, id)) {
+                AppendId(out.units, out.unitCount, id, out.truncated);
+            }
+        }
+    }
+    out.wildcard = (out.unitCount == 0 && out.enemyCount == 0 && out.skillCount == 0);
+    return out;
+}
+
+bool ProbeFilter::AllowsDialog(int32_t unitId, int32_t enemyId) const {
+    if (wildcard) return true;
+    if (unitCount == 0 && enemyCount == 0) return true;
+    if (unitCount > 0 && ContainsId(units, unitCount, unitId)) return true;
+    if (enemyCount > 0 && ContainsId(enemies, enemyCount, enemyId)) return true;
+    return false;
+}
+
+bool ProbeFilter::AllowsDb(DbTable table, int32_t id) const {
+    if (wildcard) return true;
+    switch (table) {
+        case DbTable::UnitEnemyComment:
+            return unitCount > 0 && ContainsId(units, unitCount, id);
+        case DbTable::EnemyCommentOverride:
+            return enemyCount > 0 && ContainsId(enemies, enemyCount, id);
+        case DbTable::SkillDescription:
+            return skillCount > 0 && ContainsId(skills, skillCount, id);
+        case DbTable::Unknown:
+            return false;
+    }
+    return false;
+}
+
+bool OpenBudget::TryAcquire(int32_t unitId, int& outOpen, bool& outNewlyTruncated) {
+    outOpen = 0;
+    outNewlyTruncated = false;
+    if (unitId <= 0) return false;
+    if (totalOpens >= kMaxTotalOpens) {
+        if (!budgetTruncated) {
+            budgetTruncated = true;
+            outNewlyTruncated = true;
+        }
+        return false;
+    }
+    for (size_t i = 0; i < entryCount; ++i) {
+        if (entries[i].unitId == unitId) {
+            if (entries[i].opens >= kMaxOpensPerUnit) return false;
+            outOpen = ++entries[i].opens;
+            ++totalOpens;
+            return true;
+        }
+    }
+    if (entryCount >= entries.size()) {
+        if (!budgetTruncated) {
+            budgetTruncated = true;
+            outNewlyTruncated = true;
+        }
+        return false;
+    }
+    entries[entryCount++] = {unitId, 1};
+    ++totalOpens;
+    outOpen = 1;
+    return true;
+}
+
+void DbRingBuffer::Clear() {
+    writePos = 0;
+    count = 0;
+    nextSeq = 0;
+}
+
+void DbRingBuffer::Push(DbTable table, int32_t id, int32_t column, Return outcome, const Sample& sample) {
+    if (table == DbTable::Unknown || id <= 0) return;
+    slots[writePos] = DbRecord{table, id, column, outcome, sample, ++nextSeq};
+    writePos = (writePos + 1) % kCapacity;
+    if (count < kCapacity) ++count;
+}
+
+size_t DbRingBuffer::CollectMatches(int32_t unitId, int32_t enemyId, int32_t shadowUnitId,
+                                    const uint32_t* blockHashes, size_t blockHashCount,
+                                    DbRecord* out, size_t maxOut) const {
+    if (!out || maxOut == 0 || count == 0) return 0;
+
+    auto hashMatched = [&](const Sample& s) {
+        if (s.length <= 0 || !blockHashes) return false;
+        for (size_t i = 0; i < blockHashCount; ++i) {
+            if (blockHashes[i] == s.hash) return true;
+        }
+        return false;
+    };
+
+    auto recordRelevant = [&](const DbRecord& rec) {
+        switch (rec.table) {
+            case DbTable::UnitEnemyComment:
+                return rec.id == unitId || (shadowUnitId > 0 && rec.id == shadowUnitId);
+            case DbTable::EnemyCommentOverride:
+                return enemyId > 0 && rec.id == enemyId;
+            case DbTable::SkillDescription: {
+                if (hashMatched(rec.sample)) return true;
+                if (unitId > 0 && rec.id / 10 == unitId) return true;
+                if (shadowUnitId >= 100000 && rec.id / 1000 == shadowUnitId / 100) return true;
+                return false;
+            }
+            case DbTable::Unknown:
+                return false;
+        }
+        return false;
+    };
+
+    size_t matched = 0;
+    // Walk newest-to-oldest so deduplication keeps the latest observation per (table, id, column).
+    for (size_t age = 0; age < count && matched < maxOut; ++age) {
+        const size_t idx = (writePos + kCapacity - 1 - age) % kCapacity;
+        const auto& rec = slots[idx];
+        if (!recordRelevant(rec)) continue;
+        bool duplicate = false;
+        for (size_t j = 0; j < matched; ++j) {
+            if (out[j].table == rec.table && out[j].id == rec.id && out[j].column == rec.column) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            out[matched++] = rec;
+        }
+    }
+    return matched;
+}
 
 void PanelTick() {
     if (!enabled.load(std::memory_order_acquire)) return;
@@ -354,27 +626,30 @@ void PanelTick() {
 
 void ObserveReturn(std::string_view table, int id, int column, const String* value, Return outcome) {
     if (!enabled.load(std::memory_order_acquire)) return;
-    bool comment = column == 12 && (id == kBoss || id == kYui) && table == "unit_enemy_data";
-    bool skill = column == 46 && (id == 3018031 || (id >= 1002001 && id <= 1002003) ||
-                                  id == 1002011 || id == 1002012) && table == "skill_data";
-    if (!comment && !skill) return;
+    const DbTable kind = ClassifyDbCell(table, column);
+    if (kind == DbTable::Unknown || id <= 0) return;
+
+    const Sample sample = Describe(value);
+    {
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        g_dbRing.Push(kind, id, column, outcome, sample);
+    }
+
+    const bool logImmediate =
+        (!g_filter.wildcard && g_filter.AllowsDb(kind, id)) ||
+        (uiThread && building > 0);
+    if (!logImmediate) return;
+
     auto event = dbEvents.fetch_add(1, std::memory_order_relaxed);
     if (event == kDbLimit) log::Debug("[Monster] db truncated=1");
     if (event >= kDbLimit) return;
-    const char* status = "original-disabled";
-    switch (outcome) {
-        case Return::Translated: status = "translated"; break;
-        case Return::Miss: status = "original-miss"; break;
-        case Return::AllocationFailed: status = "original-allocation-failed"; break;
-        case Return::Disabled: break;
-    }
-    auto sample = Describe(value);
+
     log::Debug("[Monster] db table=%.*s id=%d col=%d return=%s len=%d lf=%d hash=%08x",
-               static_cast<int>(table.size()), table.data(), id, column, status,
-               sample.length, sample.breaks, sample.hash);
+               static_cast<int>(table.size()), table.data(), id, column,
+               ReturnStatusName(outcome), sample.length, sample.breaks, sample.hash);
 }
 
-void InstallProbe() {
+void InstallProbe(std::string_view traceFileContent) {
     const auto& l = metadata::Layout();
     strings = api::GetClass("mscorlib.dll", "System", "String");
     if (!strings || !l.list_items || !l.list_size || !api::il2cpp_gchandle_get_target ||
@@ -423,6 +698,13 @@ void InstallProbe() {
     floatY = metadata::TypedField(label, "mFloatSpacingY", "System.Single");
     hasCharacter = api::Resolve(l.fontClass, "HasCharacter", false, "System.Boolean", {"System.Char"});
 
+    g_filter = ProbeFilter::Parse(traceFileContent);
+    {
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        g_dbRing.Clear();
+    }
+    dbEvents.store(0, std::memory_order_relaxed);
+
     // PanelTick enables observation only after all five trampolines are ready.
     for (auto& b : bindings) {
         if (!hook::Install(b.target, b.detour, b.original, b.name) || !*b.original) {
@@ -431,7 +713,16 @@ void InstallProbe() {
         }
     }
     enabled.store(true, std::memory_order_release);
-    log::Debug("[Monster] JP 330 probe enabled. Glyphs 1=yes 0=no -1=unknown.");
+    if (g_filter.wildcard) {
+        log::Debug("[Monster] JP 330 probe enabled (mode=wildcard, maxUnits=%zu, maxOpens=%d). "
+                   "Glyphs 1=yes 0=no -1=unknown.",
+                   OpenBudget::kMaxTrackedUnits, OpenBudget::kMaxTotalOpens);
+    } else {
+        log::Debug("[Monster] JP 330 probe enabled (mode=filtered, units=%zu, enemies=%zu, skills=%zu, truncated=%d). "
+                   "Glyphs 1=yes 0=no -1=unknown.",
+                   g_filter.unitCount, g_filter.enemyCount, g_filter.skillCount,
+                   g_filter.truncated ? 1 : 0);
+    }
 }
 
 }  // namespace eris::hooks::monster

@@ -1,5 +1,6 @@
 #include "modules/registry.h"
 #include "hooks/bundle_hook.h"
+#include "hooks/monster_probe.h"
 #include "il2cpp/il2cpp_api.h"
 
 #include <cassert>
@@ -45,10 +46,80 @@ void CopiedLists() {
     }
     assert(count == 2);
 }
+void MonsterProbeHelpers() {
+    using namespace hooks::monster;
+
+    // 1. Empty / comment-only trace file -> wildcard mode (arbitrary bosses & shadows).
+    auto wild = ProbeFilter::Parse("# empty filter\n   \n");
+    assert(wild.wildcard);
+    assert(wild.AllowsDialog(602501, 900001));
+    assert(wild.AllowsDb(DbTable::UnitEnemyComment, 602501));
+    assert(wild.AllowsDb(DbTable::EnemyCommentOverride, 105790401));
+    assert(wild.AllowsDb(DbTable::SkillDescription, 1002002));
+
+    // 2. Targeted filter syntax: bare unit IDs + unit=/enemy=/skill= keys.
+    auto filtered = ProbeFilter::Parse(
+        "# targeted trace\n301803\nunit=600201, enemy=105790401; skill=1002002\ninvalid=abc\n");
+    assert(!filtered.wildcard);
+    assert(filtered.unitCount == 2 && filtered.enemyCount == 1 && filtered.skillCount == 1);
+    assert(filtered.AllowsDialog(301803, 0));
+    assert(filtered.AllowsDialog(600201, 0));
+    assert(filtered.AllowsDialog(999999, 105790401));
+    assert(!filtered.AllowsDialog(999999, 888888));
+    assert(filtered.AllowsDb(DbTable::SkillDescription, 1002002));
+    assert(!filtered.AllowsDb(DbTable::SkillDescription, 1002003));
+    assert(filtered.AllowsDb(DbTable::EnemyCommentOverride, 105790401));
+
+    // 3. Per-unit (2) and total distinct unit (16) budget caps.
+    OpenBudget budget;
+    int openNum = 0;
+    bool newlyTruncated = false;
+    assert(budget.TryAcquire(602501, openNum, newlyTruncated) && openNum == 1 && !newlyTruncated);
+    assert(budget.TryAcquire(602501, openNum, newlyTruncated) && openNum == 2 && !newlyTruncated);
+    assert(!budget.TryAcquire(602501, openNum, newlyTruncated) && !newlyTruncated);
+    for (int32_t u = 1; u < static_cast<int32_t>(OpenBudget::kMaxTrackedUnits); ++u) {
+        assert(budget.TryAcquire(300000 + u, openNum, newlyTruncated) && openNum == 1);
+    }
+    assert(!budget.TryAcquire(399999, openNum, newlyTruncated) && newlyTruncated);
+    assert(!budget.TryAcquire(399998, openNum, newlyTruncated) && !newlyTruncated);
+
+    // 4. DB ring-buffer correlation + newest-wins deduplication.
+    DbRingBuffer ring;
+    ring.Push(DbTable::UnitEnemyComment, 600201, 12, Return::Miss, Sample{0x1111u, 10, 1, "other"});
+    ring.Push(DbTable::UnitEnemyComment, 600201, 12, Return::Translated, Sample{0x2222u, 20, 2, "other"});
+    ring.Push(DbTable::EnemyCommentOverride, 105790401, 1, Return::Miss, Sample{0x3333u, 15, 0, "other"});
+    ring.Push(DbTable::SkillDescription, 1002002, 46, Return::Translated, Sample{0x4444u, 40, 0, "other"});
+    ring.Push(DbTable::SkillDescription, 9999999, 46, Return::Translated, Sample{0x5555u, 40, 0, "other"});
+    ring.Push(DbTable::SkillDescription, 8888888, 46, Return::Translated, Sample{0xaaaaU, 30, 0, "other"});
+
+    const uint32_t blockHashes[] = {0xaaaaU};
+    DbRecord matches[8]{};
+    const size_t n = ring.CollectMatches(600201, 105790401, 100201, blockHashes, 1, matches, 8);
+    assert(n == 4);
+    bool sawComment = false, sawOverride = false, sawShadowSkill = false, sawHashSkill = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (matches[i].table == DbTable::UnitEnemyComment && matches[i].id == 600201) {
+            assert(matches[i].outcome == Return::Translated && matches[i].sample.hash == 0x2222u);
+            sawComment = true;
+        } else if (matches[i].table == DbTable::EnemyCommentOverride && matches[i].id == 105790401) {
+            sawOverride = true;
+        } else if (matches[i].table == DbTable::SkillDescription && matches[i].id == 1002002) {
+            sawShadowSkill = true;
+        } else if (matches[i].table == DbTable::SkillDescription && matches[i].id == 8888888) {
+            sawHashSkill = true;
+        }
+    }
+    assert(sawComment && sawOverride && sawShadowSkill && sawHashSkill);
+    assert(ClassifyDbCell("enemy_comment_override", 1) == DbTable::EnemyCommentOverride);
+    assert(ClassifyDbCell("unit_enemy_data", 12) == DbTable::UnitEnemyComment);
+    assert(ClassifyDbCell("skill_data", 46) == DbTable::SkillDescription);
+    assert(ClassifyDbCell("unit_data", 1) == DbTable::Unknown);
+}
 }
 
 int main() {
     CopiedLists();
+    MonsterProbeHelpers();
     // Synchronous continuation re-entry classification for StoryAuto.
     assert(ClassifyPrintReentry(false, false, false, 0, 0) == PrintReentry::Rotate);
     assert(ClassifyPrintReentry(true, true, false, 0, 1) == PrintReentry::PassThrough);

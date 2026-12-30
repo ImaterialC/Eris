@@ -20,6 +20,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <elf.h>
+#include <fstream>
 #include <jni.h>
 #include <link.h>
 #include <mutex>
@@ -156,12 +157,23 @@ void InitializeRuntime(bool onUnityMain) {
     eris::hook::Init();
 
 #if defined(__aarch64__)
+    const std::string tracePath = eris::config::GetModDirectory() + "/monster_detail.trace";
     struct stat traceFile{};
     if (eris::log::GetLevel() == eris::log::Level::Debug &&
-        stat((eris::config::GetModDirectory() + "/monster_detail.trace").c_str(), &traceFile) == 0 &&
+        stat(tracePath.c_str(), &traceFile) == 0 &&
         S_ISREG(traceFile.st_mode)) {
-        if (IsMonsterProbeBuild()) eris::hooks::monster::InstallProbe();
-        else eris::log::Warn("[Monster] JP 330 build ID not verified. Probe disabled.");
+        if (IsMonsterProbeBuild()) {
+            std::string traceText;
+            std::ifstream in(tracePath, std::ios::binary);
+            if (in.is_open()) {
+                char buf[4096];
+                in.read(buf, sizeof(buf));
+                traceText.assign(buf, static_cast<size_t>(in.gcount()));
+            }
+            eris::hooks::monster::InstallProbe(traceText);
+        } else {
+            eris::log::Warn("[Monster] JP 330 build ID not verified. Probe disabled.");
+        }
     }
 #endif
     eris::hooks::db::Install();
