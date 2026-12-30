@@ -149,7 +149,7 @@ internal object UpdateEvaluator {
         if (game == null) return RuntimeUpdateStatus.NeedsInitialPatch("Priconne JP is not installed.")
         val gameMode = game.mode
             ?: return RuntimeUpdateStatus.NeedsInitialPatch("Installed Priconne JP is not patched with Eris.")
-        if (signature == SignaturePreflightCheck.IncompatibleSignature) {
+        if (signature != SignaturePreflightCheck.TrackAMatch) {
             return RuntimeUpdateStatus.NeedsInitialPatch("Installed Priconne JP uses a different signing key.")
         }
 

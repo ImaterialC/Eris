@@ -49,11 +49,12 @@ internal fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Bo
             }
         }
     }
-    val conflict = vm.signature == SignaturePreflightCheck.IncompatibleSignature
-    if (conflict) {
+    val signature = vm.signature
+    val conflict = signature?.localInstallAllowed == false
+    if (signature != null && conflict) {
         FilledTonalCard("Different signing key", MaterialTheme.colorScheme.errorContainer) {
-            Text("Link your Cygames ID and verify account recovery first. Uninstalling deletes local game data. You can still export or import a matching signing key.")
-            OutlinedButton(enabled = enabled, onClick = {
+            Text(signature.guidance)
+            if (signature == SignaturePreflightCheck.StockCygamesJp) OutlinedButton(enabled = enabled, onClick = {
                 vm.attempt { context.startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$GAME"))) }
             }) { Text("Open uninstall prompt") }
         }

@@ -66,17 +66,17 @@ internal class ProviderMirror(private val resolver: ContentResolver, private val
         }
     }
 
-    fun snapshot(target: File) {
+    fun snapshot(target: File, onProgress: (Long, Long, String) -> Unit = { _, _, _ -> }) {
         check(target.mkdirs())
         children(root) { name, dir ->
             if (name == "translations") {
                 require(dir)
-                readDirectory(target, name)
+                readDirectory(target, name, onProgress)
             }
         }
     }
 
-    private fun readDirectory(target: File, path: String) {
+    private fun readDirectory(target: File, path: String, onProgress: (Long, Long, String) -> Unit) {
         directories += path
         children("$root/$path") { name, dir ->
             val child = "$path/$name"
@@ -84,7 +84,7 @@ internal class ProviderMirror(private val resolver: ContentResolver, private val
             val file = ZipSafeExtractor.resolveSafeChild(target, relative)
             if (dir) {
                 check(file.mkdirs())
-                readDirectory(target, child)
+                readDirectory(target, child, onProgress)
             } else if (name.endsWith(".eris.tmp")) {
                 interrupted += relative
             } else {
@@ -93,6 +93,7 @@ internal class ProviderMirror(private val resolver: ContentResolver, private val
                     file.outputStream().use { input.copyTo(it, 128 * 1024) }
                 }
                 original[relative] = hash.digest().joinToString("") { "%02x".format(it) }
+                onProgress(original.size.toLong(), 0, relative)
             }
         }
     }
@@ -124,18 +125,27 @@ internal class ProviderMirror(private val resolver: ContentResolver, private val
         }
     }
 
-    fun commit(target: File) {
+    fun commit(target: File, onProgress: (Long, Long, String) -> Unit = { _, _, _ -> }) {
         val files = target.walkTopDown().filter { it.isFile }.associateBy { it.relativeTo(target).invariantSeparatorsPath }
         require(metadata.all { it in files })
-        fun update(path: String) {
-            val file = files.getValue(path)
+        val changed = files.filter { (path, file) ->
             require(!path.endsWith(".eris.tmp"))
-            if (original[path] != TierDownloader.sha256File(file)) replace(path, file)
+            original[path] != TierDownloader.sha256File(file)
         }
-        (files.keys - metadata.toSet()).forEach(::update)
-        (original.keys - files.keys).forEach {
+        val removed = original.keys - files.keys
+        val total = changed.size.toLong() + removed.size
+        var done = 0L
+        onProgress(0, total, "")
+        fun update(path: String) {
+            replace(path, changed.getValue(path))
+            onProgress(++done, total, path)
+        }
+        (changed.keys - metadata.toSet()).forEach(::update)
+        removed.forEach {
             check(Docs.deleteDocument(resolver, doc("$root/translations/$it"))) { "Could not remove $it" }
+            onProgress(++done, total, it)
         }
-        metadata.forEach(::update)
+        // Do not advertise a new installed state until payload changes and deletions succeed.
+        metadata.filter { it in changed }.forEach(::update)
     }
 }

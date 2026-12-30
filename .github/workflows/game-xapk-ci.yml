@@ -1,0 +1,187 @@
+name: Priconne JP game XAPK
+
+on:
+  schedule:
+    - cron: "27 6 * * *"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Sign and publish the game (otherwise verify stock only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: game-jp-latest
+  cancel-in-progress: false
+
+jobs:
+  game:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REPO: ImaterialC/Eris-Release
+      TAG: game-jp-latest
+      CLI: patcher/patcher-cli/build/libs/eris-patcher-cli.jar
+      PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+    steps:
+      - name: Require persistent game signing and release credentials for publication
+        id: gate
+        env:
+          CONFIGURED: ${{ secrets.ERIS_GAME_KEYSTORE_B64 != '' && secrets.ERIS_GAME_KEYSTORE_PASSWORD != '' && secrets.ERIS_GAME_KEY_ALIAS != '' && secrets.ERIS_GAME_KEY_PASSWORD != '' && secrets.ERIS_RELEASE_REPO_TOKEN != '' }}
+        run: |
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Publish only from main"; exit 1; }
+            if [[ "$CONFIGURED" != true ]]; then
+              reason="Missing dedicated ERIS_GAME_KEYSTORE_B64, ERIS_GAME_KEYSTORE_PASSWORD, ERIS_GAME_KEY_ALIAS, ERIS_GAME_KEY_PASSWORD or ERIS_RELEASE_REPO_TOKEN"
+              if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+                echo "::warning::$reason. Skipping game build."
+                exit 0
+              fi
+              echo "::error::$reason"
+              exit 1
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        if: steps.gate.outputs.run == 'true'
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          gradle-version: "9.6.0"
+      - uses: nttld/setup-ndk@v1
+        if: steps.gate.outputs.run == 'true'
+        id: ndk
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Build patcher, embedded bridge, Senbei and arm64 runtime from this revision
+        if: steps.gate.outputs.run == 'true'
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM=sdkmanager
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0"
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+          gradle -p patcher :patcher-cli:shadowJar --no-daemon
+          unzip -p "$CLI" dev/imaterial/cornelia/eris/bridge/eris-bridge.dex > eris-bridge.dex
+          test -s eris-bridge.dex
+          cargo build --release --bin eris-senbei-cli --manifest-path patcher/senbei-bridge/Cargo.toml
+          tools="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cmake -S runtime -B build-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-arm64 --target eris --parallel
+          "$tools/llvm-strip" --strip-unneeded -o liberis.so build-arm64/liberis.so
+          python3 runtime/scripts/verify_elf_16kb.py --abi arm64-v8a --readelf "$tools/llvm-readelf" liberis.so
+
+      - name: Read the prior game manifest by explicit tag
+        if: steps.gate.outputs.run == 'true' && env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ERIS_RELEASE_REPO_TOKEN }}
+        run: |
+          gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[].tag_name' > tags.txt
+          if grep -Fxq "$TAG" tags.txt; then
+            gh release download "$TAG" -R "$REPO" -p eris-game.json -O previous.json
+            previous=$(jq -er '.xapk.asset' previous.json)
+            gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name' > assets.txt
+            grep -Fxq -- "$previous" assets.txt
+          fi
+
+      - name: Check game key continuity before considering a skip
+        if: steps.gate.outputs.run == 'true' && env.PUBLISH == 'true'
+        env:
+          ERIS_GAME_KEYSTORE_B64: ${{ secrets.ERIS_GAME_KEYSTORE_B64 }}
+          ERIS_GAME_KEYSTORE_PASSWORD: ${{ secrets.ERIS_GAME_KEYSTORE_PASSWORD }}
+          ERIS_GAME_KEY_ALIAS: ${{ secrets.ERIS_GAME_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/eris-game.keystore"
+          printf '%s' "$ERIS_GAME_KEYSTORE_B64" | base64 -d > "$key"
+          signer=$(keytool -exportcert -keystore "$key" -storepass:env ERIS_GAME_KEYSTORE_PASSWORD \
+            -alias "$ERIS_GAME_KEY_ALIAS" | sha256sum | cut -d' ' -f1)
+          prior=()
+          if [[ -f previous.json ]]; then prior=(--previous previous.json); fi
+          python3 scripts/ci/build_game_manifest.py --signer "$signer" "${prior[@]}" check-key
+          echo "GAME_SIGNER=$signer" >> "$GITHUB_ENV"
+
+      - name: Resolve APKPure and verify stock JP APKs (dry runs always verify)
+        id: stock
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          prior=()
+          if [[ "$PUBLISH" == true && -f previous.json ]]; then prior=(--previous previous.json); fi
+          python3 scripts/ci/fetch_priconne_jp.py "${prior[@]}" --runtime liberis.so \
+            --bridge eris-bridge.dex --output stock.xapk --github-output "$GITHUB_OUTPUT"
+
+      - name: Patch verified inputs with the dedicated persistent key
+        if: env.PUBLISH == 'true' && steps.stock.outputs.skip == 'false'
+        env:
+          ERIS_GAME_KEYSTORE_PASSWORD: ${{ secrets.ERIS_GAME_KEYSTORE_PASSWORD }}
+          ERIS_GAME_KEY_ALIAS: ${{ secrets.ERIS_GAME_KEY_ALIAS }}
+          ERIS_GAME_KEY_PASSWORD: ${{ secrets.ERIS_GAME_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${ERIS_GAME_KEYSTORE_PASSWORD:?}" "${ERIS_GAME_KEY_ALIAS:?}" "${ERIS_GAME_KEY_PASSWORD:?}"
+          java -jar "$CLI" patch --input stock.xapk --liberis liberis.so \
+            --senbei-cli patcher/senbei-bridge/target/release/eris-senbei-cli \
+            --keystore "$RUNNER_TEMP/eris-game.keystore" --ks-alias "$ERIS_GAME_KEY_ALIAS" \
+            --ks-pass-env ERIS_GAME_KEYSTORE_PASSWORD --key-pass-env ERIS_GAME_KEY_PASSWORD \
+            --out patched.xapk
+
+      - name: Remove signing material
+        if: always() && steps.gate.outputs.run == 'true' && env.PUBLISH == 'true'
+        run: rm -f "$RUNNER_TEMP/eris-game.keystore"
+
+      - name: Verify APKs, zipalign, game signer and embedded payload, then stamp release
+        if: env.PUBLISH == 'true' && steps.stock.outputs.skip == 'false'
+        env:
+          CODE: ${{ steps.stock.outputs.code }}
+          VERSION: ${{ steps.stock.outputs.version }}
+        run: |
+          java -jar "$CLI" verify-apk --input patched.xapk
+          prior=()
+          if [[ -f previous.json ]]; then prior=(--previous previous.json); fi
+          runtime=$(sed -nE 's/^project\(eris VERSION ([0-9.]+) .*/\1/p' runtime/CMakeLists.txt)
+          python3 scripts/ci/build_game_manifest.py --signer "$GAME_SIGNER" "${prior[@]}" build \
+            --code "$CODE" --version "$VERSION" --runtime-version "$runtime" \
+            --runtime liberis.so --bridge eris-bridge.dex --archive patched.xapk
+
+      - name: Publish game prerelease and keep the previous build
+        if: env.PUBLISH == 'true' && steps.stock.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.ERIS_RELEASE_REPO_TOKEN }}
+        run: |
+          asset=$(jq -er '.xapk.asset' eris-game.json)
+          prior=()
+          if [[ -f previous.json ]]; then
+            prior=(--previous previous.json)
+            gh release edit "$TAG" -R "$REPO" --prerelease --latest=false
+            gh release upload "$TAG" -R "$REPO" "$asset" --clobber
+            gh release upload "$TAG" -R "$REPO" eris-game.json --clobber
+          else
+            gh release create "$TAG" -R "$REPO" --prerelease --latest=false \
+              --title "Priconne JP · pre-patched game" \
+              --notes "Install Eris (Senbei edition) first. Use Install / Update All in Eris for English." \
+              "$asset" eris-game.json
+          fi
+          gh release view "$TAG" -R "$REPO" --json assets --jq '[.assets[].name]' > attached.json
+          python3 scripts/ci/build_game_manifest.py --signer "$GAME_SIGNER" "${prior[@]}" \
+            list-stale --attached attached.json > stale.txt
+          while IFS= read -r name; do
+            gh release delete-asset "$TAG" "$name" -R "$REPO" --yes
+          done < stale.txt

@@ -84,6 +84,11 @@ class ApkCoreTest {
     fun dexInjectorIsIdempotentAndPicksNextSlot(@TempDir tmp: File) {
         val bridgeDex = DexInjector.loadEmbeddedBridgeDex()
         assertTrue(DexInjector.isValidDexHeader(bridgeDex))
+        assertTrue(bridgeDex.size <= 256 * 1024)
+        val descriptors = requireNotNull(DexInjector.readDexClassDescriptors(bridgeDex))
+        val prefix = "Ldev/imaterial/cornelia/eris/bridge/"
+        assertTrue(descriptors.all { it.startsWith(prefix) })
+        assertTrue("${prefix}ErisBootToast;" in descriptors)
 
         for (name in listOf("classes.dex", "classes2.dex", "classes3.dex", "classes4.dex")) {
             File(tmp, name).writeBytes("dex\n039\u0000dummy".toByteArray())
@@ -98,6 +103,13 @@ class ApkCoreTest {
         val second = DexInjector.injectBridgeDex(tmp, bridgeDex)
         assertEquals("classes5.dex", second.dexFileName)
         assertTrue(second.alreadyPresent)
+        assertFalse(second.refreshed)
+
+        // Simulate an older bridge with the same class table but a different header checksum.
+        val slot = File(tmp, first.dexFileName)
+        slot.writeBytes(bridgeDex.copyOf().apply { this[8] = this[8].inc() })
+        assertTrue(DexInjector.injectBridgeDex(tmp, bridgeDex).refreshed)
+        assertTrue(bridgeDex.contentEquals(slot.readBytes()))
         assertFalse(File(tmp, "classes6.dex").exists())
     }
 

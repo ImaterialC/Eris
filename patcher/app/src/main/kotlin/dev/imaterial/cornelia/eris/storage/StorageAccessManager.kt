@@ -163,7 +163,14 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         }
     }
 
-    fun install(repo: String, token: String?, local: List<Uri>, log: (String) -> Unit): PackInstaller.InstallResult {
+    fun install(
+        repo: String, token: String?, local: List<Uri>,
+        onProgress: (PackProgress) -> Unit = {},
+        validateManifest: (PackManifest) -> Unit = {},
+        includeTextures: Boolean = prefs.textures,
+        runtimeVersion: String = BuildConfig.ERIS_RUNTIME_VERSION,
+        log: (String) -> Unit,
+    ): PackInstaller.InstallResult {
         check(hasAccess()) { "Grant storage access in Advanced" }
         val work = File(context.cacheDir, "pack_staging")
         check(work.deleteRecursively() && work.mkdirs())
@@ -171,21 +178,37 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
             val mirror = if (internal) ProviderMirror(resolver, requireNotNull(prefs.tree)) else null
             val target = if (mirror == null) File(media, "translations") else File(work, "translations")
             val source = File(work, "download").apply { mkdirs() }
-            if (local.isNotEmpty()) importLocal(source, local)
+            var prefix = 0
+            var total = 0
+            fun files(index: Int, label: String, count: Long = 0): (Long, Long, String) -> Unit {
+                val step = PackProgress(PackProgress.INSTALL, index, total, label,
+                    detailUnit = PackProgressUnit.FILES, detailTotal = count)
+                onProgress(step)
+                return { done, size, name ->
+                    onProgress(step.copy(detailCurrent = done, detailTotal = size, detailText = name))
+                }
+            }
+            if (local.isNotEmpty()) {
+                importLocal(source, local, files(++prefix, "Importing local pack", local.size.toLong()))
+            }
             if (mirror != null) {
                 log("Reading the installed pack from Priconne")
-                mirror.snapshot(target)
+                mirror.snapshot(target, files(++prefix, "Reading installed files"))
             }
-            val version = BuildConfig.ERIS_RUNTIME_VERSION
+            fun report(step: PackProgress) {
+                if (step.stageTotal > 0) total = prefix + step.stageTotal + (if (mirror != null) 1 else 0)
+                onProgress(step.copy(stageIndex = prefix + step.stageIndex, stageTotal = total))
+            }
             val result = if (local.isEmpty()) {
-                PackInstaller.installFromRemote(repo, target, source, version, prefs.textures,
-                    bearerToken = token, logger = log)
+                PackInstaller.installFromRemote(repo, target, source, runtimeVersion, includeTextures,
+                    bearerToken = token, onProgress = ::report, validateManifest = validateManifest, logger = log)
             } else {
-                PackInstaller.installFromLocalDir(source, target, version, prefs.textures, logger = log)
+                PackInstaller.installFromLocalDir(source, target, runtimeVersion, includeTextures,
+                    onProgress = ::report, logger = log)
             }
             if (mirror != null) {
                 log("Updating changed files")
-                mirror.commit(target)
+                mirror.commit(target, files(total, "Syncing to Priconne"))
             }
             return result
         } finally {
@@ -193,15 +216,16 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         }
     }
 
-    private fun importLocal(source: File, uris: List<Uri>) {
+    private fun importLocal(source: File, uris: List<Uri>, report: (Long, Long, String) -> Unit) {
         if (uris.size == 1) {
             val zip = File(source.parentFile, "bundle.zip")
             context.copyDocument(uris.first(), zip)
             ZipSafeExtractor.extractAllStreaming(zip, source) { name ->
                 name == PackInstaller.OUTER_MANIFEST_NAME || ('/' !in name && name.endsWith(".zip", true))
             }
+            report(1, 1, zip.name)
         } else {
-            uris.forEach { uri ->
+            uris.forEachIndexed { index, uri ->
                 val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                     if (it.moveToFirst()) it.getString(0) else null
                 } ?: error("Missing pack file name")
@@ -209,6 +233,7 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
                 val file = ZipSafeExtractor.resolveSafeChild(source, name)
                 require(!file.exists()) { "Duplicate pack file $name" }
                 context.copyDocument(uri, file)
+                report(index + 1L, uris.size.toLong(), name)
             }
         }
     }

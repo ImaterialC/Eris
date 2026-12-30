@@ -774,6 +774,27 @@ jobs:
             --schema docs/specs/eris-release.schema.json \
             --out /tmp/release-out/eris-release.json
 
+          # Both channels use the same storefront. Keep this outside the manifest and asset directory.
+          BASE="https://github.com/${RELEASE_REPO}/releases/download/${TAG}"
+          cat > /tmp/eris-release-notes.md <<EOF
+          ## [Download Eris (Android)](${BASE}/eris-app-senbei-${STAMP}.apk)
+
+          1. Install the Eris APK on your Android device.
+          2. Open **Patcher** in Eris and follow the prompts to patch Priconne JP.
+          3. Grant storage access, tap **Install full pack** on Home, then restart Priconne JP.
+
+          <details><summary>Developer & alternative builds</summary>
+
+          Build ${TAG} · versionCode ${{ needs.android-app-apk.outputs.version_code }} · commit ${GITHUB_SHA}
+
+          - [AGPL-free APK](${BASE}/eris-app-agpl-free-${STAMP}.apk) without on-device unpacking
+          - [Android arm64 runtime (liberis.so)](${BASE}/liberis-arm64-v8a-${STAMP}.so)
+          - [Patcher CLI (.jar)](${BASE}/eris-patcher-cli-${STAMP}.jar)
+          - [Update manifest (eris-release.json)](${BASE}/eris-release.json)
+
+          </details>
+          EOF
+
           {
             echo "channel=$CHANNEL"
             echo "tag=$TAG"
@@ -808,13 +829,11 @@ jobs:
           set -euo pipefail
           STAMP="${{ steps.stage.outputs.stamp }}"
           VER="${{ needs.android-app-apk.outputs.version_name }}"
-          CODE="${{ needs.android-app-apk.outputs.version_code }}"
-          NOTES="$(printf 'Automated nightly build (`%s`, versionCode `%s`, commit `%s`).\n\n%s' "$VER" "$CODE" "${{ github.sha }}" "$(jq -r '.notes' /tmp/release-out/eris-release.json)")"
 
           if [ "$NIGHTLY_EXISTS" != "true" ]; then
             gh release create nightly --repo "$RELEASE_REPO" --target main \
               --title "Eris Nightly ($VER)" \
-              --notes "$NOTES" \
+              --notes-file /tmp/eris-release-notes.md \
               --prerelease \
               --latest=false \
               "/tmp/release-out/eris-app-senbei-${STAMP}.apk" \
@@ -832,7 +851,7 @@ jobs:
               --clobber
             # Phase 2: Replace eris-release.json last.
             gh release upload nightly --repo "$RELEASE_REPO" /tmp/release-out/eris-release.json --clobber
-            gh release edit nightly --repo "$RELEASE_REPO" --title "Eris Nightly ($VER)" --notes "$NOTES" --prerelease --latest=false
+            gh release edit nightly --repo "$RELEASE_REPO" --title "Eris Nightly ($VER)" --notes-file /tmp/eris-release-notes.md --prerelease --latest=false
             # Phase 3: Prune binaries older than 1 previous build.
             gh release view nightly --repo "$RELEASE_REPO" --json assets --jq '.assets' > /tmp/nightly-attached.json
             STALE=$(python3 scripts/ci/prune_rolling_assets.py list-stale \
@@ -856,16 +875,13 @@ jobs:
           set -euo pipefail
           TAG="${{ steps.stage.outputs.tag }}"
           STAMP="${{ steps.stage.outputs.stamp }}"
-          VER="${{ needs.android-app-apk.outputs.version_name }}"
-          CODE="${{ needs.android-app-apk.outputs.version_code }}"
-          NOTES="$(printf 'Eris `%s` (versionCode `%s`, commit `%s`).\n\n%s' "$TAG" "$CODE" "${{ github.sha }}" "$(jq -r '.notes' /tmp/release-out/eris-release.json)")"
           FLAGS="--latest=true"
           if [[ "$TAG" == *-* ]]; then
             FLAGS="--prerelease --latest=false"
           fi
           gh release create "$TAG" --repo "$RELEASE_REPO" --target main \
             --title "Eris $TAG" \
-            --notes "$NOTES" \
+            --notes-file /tmp/eris-release-notes.md \
             $FLAGS \
             "/tmp/release-out/eris-app-senbei-${STAMP}.apk" \
             "/tmp/release-out/eris-app-agpl-free-${STAMP}.apk" \

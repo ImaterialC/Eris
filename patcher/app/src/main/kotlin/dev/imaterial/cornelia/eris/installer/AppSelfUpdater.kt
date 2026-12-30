@@ -6,6 +6,8 @@ import android.os.Build
 import dev.imaterial.cornelia.eris.BuildConfig
 import dev.imaterial.cornelia.eris.core.apk.ApkSigningService
 import dev.imaterial.cornelia.eris.core.apk.InputSplitDetector
+import dev.imaterial.cornelia.eris.core.pack.PackProgress
+import dev.imaterial.cornelia.eris.core.pack.PackProgressUnit
 import dev.imaterial.cornelia.eris.core.release.ErisReleaseClient
 import java.io.File
 import java.security.MessageDigest
@@ -51,7 +53,7 @@ internal object AppSelfUpdater {
         context: Context,
         release: ErisReleaseClient.RemoteReleaseDescriptor,
         client: ErisReleaseClient = ErisReleaseClient(),
-        onProgress: (String) -> Unit,
+        onProgress: (PackProgress) -> Unit,
     ): Result {
         if (Build.VERSION.SDK_INT >= 26) {
             check(context.packageManager.canRequestPackageInstalls()) {
@@ -62,7 +64,10 @@ internal object AppSelfUpdater {
         val updatesDir = File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
         val apkFile = File(updatesDir, flavor.asset)
 
-        onProgress("Downloading ${flavor.asset}...")
+        val title = "Updating Eris"
+        val download = PackProgress(title, 1, 3, "Downloading APK", detailTotal = flavor.sizeBytes,
+            detailUnit = PackProgressUnit.BYTES, detailText = flavor.asset)
+        onProgress(download)
         client.downloadVerifiedAsset(
             release = release,
             assetName = flavor.asset,
@@ -70,13 +75,10 @@ internal object AppSelfUpdater {
             expectedSha256 = flavor.sha256,
             destFile = apkFile,
         ) { done, total ->
-            if (total > 0L) {
-                val pct = ((done * 100L) / total).coerceIn(0L, 100L)
-                onProgress("Downloading Eris ${release.manifest.app.versionName} ($pct%)")
-            }
+            onProgress(download.copy(detailCurrent = done, detailTotal = total))
         }
 
-        onProgress("Verifying APK signature and flavor...")
+        onProgress(PackProgress(title, 2, 3, "Verifying signature, version & flavor"))
         val verified = ApkSigningService.verifyApk(apkFile)
         check(verified.verified && verified.signerCertSha256s.size == 1) {
             apkFile.delete()
@@ -124,7 +126,7 @@ internal object AppSelfUpdater {
             )
         }
 
-        onProgress("Starting Android update...")
+        onProgress(PackProgress(title, 3, 3, "Starting Android installer"))
         // Android terminates the Eris process once in-place self-update commits; stale APKs
         // are pruned on next startup via cleanupStaleUpdates().
         SessionPackageInstaller.install(context, listOf(apkFile), targetPackage = context.packageName)

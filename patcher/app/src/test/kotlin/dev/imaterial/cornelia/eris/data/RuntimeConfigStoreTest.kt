@@ -6,6 +6,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RuntimeConfigStoreTest {
+    @Test fun storySwapDefaultsOnAndRespectsSavedOptOut() {
+        val key = "enable_story_bundle_swap"
+        assertTrue(Store.flag(Store.parse(null), key))
+        assertTrue(Store.flag(Store.parse("{}"), key))
+        val saved = """{"enable_story_bundle_swap":false}"""
+        assertFalse(Store.flag(Store.merge(saved, "fps_unlock", JsonPrimitive(false)), key))
+        val reset = Store.resetCategory(saved, Store.Category.DEBUG.keys)
+        assertTrue(Store.flag(reset.updated, key))
+        assertFalse(Store.flag(reset.undo(reset.updated.toString()), key))
+    }
+
     @Test fun isolatedEditsRetainUnknownValues() {
         val text = """{"windows":{"path":"C:\\Eris"},"modules":{"future":[null,3],"mod_story_instant_auto":{"x":42}}}"""
         val original = Store.parse(text)

@@ -4,14 +4,40 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import dev.imaterial.cornelia.eris.core.apk.InputSplitDetector
+import dev.imaterial.cornelia.eris.BuildConfig
+import dev.imaterial.cornelia.eris.core.release.ErisGameRelease
+import dev.imaterial.cornelia.eris.core.source.GameApks
+import dev.imaterial.cornelia.eris.crypto.KeystoreManager
 import java.security.MessageDigest
 
 const val GAME = InputSplitDetector.PRICONNE_JP_PACKAGE
 
 enum class SignaturePreflightCheck {
-    NotInstalled, CompatibleErisSignature, IncompatibleSignature;
+    NotInstalled, TrackAMatch, TrackBMatch, StockCygamesJp, IncompatibleOther;
+
+    val localInstallAllowed get() = this == NotInstalled || this == TrackAMatch
+
+    val guidance get() = when (this) {
+        StockCygamesJp -> "Open stock Priconne JP, link your Cygames ID and verify account recovery before uninstalling manually. Uninstalling deletes local game data."
+        IncompatibleOther -> "Unknown signing key. Restore the matching .p12 in Advanced or use the original distributor. Keep your installed game."
+        TrackBMatch -> "Use Install / Update All to keep the pre-patched game signing key."
+        TrackAMatch -> "Updates keep your personal signing key. Back up your .p12 in Advanced."
+        NotInstalled -> "Eris patches Priconne JP locally and creates a personal signing key if needed."
+    }
 
     companion object {
+        fun classify(installed: String?, active: String?, pin: String): SignaturePreflightCheck = when {
+            installed == null -> NotInstalled
+            installed.equals(GameApks.CYGAMES_JP_SHA256, true) -> StockCygamesJp
+            ErisGameRelease.validPin(pin) && installed.equals(pin, true) -> TrackBMatch
+            installed.matches(Regex("[0-9a-fA-F]{64}")) && installed.equals(active, true) -> TrackAMatch
+            else -> IncompatibleOther
+        }
+
+        fun inspect(context: Context) = inspect(context, runCatching {
+            KeystoreManager(context).existingMaterial()?.primaryCertSha256
+        }.getOrNull().orEmpty())
+
         @Suppress("DEPRECATION")
         fun inspect(context: Context, activeSha: String): SignaturePreflightCheck {
             val pm = context.packageManager
@@ -23,10 +49,10 @@ enum class SignaturePreflightCheck {
             } catch (_: PackageManager.NameNotFoundException) {
                 return NotInstalled
             }
-            val cert = signatures?.singleOrNull() ?: return IncompatibleSignature
+            val cert = signatures?.singleOrNull() ?: return IncompatibleOther
             val sha = MessageDigest.getInstance("SHA-256").digest(cert.toByteArray())
                 .joinToString("") { "%02x".format(it) }
-            return if (sha.equals(activeSha, true)) CompatibleErisSignature else IncompatibleSignature
+            return classify(sha, activeSha, BuildConfig.TRACK_B_SIGNER_SHA256)
         }
     }
 }

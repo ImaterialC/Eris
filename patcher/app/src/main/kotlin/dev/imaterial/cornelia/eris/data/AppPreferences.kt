@@ -91,7 +91,7 @@ class AppPreferences(context: Context) {
         get() = Delivery.valueOf(prefs.getString("delivery", null) ?: Delivery.SESSION.name)
         set(value) { prefs.edit().putString("delivery", value.name).apply() }
     var textures: Boolean
-        get() = prefs.getBoolean("textures", false)
+        get() = prefs.getBoolean("textures", true)
         set(value) { prefs.edit().putBoolean("textures", value).apply() }
     var selected: String
         get() = prefs.getString("selected", null) ?: DEFAULT_REPO

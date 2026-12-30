@@ -14,7 +14,7 @@ struct RuntimeConfig {
     bool enable_master_translation = true;
     bool enable_ui_translation = true;
     bool enable_story_translation = true;
-    bool enable_story_bundle_swap = false;
+    bool enable_story_bundle_swap = true;
     bool enable_texture_replacement = true;
     bool enable_custom_font = true;
     bool enable_text_settings = true;

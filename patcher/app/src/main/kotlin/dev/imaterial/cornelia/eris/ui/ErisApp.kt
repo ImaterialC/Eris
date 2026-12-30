@@ -89,8 +89,11 @@ fun ErisApp(vm: ErisAppViewModel) {
         vm.refresh()
         onPauseOrDispose {}
     }
-    LaunchedEffect(job.stage) { if (job.stage == Stage.Finished) vm.refresh() }
+    LaunchedEffect(job.stage) {
+        if (job.stage == Stage.Finished || (job.guided && !job.busy)) vm.refresh()
+    }
     val enabled = !job.busy && !vm.busy
+    val task by vm.taskProgress.collectAsStateWithLifecycle()
     val undo = vm.undo
     LaunchedEffect(undo, enabled) {
         if (undo != null && enabled) {
@@ -107,6 +110,9 @@ fun ErisApp(vm: ErisAppViewModel) {
         Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(
             WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
             if (!landscape) StatusHeader(vm, links)
+            // Keep progress visible even when the initiating action is far down a scrolled tab.
+            val progress = if (job.busy) job.progress else if (vm.busy) task else null
+            progress?.let { DualProgressCard(it, Modifier.align(Alignment.CenterHorizontally)) }
             vm.mismatchedMode?.let { gameMode -> StorageWarning(vm, gameMode, enabled) }
         }
     }, floatingActionButton = { LaunchGameFab(vm) },
@@ -140,13 +146,13 @@ fun ErisApp(vm: ErisAppViewModel) {
                             Text("Continue Android installation")
                         }
                     }
-                    if (!enabled) {
+                    if (!enabled && (!job.busy || job.progress == null) && (!vm.busy || task == null)) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                         Text(if (vm.busy) vm.progress else job.log.lastOrNull().orEmpty())
                     }
                     when (tab) {
                         Tab.About -> AboutScreen(vm, links)
-                        Tab.Home -> HomeScreen(vm, enabled, links)
+                        Tab.Home -> HomeScreen(vm, enabled, links, job)
                         Tab.Patcher -> PatcherScreen(vm, job, enabled, links) { tab = Tab.Advanced }
                         Tab.Advanced -> AdvancedScreen(vm, enabled, links)
                     }
@@ -186,8 +192,10 @@ private fun StatusHeader(vm: ErisAppViewModel, links: SectionLinks) {
         null -> "Unknown"
     }
     val signature = when (vm.health.signature) {
-        CompatibleErisSignature -> "Key matches"
-        IncompatibleSignature -> "Key conflict"
+        TrackAMatch -> "Personal key"
+        TrackBMatch -> "Pre-patched"
+        StockCygamesJp -> "Stock JP"
+        IncompatibleOther -> "Key conflict"
         NotInstalled -> "No game"
         null -> "Checking key"
     }

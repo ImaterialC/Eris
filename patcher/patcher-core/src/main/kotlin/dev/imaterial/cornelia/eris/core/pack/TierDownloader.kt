@@ -64,16 +64,18 @@ class TierDownloader(
                 val digest = MessageDigest.getInstance("SHA-256")
                 val buffer = ByteArray(128 * 1024)
                 var totalRead = 0L
+                val report = byteReporter(expectedSizeBytes, onProgress)
 
                 body.byteStream().use { input ->
                     BufferedOutputStream(FileOutputStream(partFile), buffer.size).use { out ->
                         while (true) {
                             val read = input.read(buffer)
                             if (read <= 0) break
+                            if (totalRead + read > expectedSizeBytes) throw IOException("Oversized download for $label")
                             out.write(buffer, 0, read)
                             digest.update(buffer, 0, read)
                             totalRead += read
-                            onProgress(totalRead, expectedSizeBytes)
+                            report(totalRead)
                         }
                     }
                 }
@@ -105,7 +107,23 @@ class TierDownloader(
     }
 
     companion object {
-        fun verifyLocalFile(file: File, expectedSize: Long, expectedSha256: String) {
+        private fun byteReporter(total: Long, emit: (Long, Long) -> Unit): (Long) -> Unit {
+            var lastBytes = 0L
+            var lastTime = System.nanoTime()
+            return { done ->
+                val now = System.nanoTime()
+                if (done == total || done - lastBytes >= 256 * 1024 || now - lastTime >= 75_000_000L) {
+                    emit(done, total)
+                    lastBytes = done
+                    lastTime = now
+                }
+            }
+        }
+
+        fun verifyLocalFile(
+            file: File, expectedSize: Long, expectedSha256: String,
+            onProgress: (Long, Long) -> Unit = { _, _ -> },
+        ) {
             if (!file.isFile) {
                 throw IOException("Missing local archive: ${file.absolutePath}")
             }
@@ -114,7 +132,7 @@ class TierDownloader(
                     "Local archive '${file.name}' size mismatch: expected $expectedSize, got ${file.length()}"
                 )
             }
-            val actualSha = sha256File(file)
+            val actualSha = sha256File(file, byteReporter(expectedSize, onProgress))
             if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
                 throw IOException(
                     "Local archive '${file.name}' SHA-256 mismatch: expected $expectedSha256, got $actualSha"
@@ -122,7 +140,10 @@ class TierDownloader(
             }
         }
 
-        fun sha256File(file: File): String {
+        fun sha256File(file: File): String = sha256File(file, null)
+
+        private fun sha256File(file: File, report: ((Long) -> Unit)?): String {
+            var done = 0L
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(128 * 1024)
             FileInputStream(file).use { fis ->
@@ -130,6 +151,8 @@ class TierDownloader(
                     val read = fis.read(buffer)
                     if (read <= 0) break
                     digest.update(buffer, 0, read)
+                    done += read
+                    report?.invoke(done)
                 }
             }
             return digest.digest().joinToString("") { "%02x".format(it) }

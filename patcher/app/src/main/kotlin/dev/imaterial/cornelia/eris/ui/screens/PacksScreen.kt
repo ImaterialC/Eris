@@ -41,15 +41,18 @@ internal fun PacksScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionL
                 TextButton(onClick = { removing = true }, enabled = enabled) { Text("Remove") }
             }
         }
-        GradientPillButton("Check selected pack", Modifier.fillMaxWidth(), enabled && vm.selected.isNotEmpty()) {
-            vm.previewPack()
+        GradientPillButton(vm.packAction, Modifier.fillMaxWidth(),
+            enabled && vm.hasStorage && vm.selected.isNotEmpty()) { vm.install() }
+        TextButton(onClick = { vm.previewPack() }, enabled = enabled && vm.selected.isNotEmpty()) {
+            Text("Review pack details")
         }
         Toggle("Include textures", vm.textures, enabled, vm::toggleTextures)
         Text("Turning textures off removes previously managed textures on the next install.",
             style = MaterialTheme.typography.bodySmall)
         if (!vm.hasStorage) TextButton(onClick = { links.open(Section.STORAGE) }) { Text("Grant storage access in Advanced") }
         HorizontalDivider()
-        Text("Choose one bundle ZIP or select eris-pack.json and the core and optional texture ZIPs together.")
+        Text("Choose a bundle ZIP or select eris-pack.json and the core ZIP together. " +
+            if (vm.textures) "Include the texture ZIP if the pack offers one." else "Textures will be skipped.")
         OutlinedButton(enabled = enabled && vm.hasStorage, onClick = links.importPack) {
             Text("Import local pack")
         }

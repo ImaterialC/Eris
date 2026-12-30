@@ -22,6 +22,9 @@ public class ErisApplication extends Application {
     private static final String TAG = "ErisApplication";
     private static final String INTERNAL_MODE_ASSET = "eris_internal_storage";
 
+    private boolean mainProcess;
+    private boolean runtimeLoaded;
+
     @Override
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
@@ -43,6 +46,8 @@ public class ErisApplication extends Application {
             return;
         }
 
+        mainProcess = true;
+
         // 3. Populate ErisBootstrap paths BEFORE System.loadLibrary("eris") (zero-race JNI_OnLoad).
         String mediaDir = resolveExternalMediaErisDir(base);
         String internalDir = new File(base.getFilesDir(), "Eris").getAbsolutePath();
@@ -59,9 +64,21 @@ public class ErisApplication extends Application {
         // 4. Load liberis.so synchronously; JNI_OnLoad reads sPrimaryDir / sFallbackDir immediately.
         try {
             System.loadLibrary("eris");
+            runtimeLoaded = true;
             Log.i(TAG, "liberis.so loaded (primary=" + ErisBootstrap.sPrimaryDir + ")");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to load liberis.so", t);
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        if (!mainProcess) return;
+        try {
+            ErisBootToast.schedule(this, runtimeLoaded, ErisBootstrap.sPrimaryDir);
+        } catch (Throwable ignored) {
+            Log.w(TAG, "Boot confirmation unavailable");
         }
     }
 
