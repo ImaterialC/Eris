@@ -2,8 +2,9 @@
 
 #include "core/logger.h"
 
-#include <cstring>
+#include <array>
 #include <atomic>
+#include <cstring>
 #include <string>
 
 namespace eris::il2cpp::metadata {
@@ -100,13 +101,6 @@ void ResolveAll() {
     Il2CppClass* unityObjKlass = api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Object");
     g_layout.obj_cachedPtr = TrackField(unityObjKlass, "UnityEngine.Object.m_CachedPtr", {"m_CachedPtr"}, true);
 
-    // List<T> defaults verified from any generic List class if available
-    Il2CppClass* listKlass = api::GetClass("mscorlib.dll", "System.Collections.Generic", "List`1");
-    if (listKlass) {
-        g_layout.list_items = ResolveField(listKlass, {"_items"});
-        g_layout.list_size = ResolveField(listKlass, {"_size"});
-    }
-
     // UILabel / UIWidget / UIFont
     Il2CppClass* uiWidgetKlass = api::GetClass("Assembly-CSharp.dll", "", "UIWidget");
     g_layout.uiWidget_width = TrackField(uiWidgetKlass, "UIWidget.mWidth", {"mWidth", "width"});
@@ -199,6 +193,7 @@ void ResolveAll() {
     g_layout.uiAtlas_spriteList = TrackField(uiAtlasKlass, "UIAtlas.mSprites", {"mSprites", "spriteList"});
 
     Il2CppClass* spdKlass = api::GetClass("Assembly-CSharp.dll", "", "UISpriteData");
+    g_layout.spriteDataClass = spdKlass;
     g_layout.spd_name = TrackField(spdKlass, "UISpriteData.name", {"name"});
     g_layout.spd_x = TrackField(spdKlass, "UISpriteData.x", {"x"});
     g_layout.spd_y = TrackField(spdKlass, "UISpriteData.y", {"y"});
@@ -358,7 +353,7 @@ bool EnsureStoryListLayout(void* list) {
         !field("Args", "System.Collections.Generic.List<System.String>", l.storyCmd_args, ref) ||
         !field("Category", "Elements.CommandCategory", l.storyCmd_category, category) ||
         !field("Number", "Elements.CommandNumber", l.storyCmd_number, number)) return false;
-    // Keep the open generic defaults used by DeleteFile and texture hooks untouched.
+    // Keep the story layout isolated from the general List<T> reader.
     l.storyItems = items;
     l.storySize = size;
     l.storyCmd_numberWidth = number;
@@ -377,8 +372,8 @@ bool IsUnityObjectAlive(const void* obj) {
     return GetUnityCachedPtr(obj) != nullptr;
 }
 
-static bool ReadHeader(const void* listObj, void** outItemsArray, int32_t* outCount,
-                       FieldOffset data, FieldOffset size) {
+bool ReadStoryListHeader(const void* listObj, void** outItemsArray, int32_t* outCount) {
+    const auto data = g_layout.storyItems, size = g_layout.storySize;
     if (!listObj || !data || !size) return false;
     void* items = *data.ConstPtr<void*>(listObj);
     const int32_t count = *size.ConstPtr<int32_t>(listObj);
@@ -389,12 +384,72 @@ static bool ReadHeader(const void* listObj, void** outItemsArray, int32_t* outCo
     return true;
 }
 
-bool ReadListHeader(const void* list, void** items, int32_t* count) {
-    return ReadHeader(list, items, count, g_layout.list_items, g_layout.list_size);
-}
+namespace {
+struct ListLayout {
+    Il2CppClass* klass;
+    FieldOffset items, size;
+};
 
-bool ReadStoryListHeader(const void* list, void** items, int32_t* count) {
-    return ReadHeader(list, items, count, g_layout.storyItems, g_layout.storySize);
+const char* ResolveListLayout(Il2CppClass* klass, ListLayout& layout) {
+    // A field on the open generic definition can resolve without a usable offset.
+    // Cache only validated closed-class metadata, never a managed object or its contents.
+    thread_local std::array<ListLayout, 4> cache{};
+    thread_local size_t next = 0;
+    for (const auto& entry : cache) {
+        if (entry.klass == klass) {
+            layout = entry;
+            return nullptr;
+        }
+    }
+    if (!api::il2cpp_class_instance_size) return "missing-instance-size";
+    auto data = ResolveField(klass, {"_items"});
+    auto size = ResolveField(klass, {"_size"});
+    if (!data || !size) return "unresolved-fields";
+    const size_t bytes = api::il2cpp_class_instance_size(klass);
+    auto fits = [bytes](size_t offset, size_t width, size_t alignment) {
+        return offset >= sizeof(Il2CppObject) && offset < 65536 && offset % alignment == 0 &&
+               offset <= bytes && width <= bytes - offset;
+    };
+    if (!fits(data.offset, sizeof(void*), alignof(void*))) return "invalid-items-offset";
+    if (!fits(size.offset, sizeof(int32_t), alignof(int32_t))) return "invalid-size-offset";
+    if (data.offset < size.offset + sizeof(int32_t) && size.offset < data.offset + sizeof(void*))
+        return "overlapping-fields";
+    layout = {klass, data, size};
+    cache[next++ % cache.size()] = layout;
+    return nullptr;
+}
+}  // namespace
+
+bool ReadListHeader(const void* list, Il2CppClass* expectedElement, void** items,
+                    int32_t* count, const char** rejection) {
+    auto reject = [rejection](const char* reason) {
+        if (rejection) *rejection = reason;
+        return false;
+    };
+    if (!list) return reject("null-list");
+    if (!expectedElement || !api::il2cpp_class_get_element_class) return reject("missing-element-metadata");
+    if (reinterpret_cast<uintptr_t>(list) % alignof(Il2CppObject)) return reject("misaligned-list");
+    auto klass = static_cast<const Il2CppObject*>(list)->klass;
+    if (!klass) return reject("null-list-class");
+    if (reinterpret_cast<uintptr_t>(klass) % alignof(void*)) return reject("misaligned-list-class");
+    ListLayout layout;
+    if (auto error = ResolveListLayout(klass, layout)) return reject(error);
+    auto array = *layout.items.ConstPtr<Il2CppArray*>(list);
+    const auto n = *layout.size.ConstPtr<int32_t>(list);
+    if (!array) return reject("null-items");
+    if (n < 0) return reject("negative-size");
+    if (reinterpret_cast<uintptr_t>(array) % alignof(Il2CppArray)) return reject("misaligned-items");
+    if (!array->klass) return reject("null-array-class");
+    if (reinterpret_cast<uintptr_t>(array->klass) % alignof(void*)) return reject("misaligned-array-class");
+    if (array->bounds) return reject("non-vector");
+    if (uintptr_t(n) > array->max_length) return reject("size-exceeds-capacity");
+    auto element = api::il2cpp_class_get_element_class(array->klass);
+    if (!element) return reject("null-element-class");
+    if (element != expectedElement) return reject("element-mismatch");
+    if (items) *items = array;
+    if (count) *count = n;
+    if (rejection) *rejection = nullptr;
+    return true;
 }
 
 }  // namespace eris::il2cpp::metadata

@@ -2,6 +2,7 @@
 #include "hooks/bundle_hook.h"
 #include "hooks/monster_probe.h"
 #include "il2cpp/il2cpp_api.h"
+#include "il2cpp/metadata_resolver.h"
 
 #include <cassert>
 #include <string>
@@ -46,6 +47,59 @@ void CopiedLists() {
     }
     assert(count == 2);
 }
+void ClosedListHeaders() {
+    using namespace il2cpp;
+    using metadata::ReadListHeader;
+    // The two classes intentionally disagree about field order. No open List exists.
+    struct Rows { Il2CppObject obj; Il2CppArray* items; int32_t size; };
+    struct Sizes { Il2CppObject obj; int32_t size; Il2CppArray* items; };
+    struct Layout { size_t items, size; uint32_t bytes; };
+    static Layout strings{offsetof(Rows, items), offsetof(Rows, size), sizeof(Rows)};
+    static Layout integers{offsetof(Sizes, items), offsetof(Sizes, size), sizeof(Sizes)};
+    api::il2cpp_class_get_field_from_name = [](Il2CppClass* c, const char* name) -> FieldInfo* {
+        auto layout = static_cast<Layout*>(c);
+        if (std::string_view(name) == "_items") return &layout->items;
+        if (std::string_view(name) == "_size") return &layout->size;
+        return nullptr;
+    };
+    api::il2cpp_field_get_offset = [](FieldInfo* f) { return *static_cast<size_t*>(f); };
+    api::il2cpp_class_instance_size = [](Il2CppClass* c) { return static_cast<Layout*>(c)->bytes; };
+    api::il2cpp_class_get_element_class = [](Il2CppClass* c) { return *static_cast<Il2CppClass**>(c); };
+
+    Il2CppClass* str = &strings, *i32 = &integers;
+    Il2CppArray lines{&str, nullptr, nullptr, 3}, heights{&i32, nullptr, nullptr, 1};
+    Rows rows{{&strings, nullptr}, &lines, 2};
+    Sizes sizes{{&integers, nullptr}, 1, &heights};
+    void* items = nullptr;
+    int32_t count = -1;
+    const char* reason = nullptr;
+    assert(ReadListHeader(&rows.obj, str, &items, &count) && items == &lines && count == 2);
+    assert(ReadListHeader(&sizes.obj, i32, &items, &count) && items == &heights && count == 1);
+    assert(!ReadListHeader(&rows.obj, i32, &items, &count, &reason));
+    assert(reason && std::string_view(reason) == "element-mismatch" && items == &heights && count == 1);
+    rows.size = 4;
+    assert(!ReadListHeader(&rows.obj, str, &items, &count, &reason));
+    assert(reason && std::string_view(reason) == "size-exceeds-capacity");
+    rows.size = 0;
+    assert(ReadListHeader(&rows.obj, str, &items, &count, &reason) && !reason && count == 0);
+
+    Layout bad = strings;
+    rows.obj.klass = &bad;
+    bad.items = bad.bytes;
+    assert(!ReadListHeader(&rows.obj, str, &items, &count, &reason));
+    assert(reason && std::string_view(reason) == "invalid-items-offset");
+    bad.items = strings.items + 1;
+    assert(!ReadListHeader(&rows.obj, str, &items, &count, &reason));
+    assert(reason && std::string_view(reason) == "invalid-items-offset");
+    bad.items = bad.size = strings.items;
+    assert(!ReadListHeader(&rows.obj, str, &items, &count, &reason));
+    assert(reason && std::string_view(reason) == "overlapping-fields");
+    api::il2cpp_class_get_field_from_name = nullptr;
+    api::il2cpp_field_get_offset = nullptr;
+    api::il2cpp_class_instance_size = nullptr;
+    api::il2cpp_class_get_element_class = nullptr;
+}
+
 void MonsterProbeParameters() {
     using namespace il2cpp::api;
     constexpr auto opaque = Parameter::ReferenceClass();
@@ -149,6 +203,7 @@ void MonsterProbeHelpers() {
 
 int main() {
     CopiedLists();
+    ClosedListHeaders();
     MonsterProbeParameters();
     MonsterProbeHelpers();
     // Synchronous continuation re-entry classification for StoryAuto.

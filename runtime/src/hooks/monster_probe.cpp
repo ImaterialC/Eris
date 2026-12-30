@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 
 namespace eris::hooks::monster {
 namespace {
@@ -37,6 +38,7 @@ DbRingBuffer g_dbRing;
 FieldOffset detailText, sizes, panel, clip, useFloat, floatX, floatY;
 Method hasCharacter;
 Il2CppClass* strings;
+Il2CppClass* integers;
 
 constexpr unsigned kDbLimit = 64, kOpenLimit = 72;
 
@@ -126,6 +128,7 @@ struct Weak {
 struct Block {
     Sample input;
     int rows = -1;
+    const char* rejection = nullptr;
     bool shadow = false, indent = false;
     int offset = -1;
 };
@@ -178,10 +181,12 @@ T Read(const void* owner, FieldOffset field, T fallback = {}) {
 }
 
 template<class T>
-const T* Items(Object* list, int& count) {
+const T* Items(Object* list, int& count, const char*& rejection) {
+    static_assert(std::is_same_v<T, String*> || std::is_same_v<T, int32_t>);
+    auto element = std::is_same_v<T, String*> ? strings : integers;
     void* items = nullptr;
     count = -1;
-    if (!metadata::ReadListHeader(list, &items, &count)) return nullptr;
+    if (!metadata::ReadListHeader(list, element, &items, &count, &rejection)) return nullptr;
     return static_cast<const T*>(metadata::ArrayData(items));
 }
 
@@ -219,7 +224,7 @@ Object* Split(void* opaque, String* input, bool flag, Method method) {
     b.shadow = shadowDepth != 0;
     b.indent = flag;
     auto result = split(opaque, input, flag, method);
-    auto rows = Items<String*>(result, b.rows);
+    auto rows = Items<String*>(result, b.rows, b.rejection);
     if (rows && b.rows > 0) {
         if (b.rows > static_cast<int>(trace.lines.size()) - trace.lineCount) {
             trace.truncated = true;
@@ -278,10 +283,12 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
 
     bool linked = Clock::now() < trace.expires && trace.list.matches(list);
     int count = -1;
-    auto rows = linked ? Items<String*>(list, count) : nullptr;
+    const char* rejection = "list-unmatched";
+    auto rows = linked ? Items<String*>(list, count, rejection) : nullptr;
     if (!rows || count < 0 || count > static_cast<int>(trace.lines.size())) {
-        log::Debug("[Monster] unit=%d open=%d listMatch=%d rows=%d skipped=1 truncated=%d",
-                   unit, open, linked, count, count > static_cast<int>(trace.lines.size()));
+        log::Debug("[Monster] unit=%d open=%d listMatch=%d rows=%d skipped=1 truncated=%d reason=%s",
+                   unit, open, linked, count, count > static_cast<int>(trace.lines.size()),
+                   rejection ? rejection : "row-limit");
         trace.clear();
         return initialize(self, list, enemy, unit, tags, method);
     }
@@ -301,9 +308,9 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
         }
         int first = FindBlock(b, rows, count);
         if (trace.emit())
-            log::Debug("[Monster] unit=%d open=%d block=%d shadow=%d indent=%d len=%d lf=%d prefix=%s hash=%08x lines=%d first=%d",
+            log::Debug("[Monster] unit=%d open=%d block=%d shadow=%d indent=%d len=%d lf=%d prefix=%s hash=%08x lines=%d first=%d%s%s",
                        unit, open, i, b.shadow, b.indent, b.input.length, b.input.breaks, b.input.prefix,
-                       b.input.hash, b.rows, first);
+                       b.input.hash, b.rows, first, b.rejection ? " reason=" : "", b.rejection ? b.rejection : "");
     }
 
     // Flush correlated DB returns observed prior to or during dialog construction.
@@ -341,10 +348,12 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
     trace.expires = Clock::now() + std::chrono::seconds(15);
 
     int n = -1;
-    auto heights = Items<int32_t>(Read<Object*>(self, sizes), n);
+    rejection = "invalid-plateSizeList-field";
+    auto heights = sizes ? Items<int32_t>(Read<Object*>(self, sizes), n, rejection) : nullptr;
     // Header/tag rows precede TEXT. Report the observed tail, never force pitch.
     int tail = heights && count > 0 && n >= count ? heights[n - 1] : -1;
-    log::Debug("[Monster] unit=%d open=%d plateSizes=%d lastPitch=%d", unit, open, n, tail);
+    log::Debug("[Monster] unit=%d open=%d plateSizes=%d lastPitch=%d%s%s", unit, open, n, tail,
+               rejection ? " reason=" : "", rejection ? rejection : "");
 }
 
 int Glyph(Object* font, char16_t code) {
@@ -653,7 +662,10 @@ void ObserveReturn(std::string_view table, int id, int column, const String* val
 void InstallProbe(std::string_view traceFileContent) {
     const auto& l = metadata::Layout();
     strings = api::GetClass("mscorlib.dll", "System", "String");
-    if (!strings || !l.list_items || !l.list_size || !api::il2cpp_gchandle_get_target ||
+    integers = api::GetClass("mscorlib.dll", "System", "Int32");
+    if (!strings || !api::il2cpp_class_get_field_from_name || !api::il2cpp_field_get_offset ||
+        !api::il2cpp_class_instance_size || !api::il2cpp_class_get_element_class ||
+        !api::il2cpp_gchandle_get_target ||
         !api::il2cpp_gchandle_free || !api::il2cpp_gchandle_new_weakref) {
         log::Warn("[Monster] Missing list metadata or weak handle support. Probe disabled.");
         return;
@@ -709,6 +721,8 @@ void InstallProbe(std::string_view traceFileContent) {
 
     detailText = metadata::TypedField(plate, "detailText", "Elements.CustomUILabel");
     sizes = metadata::TypedField(controller, "plateSizeList", "System.Collections.Generic.List<System.Int32>");
+    if (sizes && (sizes.offset % alignof(Object*) ||
+                  sizes.offset + sizeof(Object*) > api::il2cpp_class_instance_size(controller))) sizes = {};
     auto widget = api::GetClass("Assembly-CSharp.dll", "", "UIWidget");
     auto label = api::GetClass("Assembly-CSharp.dll", "", "UILabel");
     auto uiPanel = api::GetClass("Assembly-CSharp.dll", "", "UIPanel");
