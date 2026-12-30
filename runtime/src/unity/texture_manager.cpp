@@ -326,7 +326,7 @@ struct Sample {
     std::string name, scope, sha;
     int w = 0, h = 0;
     data::Sig8 pixels{};
-    bool read = false;
+    bool read = false, retryRead = false;
 };
 // Accessed only from guarded Unity main-thread hooks. A recycled native
 // address must still match the weak managed identity.
@@ -369,7 +369,9 @@ const data::ImageAsset* Duplicate(const std::string& name, void* src, const data
         s.name = name;
     }
     auto& sample = samples.at(key);
-    if (!fresh && (scope.empty() || scope==sample.scope)) {
+    if (scope.empty()) scope = sample.scope;
+    const bool retry = !fresh && scope==sample.scope && sample.retryRead;
+    if (!fresh && scope==sample.scope && !retry) {
         for (auto& row : rows) if (row.sha==sample.sha) return &row;
         return nullptr;
     }
@@ -385,6 +387,9 @@ const data::ImageAsset* Duplicate(const std::string& name, void* src, const data
         if (!sample.read) sample.read = ReadThumbnail(src,sample.pixels,error);
         if (sample.read) hit = data::MatchDuplicate(rows,name,scope,sample.w,sample.h,sample.pixels);
     }
+    // A newly bound texture may not be readable yet. Allow one more observation,
+    // never repeatedly sample a threshold/margin rejection on the getter path.
+    sample.retryRead = !retry && !sample.read && !hit.image;
     sample.sha = hit.image ? hit.image->sha : "";
     log::Info("[Texture] dup name=%s scope=%s %dx%d -> %s reason=%s best=%.3f second=%.3f margin=%.3f",
               name.c_str(),scope.empty() ? "-" : scope.c_str(),sample.w,sample.h,

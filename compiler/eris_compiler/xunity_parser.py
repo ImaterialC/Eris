@@ -16,6 +16,9 @@ from eris_compiler.guards import (
 )
 
 
+# Also rendered as standalone labels without a ConstText ID or hierarchy path.
+SHARED_UI_LABELS = frozenset({"閉じる", "オープニング"})
+
 MASTER_CATEGORIES = frozenset({
     "Character",
     "Item",
@@ -553,7 +556,7 @@ def _route_pair(
     is_credit = filename.lower() in CREDIT_FILENAMES
     if top_cat in MASTER_CATEGORIES:
         register(corpus.master_map, key, val, is_credit)
-        if filename.lower().startswith("1_names"):
+        if filename.lower().startswith("1_names") or key in SHARED_UI_LABELS:
             register(corpus.ui_map, key, val, is_credit)
         return
     if top_cat in DUAL_MASTER_UI_CATEGORIES or filename in DUAL_MASTER_UI_FILES:

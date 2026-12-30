@@ -41,7 +41,8 @@ bool UiRegex::Load(View json) {
         auto get=[&](const char* key){return yyjson_obj_get(row,key);};
         Rule r{};
         auto gram=Str(get("prefilter"));
-        if (Next(gram,0)==gram.size() || Next(gram,Next(gram,0))!=gram.size()) continue;
+        const bool single=Next(gram,0)==gram.size();
+        if (gram.empty() || Next(gram,Next(gram,0))!=gram.size()) continue;
         r.start=yyjson_is_true(get("start"));
         r.end=yyjson_is_true(get("end"));
         r.split=yyjson_is_true(get("is_splitter"));
@@ -59,11 +60,20 @@ bool UiRegex::Load(View json) {
         yyjson_arr_foreach(caps,j,m,item) {
             auto kind=Str(yyjson_arr_get(item,0)), repeat=Str(yyjson_arr_get(item,1));
             auto lazy=yyjson_arr_get(item,2);
+            const bool optional=repeat=="?" && kind.size()==2 && kind[0]==':' &&
+                ((kind[1]>='A' && kind[1]<='Z') || (kind[1]>='a' && kind[1]<='z'));
             valid &= !kind.empty() && yyjson_is_bool(lazy) && yyjson_is_str(yyjson_arr_get(item,1)) &&
-                     (repeat.empty() || repeat=="*" || repeat=="+");
+                     (repeat.empty() || repeat=="*" || repeat=="+" || optional);
             r.captures.push_back({kind,repeat,yyjson_is_true(lazy)});
         }
         if (!valid || !mandatory) continue;
+        if (single) {
+            if (!r.start || !r.end || gram<u8"\u4e00" || gram>u8"\u9fff" ||
+                r.literals.front()!=gram || r.captures.empty()) continue;
+            const auto& first=r.captures.front();
+            if (first.repeat!="+" || (first.kind!="\\d" && first.kind!=":0123456789" &&
+                first.kind!=":0123456789,.")) continue;
+        }
         byGram[gram].push_back(rules.size());
         rules.push_back(std::move(r));
     }
@@ -87,10 +97,11 @@ std::string UiRegex::Rule::Apply(View s, int& budget) const {
         while (limit<s.size() && Accept(cap.kind,s[limit])) {
             if (--budget<0) return false;
             limit=Next(s,limit);
-            if (cap.repeat.empty()) break;
+            if (cap.repeat.empty() || cap.repeat=="?") break;
         }
-        if (limit==pos && cap.repeat!="*") return false;
-        size_t first=cap.repeat=="*" ? pos : Next(s,pos);
+        const bool nullable=cap.repeat=="*" || cap.repeat=="?";
+        if (limit==pos && !nullable) return false;
+        size_t first=nullable ? pos : Next(s,pos);
         for (size_t at=cap.lazy ? first : limit; budget>0;) {
             values[group+1]=s.substr(pos,at-pos);
             if (self(self,group+1,at)) return true;
@@ -148,6 +159,8 @@ bool UiRegex::Translate(const std::string& input,std::string& out) {
         return !out.empty();
     }
     std::vector<size_t> candidates;
+    // A single Han character is indexed only at the start of an anchored numeric label.
+    if (auto it=byGram.find(input.substr(0,Next(input,0))); it!=byGram.end()) candidates=it->second;
     for (size_t i=0;i<input.size();) {
         auto j=Next(input,i);
         if (j==input.size()) break;

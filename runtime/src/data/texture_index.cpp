@@ -176,15 +176,22 @@ Decision Match(const Variants& variants, int w, int h, const Sig8& live, double 
 Decision MatchDuplicate(const Variants& variants, std::string_view name, const std::string& scope,
                         int width, int height, const Sig8& live) {
     const bool seven = scope.rfind("seven_eventdata_",0)==0;
-    // Lettering dominates the logo. CDN 10222 scores .194 vs .284, while
-    // buttons and boss art need a much tighter limit when an event is absent.
-    const bool logo = seven && name == "event_logo_00000";
+    const auto eventBundle = [&](std::string_view prefix) {
+        return scope.size() == prefix.size()+5 && scope.compare(0,prefix.size(),prefix)==0 &&
+               scope.find_first_not_of("0123456789",prefix.size()) == std::string::npos;
+    };
+    // Top and Story use different bundles. Both share the compiler's banner-derived ID.
+    const bool story = name == "obj_texture" && eventBundle("seven_eventstorytop_");
+    const bool logo = story || (name == "event_logo_00000" && eventBundle("seven_eventdata_"));
     auto hit = logo ? Match(variants,width,height,live,0.220,0.075)
                     : Match(variants,width,height,live);
     if (!hit.image) return hit;
     // 10207 and 10209 reuse the same lock background. Pixels cannot prove
     // ownership of that asset, including in older indexes without ID hints.
-    if (!CompatibleScope(variants,*hit.image,scope) ||
+    const bool compatible = story
+        ? CompatibleScope(variants,*hit.image,"seven_eventdata_" + scope.substr(scope.size()-5))
+        : CompatibleScope(variants,*hit.image,scope);
+    if (!compatible ||
         (seven && name == "Btn_SubContents_lockBack" && hit.image->eventScope != scope)) {
         hit.image = nullptr;
         hit.reason = "scope_mismatch";

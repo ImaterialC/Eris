@@ -19,7 +19,6 @@ std::string NormalizeSymbol(std::string_view value);
 std::u16string SelectMarker(std::u16string_view requested, const Coverage& covers);
 struct Row {
     std::u16string text;
-    int indent = 0;
 };
 std::vector<Row> Wrap(std::u16string_view source, bool shadow, std::u16string_view marker,
                       int width, const Measure& measure, char16_t arrow = u'►');
@@ -29,9 +28,6 @@ std::vector<Row> Wrap(std::u16string_view source, bool shadow, std::u16string_vi
 struct Layout {
     int width;
     int pitch;
-    struct Placement { int width; float offsetX; };
-    // A centered pivot moves half the removed width to keep the right edge fixed.
-    Placement Place(const Row& row) const { return {width - row.indent, row.indent * 0.5f}; }
     int Slot(int row) const { return row * pitch / 24; }
     int Inset(int row) const { return row * pitch % 24; }
     int Slots(int count) const { return (count * pitch + 23) / 24; }

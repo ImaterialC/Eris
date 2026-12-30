@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from eris_compiler.builders.assets import FontRegistry
-from eris_compiler.builders.ui_and_const import build_text_settings, build_ui_paths
+from eris_compiler.builders.ui_and_const import build_const_text, build_text_settings, build_ui_paths
 from eris_compiler.guards import has_unexpanded_backreferences, validate_placeholder_parity
 from eris_compiler.xunity_parser import (
     normalize_hierarchy_path,
@@ -12,6 +12,22 @@ from eris_compiler.xunity_parser import (
     split_unescaped_equals,
     unescape_xunity,
 )
+
+
+def test_shared_labels_keep_const_and_wildcard_routes(tmp_path: Path) -> None:
+    text = tmp_path / "Text"
+    (text / "Item").mkdir(parents=True)
+    (text / "Item/Growsphere.txt").write_text("閉じる=Close\n装備品=Equipment\n", encoding="utf-8")
+    (text / "en_story_titles.txt").write_text("オープニング=Opening\nあ=A\n物語=Story\n", encoding="utf-8")
+    corpus = parse_translation_corpus(tmp_path)
+    matcher = corpus.build_regex_matcher()
+    src = {"1755012092": "閉じる", "2005664118": "オープニング", "99999": "物語"}
+    _, matched, _ = build_const_text(src, None, corpus, matcher, tmp_path)
+    build_ui_paths(None, matched, corpus, matcher, tmp_path)
+    assert corpus.master_map["閉じる"] == "Close"
+    assert matched == set(src.values())
+    wildcard = json.loads((tmp_path / "ui_paths.json").read_text(encoding="utf-8"))["*"]
+    assert wildcard == {"閉じる": "Close", "オープニング": "Opening"}
 
 
 def test_credits_preserved_and_legacy_files_skipped(tmp_path: Path) -> None:

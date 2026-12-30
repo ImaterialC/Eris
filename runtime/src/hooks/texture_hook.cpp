@@ -36,6 +36,7 @@ UIAtlasGetTextureFn p_Atlas_get_texture = nullptr;
 UIAtlasGetMaterialFn p_Atlas_get_material = nullptr;
 UITextureSetTextureFn o_UITexture_set_mainTexture = nullptr;
 UITextureGetTextureFn o_UITexture_get_mainTexture = nullptr;
+const MethodInfo* widgetMarkChanged = nullptr;
 MaterialSetTextureFn o_Material_set_mainTexture = nullptr;
 MaterialSetTextureFn p_Material_set_mainTexture = nullptr;
 MaterialGetTextureFn p_Material_get_mainTexture = nullptr;
@@ -91,7 +92,10 @@ void Track(void* owner, void* texture, Slot slot, int id, const std::string& sha
     if (bindings.size()>=1024) return;
     auto weak=[](void* p){return api::il2cpp_gchandle_new_weakref(static_cast<Il2CppObject*>(p),false);};
     Binding b{weak(owner),weak(texture),slot,id,sha};
-    if (b.owner && b.texture) bindings.push_back(b);
+    if (b.owner && b.texture) {
+        bindings.push_back(b);
+        log::Info("[Texture] pending sha=%.12s slot=%d",sha.c_str(),static_cast<int>(slot));
+    }
     else Release(b);
 }
 
@@ -191,20 +195,32 @@ void HookId(void* self,int key,void* tex,const void* method) {
 }
 void Refresh(const Binding& b) {
     auto owner=Target(b.owner), tex=Target(b.texture);
-    if (!Alive(owner) || !Alive(tex)) return;
+    auto report=[&](const char* result) {
+        log::Info("[Texture] refresh sha=%.12s slot=%d result=%s",b.sha.c_str(),static_cast<int>(b.slot),result);
+    };
+    if (!Alive(owner) || !Alive(tex)) return report("expired");
     if (b.slot==Slot::Atlas) return ProcessAtlas(owner,tex);
     if (b.slot==Slot::Property) {
-        if (getId && setId && getId(owner,b.id,nullptr)==tex) {
-            auto rep=Swap(owner,tex,b.slot,b.id);
-            if (rep!=tex && Alive(owner)) setId(owner,b.id,rep,nullptr);
-        }
-        return;
+        if (!getId || !setId || getId(owner,b.id,nullptr)!=tex) return report("unbound");
+        auto rep=Swap(owner,tex,b.slot,b.id);
+        if (rep==tex || !Alive(owner)) return report("unavailable");
+        setId(owner,b.id,rep,nullptr);
+        return report(Alive(owner) && getId(owner,b.id,nullptr)==rep ? "applied" : "readback_failed");
     }
     auto get=b.slot==Slot::Widget ? o_UITexture_get_mainTexture : p_Material_get_mainTexture;
     auto set=b.slot==Slot::Widget ? o_UITexture_set_mainTexture : o_Material_set_mainTexture;
-    if (!get || !set || get(owner,nullptr)!=tex) return;
+    if (!get || !set || get(owner,nullptr)!=tex) return report("unbound");
     auto rep=Swap(owner,tex,b.slot);
-    if (rep!=tex && Alive(owner)) set(owner,rep,nullptr);
+    if (rep==tex || !Alive(owner)) return report("unavailable");
+    set(owner,rep,nullptr);
+    if (!Alive(owner) || get(owner,nullptr)!=rep) return report("readback_failed");
+    // The panel may already have batched the stock texture while the PNG was in flight.
+    if (b.slot==Slot::Widget && widgetMarkChanged && api::il2cpp_runtime_invoke) {
+        Il2CppObject* error=nullptr;
+        api::il2cpp_runtime_invoke(widgetMarkChanged,static_cast<Il2CppObject*>(owner),nullptr,&error);
+        if (error) return report("dirty_failed");
+    }
+    report("applied");
 }
 }  // namespace
 
@@ -284,12 +300,17 @@ bool Install() {
     hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "", "UISprite", "get_material", 0),
                   reinterpret_cast<void*>(&Hook_UISprite_get_material),
                   reinterpret_cast<void**>(&o_UISprite_get_material), "UISprite.get_material");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "", "UITexture", "set_mainTexture", 1),
-                  reinterpret_cast<void*>(&Hook_UITexture_set_mainTexture),
-                  reinterpret_cast<void**>(&o_UITexture_set_mainTexture), "UITexture.set_mainTexture");
-    hook::Install(api::GetMethodAddr("Assembly-CSharp.dll", "", "UITexture", "get_mainTexture", 0),
-                  reinterpret_cast<void*>(&Hook_UITexture_get_mainTexture),
-                  reinterpret_cast<void**>(&o_UITexture_get_mainTexture), "UITexture.get_mainTexture");
+    if (auto widget=api::GetClass("Assembly-CSharp.dll","","UITexture"))
+        widgetMarkChanged=api::Resolve(widget,"MarkAsChanged",false,"System.Void",{});
+    // If only one accessor was hooked, Refresh still needs its unhooked counterpart.
+    auto setter=api::GetMethodAddr("Assembly-CSharp.dll", "", "UITexture", "set_mainTexture", 1);
+    auto getter=api::GetMethodAddr("Assembly-CSharp.dll", "", "UITexture", "get_mainTexture", 0);
+    if (!hook::Install(setter,reinterpret_cast<void*>(&Hook_UITexture_set_mainTexture),
+                       reinterpret_cast<void**>(&o_UITexture_set_mainTexture), "UITexture.set_mainTexture"))
+        o_UITexture_set_mainTexture=reinterpret_cast<UITextureSetTextureFn>(setter);
+    if (!hook::Install(getter,reinterpret_cast<void*>(&Hook_UITexture_get_mainTexture),
+                       reinterpret_cast<void**>(&o_UITexture_get_mainTexture), "UITexture.get_mainTexture"))
+        o_UITexture_get_mainTexture=reinterpret_cast<UITextureGetTextureFn>(getter);
     hook::Install(api::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "Material", "set_mainTexture", 1),
                   reinterpret_cast<void*>(&Hook_Material_set_mainTexture),
                   reinterpret_cast<void**>(&o_Material_set_mainTexture), "Material.set_mainTexture");
