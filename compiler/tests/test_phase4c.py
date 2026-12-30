@@ -3,7 +3,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from eris_compiler.builders.dynamic import compile_rule
+from eris_compiler.builders.dynamic import compile_rule, compile_rules
 from eris_compiler.builders.textures import build_texture_index
 from eris_compiler.config import PackProfile
 
@@ -50,3 +50,16 @@ def test_ui_prefilter_and_capture_safety():
     assert compile_rule(r"残り(\d+)", "$2", False) is None
     assert compile_rule(r"残り(.+)+", "$1", False) is None
     assert compile_rule(r"残(\d+)", "$1", False) is None
+
+
+def test_event_regex_subset() -> None:
+    for pattern in (r"^第([0-9,.]+)話$", r"^第(\d+)話(R)?$"):
+        assert compile_rule(pattern, "Episode $1", False)["prefilter"] == "第"
+    assert compile_rule(r"^あ(\d+)話$", "$1", False) is None
+    assert compile_rule(r"^第(.+)話$", "$1", False) is None
+    period = r"^(?:期間限定|開催日時)([0-9/: ]+)～([0-9/: ]+)$"
+    rows = compile_rules(period, "Period$1 to $2", False)
+    assert [r["literals"] for r in rows] == [[p, s, ""] for p in ("期間限定", "開催日時") for s in "～~"]
+    assert all(r == compile_rule(r["pattern"], r["replacement"], False) for r in rows)
+    assert not compile_rules("^(?:甲乙|丙丁){2}$", "x", False)
+    assert not compile_rules("^(?:甲乙|丙丁|戊己)(?:一|二|三)$", "x", False)

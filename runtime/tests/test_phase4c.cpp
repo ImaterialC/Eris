@@ -49,6 +49,14 @@ int main() {
         for (size_t i = 0; i < live.size(); ++i) if (i%4 != 3) translated[i] = 173;
         assert(!data::Match(pair, 160, 64, translated).image);
         assert(data::MatchDuplicate(pair, "event_logo_00000", scope, 160, 64, translated).image == &pair[1]);
+        const auto story = data::BundleScope("seven_eventstorytop_10222.unity3d");
+        assert(data::MatchDuplicate(pair, "obj_texture", story, 160, 64, translated).image == &pair[1]);
+        assert(!data::MatchDuplicate(pair, "obj_texture", "seven_eventstorytop_10221", 160, 64, live).image);
+        assert(!data::MatchDuplicate(pair, "obj_texture", scope, 160, 64, translated).image);
+        assert(!data::MatchDuplicate({pair[1]}, "obj_texture", story, 160, 64, translated).image);
+        pair[1].eventScope = "seven_eventdata_10209";
+        assert(data::MatchDuplicate(pair, "event_logo_00000", pair[1].eventScope, 160, 64, live).image == &pair[1]);
+        assert(!data::MatchDuplicate(pair, "obj_texture", story, 160, 64, live).image);
         pair[0].signature.fill(250);
         auto close = data::Match(pair, 160, 64, live);
         assert(!close.image && close.second > 0 && std::string_view(close.reason) == "margin");
@@ -72,11 +80,21 @@ int main() {
 
     modules::UiRegex regex;
     assert(regex.Load(R"json([
+        {"literals":["第","話",""],"captures":[["\\d","+",false],[":R","?",false]],"prefilter":"第",
+         "start":true,"end":true,"replacement":"Episode $1$2"},
+        {"literals":["開催日時","~",""],"captures":[[":0123456789/: ","+",false],[":0123456789/: ","+",false]],
+         "prefilter":"開催","start":true,"end":true,"replacement":"Period$1 to $2"},
+        {"literals":["あ","話"],"captures":[["\\d","+",false]],"prefilter":"あ",
+         "start":true,"end":true,"replacement":"unsafe"},
         {"literals":["あと","日有効"],"captures":[["\\d","+",false]],"prefilter":"あと",
          "start":true,"end":true,"replacement":"$1 days left"},
         {"literals":["残り"],"captures":[],"prefilter":"残り","is_splitter":true,"replacement":"Left"}
     ])json"));
     std::string out;
+    assert(regex.Translate("第6話", out) && out == "Episode 6");
+    assert(regex.Translate("第1話R", out) && out == "Episode 1R");
+    assert(!regex.Translate("第1話RR", out) && !regex.Translate("あ2話", out) && !regex.Translate("5", out));
+    assert(regex.Translate("開催日時: 11/30 12:00~01/09 04:59", out) && out == "Period: 11/30 12:00 to 01/09 04:59");
     assert(regex.Translate("あと12日有効", out) && out == "12 days left");
     assert(regex.Translate("残り3 / 残り4", out) && out == "Left3 / Left4");
     assert(!regex.Translate("あとX日有効", out));

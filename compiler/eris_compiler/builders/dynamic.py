@@ -8,7 +8,9 @@ from pathlib import Path
 from eris_compiler.xunity_parser import ParsedCorpus
 
 # Flat captures only. No recursive groups, lookaround, alternation or pattern backrefs.
-_CAPTURE = re.compile(r"\((\\d|\\w|\\s|\.|\[(?:\\d|0-9|[.,% +\-])+\])([+*]?)(\??)\)")
+_CAPTURE = re.compile(r"\((\\d|\\w|\\s|\.|\[(?:\\d|0-9|[.,% +/:\-])+\])([+*]?)(\??)\)")
+_OPTIONAL = re.compile(r"\(([A-Za-z])\)\?")
+_CHOICE = re.compile(r"\(\?:([\w ～~]{1,32}(?:\|[\w ～~]{1,32}){1,7})\)")
 _REF = re.compile(r"\$(?:\{([0-9]+)\}|([0-9]+)|(&))")
 
 
@@ -31,6 +33,12 @@ def compile_rule(pattern: str, replacement: str, splitter: bool) -> dict | None:
     captures = []
     i = 0
     while i < len(body):
+        optional = _OPTIONAL.match(body, i)
+        if optional:
+            captures.append([":" + optional[1], "?", False])
+            literals.append("")
+            i = optional.end()
+            continue
         match = _CAPTURE.match(body, i)
         if match:
             kind, repeat, lazy = match.groups()
@@ -57,7 +65,13 @@ def compile_rule(pattern: str, replacement: str, splitter: bool) -> dict | None:
         literals[-1] += c
         i += 1
     gram = max(literals, key=len)[:2]
-    if len(gram) != 2 or len(captures) != compiled.groups:
+    if len(captures) != compiled.groups:
+        return None
+    if len(gram) != 2 and not (
+        start and end and len(gram) == 1 and literals[0] == gram and "\u4e00" <= gram <= "\u9fff"
+        and captures and captures[0][0] in (r"\d", ":0123456789", ":0123456789,.")
+        and captures[0][1] == "+"
+    ):
         return None
     if "$" in _REF.sub("", replacement):
         return None
@@ -67,9 +81,37 @@ def compile_rule(pattern: str, replacement: str, splitter: bool) -> dict | None:
                 start=start, end=end, literals=literals, captures=captures)
 
 
+def compile_rules(pattern: str, replacement: str, splitter: bool) -> list[dict]:
+    """Keep source priority and emit only independently valid flat rules."""
+    if len(pattern.encode()) > 1024:
+        return []
+    variants = [""]
+    cursor = 0
+    if pattern.startswith("^") and pattern.endswith("$"):
+        # Event periods use both separators on device. Limit aliases to date captures.
+        pattern = pattern.replace("([0-9/: ]+)～([0-9/: ]+)", "([0-9/: ]+)(?:～|~)([0-9/: ]+)")
+        for choice in _CHOICE.finditer(pattern):
+            if pattern[choice.start()-1] == "\\" or pattern[choice.end()] in "*+?{":
+                return []
+            options = choice[1].split("|")
+            if len(variants) * len(options) > 8:
+                return []
+            variants = [v + pattern[cursor:choice.start()] + opt for v in variants for opt in options]
+            cursor = choice.end()
+    rows = []
+    for variant in variants:
+        row = compile_rule(variant + pattern[cursor:], replacement, splitter)
+        if row is None:
+            return []
+        rows.append(row)
+    return rows
+
+
 def build_dynamic(en: Path, core: Path, corpus: ParsedCorpus) -> dict[str, int]:
     rules = [row for rule in corpus.regex_rules
-             if (row := compile_rule(rule.pattern_str, rule.replacement, rule.is_splitter))]
+             for row in compile_rules(rule.pattern_str, rule.replacement, rule.is_splitter)]
+    if len(rules) > 8192:
+        raise ValueError("Expanded UI rules exceed the runtime limit")
     aliases: dict[str, list[str]] = {}
     path = en / "Other/unit_names.txt"
     if path.is_file():

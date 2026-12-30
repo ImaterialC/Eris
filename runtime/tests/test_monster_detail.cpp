@@ -10,12 +10,12 @@ int main() {
     auto unit = [](char16_t) { return 1; };
     auto rows = Wrap(u"・one two", true, u"►", 6, unit);
     assert(rows.size() == 2 && rows[0].text == u"► one");
-    assert(rows[1].indent == 2 && rows[1].text == u"two");
+    assert(rows[1].text == u"  two");
     rows = Wrap(u"► one two\n\n・four\nend", false, u"*", 6, unit);
-    assert(rows.size() == 5 && rows[1].indent == 2 && rows[2].text.empty());
-    assert(rows[3].text == u"・ four" && rows[4].text == u"end" && !rows[4].indent);
+    assert(rows.size() == 5 && rows[1].text == u"  two" && rows[2].text.empty());
+    assert(rows[3].text == u"・ four" && rows[4].text == u"end");
     rows = Wrap(u"・►abcdef", true, u"*", 5, unit, u'>');
-    assert(rows.size() == 2 && rows[0].text == u"> abc" && rows[1].text == u"def");
+    assert(rows.size() == 2 && rows[0].text == u"> abc" && rows[1].text == u"  def");
     assert(SelectMarker(u"•", [](char16_t c) { return c == u'►'; }) == u"►");
     assert(SelectMarker(u"►", [](char16_t c) { return c < 128; }) == u">");
     assert(SelectMarker(u"►", [](char16_t) { return false; }).empty());
@@ -25,13 +25,7 @@ int main() {
     auto shadow = Wrap(u"・Jun strikes", true, u"►", 64, [](char16_t ch) {
         return ch == u'►' ? 15 : 6;
     });
-    assert(shadow.size() == 2 && shadow[1].text == u"strikes");
-    auto first = layout.Place(shadow[0]);
-    auto next = layout.Place(shadow[1]);
-    assert(first.width == layout.width && first.offsetX == 0);
-    assert(next.offsetX - next.width * 0.5f == 21 - first.width * 0.5f);
-    assert(next.offsetX + next.width * 0.5f == first.width * 0.5f);
-    assert(layout.Place(Row{u"plain"}).offsetX == 0);
+    assert(shadow.size() == 2 && shadow[1].text == u"   strikes");
     assert(Fit(566, 520, 20, 3).width == 536);
     assert(layout.width == 538 && layout.pitch == 30);
     assert(layout.Slot(7) * 24 + layout.Inset(7) == 210 && layout.Slots(9) == 12);

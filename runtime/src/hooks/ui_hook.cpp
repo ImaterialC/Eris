@@ -329,7 +329,10 @@ void RestoreLayout(Il2CppObject* lbl, TrackedLabelInfo& info) {
 
     if (info.hasAppliedOffset && info.hasOrigLocalPos && p_Component_get_transform && p_Transform_set_localPosition) {
         if (auto trans = p_Component_get_transform(lbl, nullptr); metadata::IsUnityObjectAlive(trans)) {
-            SetLabelPosition(trans, info.origLocalPos, info.monster.has_value());
+            auto pos = info.origLocalPos;
+            if (info.monster && p_Transform_get_localPosition)
+                pos.x = p_Transform_get_localPosition(trans, nullptr).x;
+            SetLabelPosition(trans, pos, info.monster.has_value());
         }
         info.hasAppliedOffset = false;
     }
@@ -479,6 +482,7 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
                 if (setting.hasOffsetX) pos.x += setting.offsetX;
                 if (setting.hasOffsetY) pos.y += setting.offsetY;
                 auto current = p_Transform_get_localPosition(trans, nullptr);
+                if (info.monster) pos.x = current.x;
                 if (current.x != pos.x || current.y != pos.y) {
                     SetLabelPosition(trans, pos, info.monster.has_value());
                     if (info.monster) dirty = true;
@@ -682,7 +686,7 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
 
     if (cfg.enable_ui_translation) {
         std::string cand;
-        if (!hierarchyPath.empty() && store.TranslateUIPath(hierarchyPath, currentStr, cand) &&
+        if (store.TranslateUIPath(hierarchyPath, currentStr, cand) &&
             acceptCandidate(cand)) {
             targetText = std::move(cand);
             shouldTranslate = true;
@@ -849,7 +853,7 @@ void Hook_CustomUILabel_SetText(Il2CppObject* self, Il2CppString* str, void* arg
                 if (o_CustomUILabel_SetText) o_CustomUILabel_SetText(self, str, args, method);
                 return;
             }
-            bool found = (!path.empty() && store.TranslateUIPath(path, strUtf8, candidate));
+            bool found = store.TranslateUIPath(path, strUtf8, candidate);
             if (!found) {
                 int32_t cid = 0;
                 if (ReadCustomLabelTextId(self, cid) && cid != 0) {
@@ -896,7 +900,8 @@ void Hook_UIText_set_text(Il2CppObject* self, Il2CppString* value, const void* m
             const std::string path = ComputeHierarchyPath(self);
             std::string translated;
             if (cfg.enable_ui_translation &&
-                ((!path.empty() && store.TranslateUIPath(path, orig, translated)) ||
+                (store.TranslateUIPath(path, orig, translated) ||
+                 (cfg.ui_regex && modules::Builtins().Regex().Translate(orig, translated)) ||
                  (cfg.enable_story_translation && story::AllowUiFallback() && store.TranslateStoryFallback(orig, translated))) &&
                 !text::HasIntroducedPlaceholder(orig, translated)) {
                 store.RecordTranslatedOutput(translated);

@@ -14,7 +14,7 @@ from eris_compiler.guards import (
     is_short_or_kana_row,
     validate_placeholder_parity,
 )
-from eris_compiler.xunity_parser import ParsedCorpus, RegexMatcher
+from eris_compiler.xunity_parser import SHARED_UI_LABELS, ParsedCorpus, RegexMatcher
 
 
 @dataclass
@@ -123,7 +123,7 @@ def build_ui_paths(
     for jp_k, tr_v in sorted(corpus.ui_map.items()):
         is_credit = jp_k in corpus.credit_keys
         if not is_credit:
-            if jp_k in matched_const_jp:
+            if jp_k in matched_const_jp and jp_k not in SHARED_UI_LABELS:
                 continue
             if is_short_or_kana_row(jp_k) or is_dynamic_ui_entry("*", jp_k):
                 continue

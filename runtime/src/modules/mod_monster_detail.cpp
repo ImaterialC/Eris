@@ -60,9 +60,20 @@ std::vector<Row> Wrap(std::u16string_view source, bool shadow, std::u16string_vi
             indent += advance;
         }
         if (indent >= width) return {};
+        // The controller can reposition recycled plates. Keep the hanging indent
+        // in the text and budget the actual padding at this font's space advance.
+        std::u16string padding;
+        int padded = 0;
+        if (indent && !line.empty()) {
+            const int space = measure(u' ');
+            if (space <= 0) return {};
+            const int count = std::max(1, (indent + (space - 1) / 2) / space);
+            padding.assign(count, u' ');
+            padded = count * space;
+        }
         bool first = true;
         do {
-            int used = indent;
+            int used = first ? indent : padded;
             size_t pos = 0, split = 0;
             bool heading = false;
             for (; pos < line.size(); ++pos) {
@@ -80,7 +91,7 @@ std::vector<Row> Wrap(std::u16string_view source, bool shadow, std::u16string_vi
             if (!pos && !line.empty()) return {};
             auto chunk = line.substr(0, pos);
             while (!chunk.empty() && chunk.back() == u' ') chunk.remove_suffix(1);
-            rows.push_back({(first ? prefix : std::u16string{}) + std::u16string(chunk), first ? 0 : indent});
+            rows.push_back({(first ? prefix : padding) + std::u16string(chunk)});
             if (arrow != u'►') std::replace(rows.back().text.begin(), rows.back().text.end(), u'►', arrow);
             first = false;
             line.remove_prefix(pos);

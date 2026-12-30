@@ -426,12 +426,13 @@ struct RowPlan {
         auto& s = base.setting;
         s.font = rule.font;
         s.hasFontSize = s.hasWidth = s.hasHeight = s.hasOverflow = s.hasMaxLines = true;
-        s.hasOffsetX = s.hasOffsetY = s.hasAlignment = s.hasEllipsis = true;
+        s.hasOffsetY = s.hasAlignment = s.hasEllipsis = true;
         s.hasSpacingX = rule.hasSpacingX;
         s.hasSpacingY = rule.hasSpacingY;
         s.spacingX = rule.spacingX;
         s.spacingY = rule.spacingY;
         s.fontSize = size;
+        s.width = layout.width;
         s.height = layout.pitch + 4;
         s.overflow = 1; // ClampContent. The measured rows must never shrink.
         s.maxLines = 1;
@@ -508,9 +509,6 @@ struct Replacement {
         for (auto& line : lines) {
             if (!pad(plan.layout.Slot(index))) return false;
             auto& s = style.setting;
-            const auto placement = plan.layout.Place(line);
-            s.width = placement.width;
-            s.offsetX = placement.offsetX;
             s.offsetY = -plan.layout.Inset(index) - (plan.layout.pitch - 24) * 0.5f;
             if (line.text.empty()) line.text = u" ";
             if (!Append(api::Utf8ToString(utf::Utf16ToUtf8(line.text)), &style)) return false;
