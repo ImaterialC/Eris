@@ -317,6 +317,7 @@ def build_texture_index(en: Path, core: Path, profile: PackProfile, commit: str,
             if key.strip() == "NamePrefixes":
                 index["alpha_prefixes"] = [s.strip() for s in value.split(",") if s.strip()]
     groups: dict[str, list[Path]] = {}
+    event_ids: dict[Path, set[str]] = {}
     uv: dict[str, str] = {}
     count = 0
 
@@ -336,6 +337,11 @@ def build_texture_index(en: Path, core: Path, profile: PackProfile, commit: str,
                 hint = path.parent.relative_to(en / "Texture").as_posix().lower()
                 event = re.fullmatch(r"event/(\d+)(?: [^/]*)?", hint)
                 scope = f"event/{int(event[1])}" if event else hint
+                # Sequential folder numbers are not game IDs. Only an unambiguous
+                # event banner, teaser or circle button can supply the extra hint.
+                ids = event_ids.get(path.parent, set())
+                if len(ids) == 1:
+                    row["event_scope"] = f"seven_eventdata_{next(iter(ids))}"
                 row.update(id=rel, sig8=thumb.tobytes().hex(), scope_hint=hint, bundle_scope=scope,
                            xunity_hash=_strip_hash_suffix(path.stem)[1])
         if offline:
@@ -371,6 +377,12 @@ def build_texture_index(en: Path, core: Path, profile: PackProfile, commit: str,
                     else:
                         groups.setdefault(name, []).append(path)
                 else:
+                    if path.parent.parent == en / "Texture/Event":
+                        token = re.fullmatch(
+                            r"(?:(?:revival_)?event_(?:banner|teaser)|btn_circle_event)_(1[0-9]{4})", name, re.I
+                        )
+                        if token:
+                            event_ids.setdefault(path.parent, set()).add(token[1])
                     groups.setdefault(name, []).append(path)
     for name, row in index["atlases"].items():
         row["json_file"] = uv.get(name)

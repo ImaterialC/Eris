@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import dev.imaterial.cornelia.eris.BuildConfig
 import dev.imaterial.cornelia.eris.core.dex.DexInjector
+import dev.imaterial.cornelia.eris.core.pack.PackManifest
 import dev.imaterial.cornelia.eris.core.pack.PackProgress
 import dev.imaterial.cornelia.eris.core.pack.PackProgressUnit
 import dev.imaterial.cornelia.eris.core.pipeline.ErisPatchPipeline
@@ -16,12 +17,32 @@ import dev.imaterial.cornelia.eris.data.StorageMode
 import dev.imaterial.cornelia.eris.installer.InstalledGame
 import dev.imaterial.cornelia.eris.installer.SessionPackageInstaller
 import dev.imaterial.cornelia.eris.installer.SignaturePreflightCheck as Signature
+import dev.imaterial.cornelia.eris.storage.PackCapabilities
 import dev.imaterial.cornelia.eris.storage.StorageAccessManager
 import dev.imaterial.cornelia.eris.storage.copyDocument
 import dev.imaterial.cornelia.eris.unpack.SenbeiJniUnpacker
 import java.io.File
 import java.security.MessageDigest
 import java.util.zip.ZipFile
+
+private val PackManifest.indexedTextures: Boolean
+    get() = capabilities?.texturesIndex == true || counts.texturesIndex > 0
+
+internal fun PackManifest.completeEnglish() =
+    language.equals("en", ignoreCase = true) && capabilities?.fullStories == true &&
+        (tiers?.textures != null || indexedTextures)
+
+internal fun PackManifest.confirmEnglish(installed: PackCapabilities?, indexValid: (String) -> Boolean): Boolean {
+    val state = installed?.state ?: return false
+    val packTiers = tiers ?: return false
+    if (state.packId != id || state.version != version || state.coreSha256 != packTiers.core.sha256) return false
+    val stories = installed.androidStoryBundles ?: return false
+    val expected = capabilities?.androidStoryBundles
+    if (stories <= 0 || (expected != null && stories != expected)) return false
+    val legacy = packTiers.textures
+    return (legacy != null && state.texturesEnabled && state.texturesSha256 == legacy.sha256) ||
+        (indexedTextures && indexValid(packTiers.core.checksumsFile))
+}
 
 internal class GameSetup(
     private val context: Context,
@@ -65,6 +86,7 @@ internal class GameSetup(
                 if (recorded != null && installed.runtimeSha256 == receipts.getString("runtime", null)) {
                     recorded
                 } else {
+                    step(2, "Checking Track B release metadata")
                     val release = ErisGameRelease.fetch(pin)
                     check(installed.runtimeSha256 == release.runtimeSha256) {
                         "Use Install / Update All to match the Track B runtime first"
@@ -77,6 +99,8 @@ internal class GameSetup(
         }
 
         val archive = File(dir, "game.apk")
+        if (trackB) step(2, "Checking Track B release metadata")
+        else if (original == null) step(2, "Checking APKPure game metadata")
         val release = if (trackB) ErisGameRelease.fetch(pin) else null
         val source = ApkPureClient()
         val stock = if (!trackB && original == null) source.fetchLatestMetadata() else null
@@ -163,7 +187,7 @@ internal class GameSetup(
         report(PackProgress(title, offset + 1, offset + 6, "Checking English pack"), true)
         check(storage.hasAccess()) { "Grant storage access and resume English setup" }
         val previous = storage.installed()?.state
-        var expectedStories: Int? = null
+        var expected: PackManifest? = null
         storage.install(AppPreferences.DEFAULT_REPO, null, emptyList(), includeTextures = true,
             runtimeVersion = runtime,
             onProgress = { p ->
@@ -173,14 +197,12 @@ internal class GameSetup(
             validateManifest = { pack ->
                 check(previous == null || previous.packId == pack.id) { "Review pack replacement in Packs first" }
                 check(pack.language.equals("en", ignoreCase = true)) { "Expected an English pack" }
-                expectedStories = pack.capabilities?.androidStoryBundles
-                check(pack.capabilities?.fullStories == true && pack.tiers?.textures != null) {
+                check(pack.completeEnglish()) {
                     "English release lacks full stories or textures"
                 }
+                expected = pack
             }, log = log)
-        val result = storage.installed()
-        check(result?.state?.texturesEnabled == true && (result.androidStoryBundles ?: 0) > 0 &&
-            (expectedStories == null || result.androidStoryBundles == expectedStories)) {
+        check(expected?.confirmEnglish(storage.installed(), storage::validTextureIndex) == true) {
             "Could not confirm full stories and textures"
         }
         prefs.textures = true

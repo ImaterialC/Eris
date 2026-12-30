@@ -12,6 +12,7 @@ struct ImageAsset {
     std::string path, sha, scope;
     int size = 0, width = 0, height = 0;
     Sig8 signature{};
+    std::string eventScope;
 };
 using Variants = std::vector<ImageAsset>;
 struct TextureIndex {
@@ -24,10 +25,14 @@ struct TextureIndex {
 };
 struct Decision {
     const ImageAsset* image = nullptr;
-    double distance = 1, margin = 0;
+    double distance = -1, margin = 0, second = -1;
+    const char* reason = "dim_mismatch";
 };
 std::string BundleScope(std::string name);
 const ImageAsset* Scoped(const Variants& variants, const std::string& scope);
+inline constexpr double MaxTextureDistance = 0.085;
 Decision Match(const Variants& variants, int width, int height, const Sig8& live,
-               double max_distance = 0.075, double min_margin = 0.025);
+               double max_distance = MaxTextureDistance, double min_margin = 0.045);
+Decision MatchDuplicate(const Variants& variants, std::string_view name, const std::string& scope,
+                        int width, int height, const Sig8& live);
 }  // namespace eris::data

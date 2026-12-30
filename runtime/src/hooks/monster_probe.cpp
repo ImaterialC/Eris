@@ -304,7 +304,7 @@ struct Root {
 };
 
 struct BoundRow {
-    Weak text;
+    Weak text, label;
     ui::MonsterRow style;
 };
 struct RowBindings {
@@ -312,8 +312,16 @@ struct RowBindings {
     std::vector<BoundRow> rows;
 
     void clear() {
+        Scope scope(trace.sampling); // MarkAsChanged can enter other UI hooks.
         controller.reset();
-        for (auto& row : rows) row.text.reset();
+        for (auto& row : rows) {
+            row.text.reset();
+            if (row.label.handle) {
+                auto label = api::il2cpp_gchandle_get_target(row.label.handle);
+                row.label.reset();
+                if (label) ui::FinishMonsterRow(label, false);
+            }
+        }
         rows.clear();
     }
 };
@@ -500,8 +508,9 @@ struct Replacement {
         for (auto& line : lines) {
             if (!pad(plan.layout.Slot(index))) return false;
             auto& s = style.setting;
-            s.width = plan.layout.width - line.indent;
-            s.offsetX = line.indent * 0.5f;
+            const auto placement = plan.layout.Place(line);
+            s.width = placement.width;
+            s.offsetX = placement.offsetX;
             s.offsetY = -plan.layout.Inset(index) - (plan.layout.pitch - 24) * 0.5f;
             if (line.text.empty()) line.text = u" ";
             if (!Append(api::Utf8ToString(utf::Utf16ToUtf8(line.text)), &style)) return false;
@@ -573,8 +582,8 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
     if (!uiThread || trace.inInit || trace.sampling || building)
         return initialize(self, list, enemy, unit, tags, method);
 
-    if (bindings.controller.handle) bindings.clear();
     const bool active = Active();
+    if (bindings.controller.handle) bindings.clear();
     trace.logging = diagnostics && g_filter.AllowsDialog(unit, enemy);
     if (!active && !trace.logging) {
         trace.clear();
@@ -707,19 +716,27 @@ void SampleLabel(Object* plate, int row, const char* stage) {
 
 void SetText(Object* self, String* text, Method method) {
     Object* label = nullptr;
-    if (uiThread && !building && !trace.sampling && Active() && metadata::IsUnityObjectAlive(self)) {
+    if (uiThread && !building && !trace.sampling && detailText && metadata::IsUnityObjectAlive(self)) {
         label = Read<Object*>(self, detailText);
         if (!metadata::IsUnityObjectAlive(label) || label->klass != metadata::Layout().customUILabelClass)
             label = nullptr;
+        if (label && !Active()) {
+            ui::FinishMonsterRow(label, false);
+            label = nullptr;
+        }
         if (label) {
-            for (const auto& row : bindings.rows) {
+            for (auto& row : bindings.rows) {
                 if (row.text.matches(text)) {
                     Scope scope(trace.sampling);
+                    if (!row.label.matches(label)) row.label.reset(label);
                     ui::BindMonsterRow(label, api::StringToUtf8(text), &row.style);
-                    return setText(self, text, method);
+                    setText(self, text, method);
+                    if (metadata::IsUnityObjectAlive(self) && Read<Object*>(self, detailText) == label)
+                        ui::FinishMonsterRow(label, Active());
+                    return;
                 }
             }
-            ui::BindMonsterRow(label, {}, nullptr);
+            ui::FinishMonsterRow(label, false);
         }
     }
     if (!uiThread || !trace.unit || building || trace.sampling ||
@@ -947,8 +964,9 @@ void PanelTick() {
     if (!enabled.load(std::memory_order_acquire)) return;
     uiThread = true;
     if (!trace.inInit && !trace.sampling && bindings.controller.handle &&
-        !LiveController(api::il2cpp_gchandle_get_target(bindings.controller.handle)))
+        (!Active() || !LiveController(api::il2cpp_gchandle_get_target(bindings.controller.handle)))) {
         bindings.clear();
+    }
     if (!building && !trace.inInit && !trace.sampling && trace.expires != Clock::time_point{} &&
         Clock::now() >= trace.expires) trace.clear();
 }

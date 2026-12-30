@@ -82,6 +82,8 @@ GetParentFn p_Transform_get_parent = nullptr;
 GetNameFn p_Object_get_name = nullptr;
 GetLocalPositionFn p_Transform_get_localPosition = nullptr;
 SetLocalPositionFn p_Transform_set_localPosition = nullptr;
+const MethodInfo* rowSetPosition = nullptr;
+const MethodInfo* rowMarkChanged = nullptr;
 GetGameObjectFn p_Component_get_gameObject = nullptr;
 GetActiveSelfFn p_GameObject_get_activeSelf = nullptr;
 
@@ -289,6 +291,17 @@ void CaptureLayout(Il2CppObject* lbl, LabelLayoutSnapshot& out) {
     out.valid = true;
 }
 
+void SetLabelPosition(Il2CppObject* transform, Vector3 pos, bool monsterRow) {
+    if (monsterRow && rowSetPosition && api::il2cpp_runtime_invoke) {
+        void* args[] = {&pos};
+        Il2CppObject* error = nullptr;
+        api::il2cpp_runtime_invoke(rowSetPosition, transform, args, &error);
+        if (!error) return;
+        log::Warn("[Monster] invoke_failed=Transform.set_localPosition");
+    }
+    p_Transform_set_localPosition(transform, pos, nullptr);
+}
+
 void RestoreLayout(Il2CppObject* lbl, TrackedLabelInfo& info) {
     if (!info.cachedPtr || info.cachedPtr != metadata::GetUnityCachedPtr(lbl)) return;
     const auto& L = metadata::Layout();
@@ -316,7 +329,7 @@ void RestoreLayout(Il2CppObject* lbl, TrackedLabelInfo& info) {
 
     if (info.hasAppliedOffset && info.hasOrigLocalPos && p_Component_get_transform && p_Transform_set_localPosition) {
         if (auto trans = p_Component_get_transform(lbl, nullptr); metadata::IsUnityObjectAlive(trans)) {
-            p_Transform_set_localPosition(trans, info.origLocalPos, nullptr);
+            SetLabelPosition(trans, info.origLocalPos, info.monster.has_value());
         }
         info.hasAppliedOffset = false;
     }
@@ -466,8 +479,10 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
                 if (setting.hasOffsetX) pos.x += setting.offsetX;
                 if (setting.hasOffsetY) pos.y += setting.offsetY;
                 auto current = p_Transform_get_localPosition(trans, nullptr);
-                if (current.x != pos.x || current.y != pos.y)
-                    p_Transform_set_localPosition(trans, pos, nullptr);
+                if (current.x != pos.x || current.y != pos.y) {
+                    SetLabelPosition(trans, pos, info.monster.has_value());
+                    if (info.monster) dirty = true;
+                }
                 info.hasAppliedOffset = true;
             }
         }
@@ -616,7 +631,7 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
             }
         }
         if (info.monster) {
-            if (currentStr == info.lastAppliedText) {
+            if (currentStr == info.lastAppliedText && modules::Builtins().MonsterStatus() == modules::Health::Ready) {
                 ApplyTextSettingsToLabel(self, info, true);
                 return nullptr;
             }
@@ -773,11 +788,12 @@ void Hook_UILabel_ProcessText2(Il2CppObject* self, bool legacyMode, bool full, c
     o_UILabel_ProcessText2(self, legacyMode, full, method);
     // Some CustomUILabel paths restore prefab fields during processing. Only
     // reassert the active binding on actual drift, without recursing ProcessText.
-    if (!cached || cached != metadata::GetUnityCachedPtr(self) || !L.uiLabel_text ||
-        (beforeSize == size() && beforeFont == font())) return;
+    if (!cached || cached != metadata::GetUnityCachedPtr(self) || !L.uiLabel_text) return;
     std::lock_guard<std::mutex> lock(g_trackedMutex);
     auto it = g_trackedLabels.find(self);
     if (it == g_trackedLabels.end() || it->second.cachedPtr != cached || !it->second.hasAppliedSettings) return;
+    // Plate processing can reset width or position without changing the font.
+    if (!it->second.monster && beforeSize == size() && beforeFont == font()) return;
     auto current = *L.uiLabel_text.Ptr<Il2CppString*>(self);
     if (current && it->second.lastAppliedText == api::StringToUtf8(current))
         ApplyTextSettingsToLabel(self, it->second, true);
@@ -1047,6 +1063,33 @@ void BindMonsterRow(void* label, const std::string& value, const MonsterRow* sty
     ApplyTextSettingsToLabel(lbl, info, true);
 }
 
+void FinishMonsterRow(void* label, bool active) {
+    auto lbl = static_cast<Il2CppObject*>(label);
+    if (!metadata::IsUnityObjectAlive(lbl)) return;
+    {
+        std::lock_guard<std::mutex> lock(g_trackedMutex);
+        auto it = g_trackedLabels.find(lbl);
+        if (it == g_trackedLabels.end() || !it->second.monster ||
+            it->second.cachedPtr != metadata::GetUnityCachedPtr(lbl)) return;
+        const auto& L = metadata::Layout();
+        auto text = L.uiLabel_text ? *L.uiLabel_text.Ptr<Il2CppString*>(lbl) : nullptr;
+        if (active && text && api::StringToUtf8(text) == it->second.lastAppliedText) {
+            // Reuse the original plate snapshot, never accumulate offsets.
+            ApplyTextSettingsToLabel(lbl, it->second, true);
+        } else {
+            RestoreLayout(lbl, it->second);
+            g_trackedLabels.erase(it);
+        }
+    }
+    // Raw mWidth preserves the measured pixel width. Notify NGUI even if
+    // set_text skipped equal strings. Its callbacks can re-enter ProcessText.
+    if (rowMarkChanged && api::il2cpp_runtime_invoke) {
+        Il2CppObject* error = nullptr;
+        api::il2cpp_runtime_invoke(rowMarkChanged, lbl, nullptr, &error);
+        if (error) log::Warn("[Monster] invoke_failed=UILabel.MarkAsChanged");
+    }
+}
+
 void SetStoryLabels(void* textLabel, void* nameLabel) {
     std::lock_guard<std::mutex> lock(g_storyLabelsMutex);
     g_storyTextLabel = textLabel;
@@ -1133,6 +1176,11 @@ bool Install() {
         api::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject", "get_activeSelf", 0));
 
     auto label = api::GetClass("Assembly-CSharp.dll", "", "UILabel");
+    rowMarkChanged = api::Resolve(label, "MarkAsChanged", false, "System.Void", {});
+    rowSetPosition = api::Resolve(api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Transform"),
+                                  "set_localPosition", false, "System.Void", {"UnityEngine.Vector3"});
+    if (!rowMarkChanged) log::Warn("[Monster] missing_method=UILabel.MarkAsChanged");
+    if (!rowSetPosition) log::Warn("[Monster] using native Transform.set_localPosition");
     useFloat = metadata::TypedField(label, "mUseFloatSpacing", "System.Boolean");
     floatX = metadata::TypedField(label, "mFloatSpacingX", "System.Single");
     floatY = metadata::TypedField(label, "mFloatSpacingY", "System.Single");

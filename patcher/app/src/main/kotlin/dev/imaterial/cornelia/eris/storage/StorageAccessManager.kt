@@ -25,6 +25,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
+import java.security.MessageDigest
 
 internal const val CONFIG = "config.json"
 internal const val CONFIG_CHANGED = "config.json changed on disk. Review the refreshed settings and try again."
@@ -109,6 +110,27 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         } catch (_: FileNotFoundException) {
             null
         }
+    }
+
+    // Check the installed file even when the installer reused an unchanged core.
+    internal fun validTextureIndex(checksumsFile: String): Boolean {
+        val expected = packFile(checksumsFile)?.bufferedReader()?.use {
+            ChecksumPruner.parseChecksums(it.readText())[TextureSync.INDEX]
+        } ?: return false
+        val digest = MessageDigest.getInstance("SHA-256")
+        val size = packFile(TextureSync.INDEX)?.use { input ->
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                total += n
+                if (total > (32 shl 20)) return false
+                digest.update(buffer, 0, n)
+            }
+            total
+        } ?: return false
+        return size > 0 && digest.digest().joinToString("") { "%02x".format(it) } == expected
     }
 
     internal fun installed(): PackCapabilities? {
