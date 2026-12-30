@@ -2,6 +2,7 @@
 #include "data/texture_index.h"
 #include "modules/mod_ui_regex.h"
 #include "modules/mod_unit_search_alias.h"
+#include <algorithm>
 #include <cassert>
 
 using namespace eris;
@@ -22,6 +23,36 @@ int main() {
     assert(data::Match(rows, 160, 64, live).image == &rows[1]);
     assert(!data::Match(rows, 161, 64, live).image);
     assert(!data::Match(rows, 160, 64, {}).image);
+    {
+        auto pair = rows;
+        std::copy_n(rows[0].signature.begin(), 128, pair[1].signature.begin());
+        auto flipped = live;
+        std::copy_n(rows[0].signature.begin(), 128, flipped.begin() + 128);
+        auto hit = data::Match(pair, 320, 128, flipped);
+        assert(hit.image == &pair[1] && hit.distance == 0 && hit.second > 0.2);
+        pair[0].width *= 2;
+        pair[0].height *= 2;
+        hit = data::Match(pair, 320, 128, flipped);
+        assert(!hit.image && std::string_view(hit.reason) == "threshold" && hit.second < 0);
+        assert(std::string_view(data::Match(pair, 320, 127, flipped).reason) == "dim_mismatch");
+    }
+    {
+        auto pair = rows;
+        const auto scope = data::BundleScope("Seven_EventData_10222.unity3d");
+        pair[0].eventScope = "seven_eventdata_10221";
+        auto translated = live;
+        for (int i = 0; i < 10; ++i)
+            std::fill_n(translated.begin() + 4*(9 + i%5 + 8*(i/5)), 3, 0);
+        assert(data::MatchDuplicate(pair, "Btn_EvQuest", scope, 160, 64, translated).image == &pair[1]);
+        assert(!data::MatchDuplicate(pair, "Btn_EvQuest", scope, 160, 64, pair[0].signature).image);
+        assert(!data::MatchDuplicate(pair, "Btn_SubContents_lockBack", scope, 160, 64, live).image);
+        for (size_t i = 0; i < live.size(); ++i) if (i%4 != 3) translated[i] = 173;
+        assert(!data::Match(pair, 160, 64, translated).image);
+        assert(data::MatchDuplicate(pair, "event_logo_00000", scope, 160, 64, translated).image == &pair[1]);
+        pair[0].signature.fill(250);
+        auto close = data::Match(pair, 160, 64, live);
+        assert(!close.image && close.second > 0 && std::string_view(close.reason) == "margin");
+    }
     rows[0] = rows[1];
     assert(!data::Scoped(rows, "event/104"));
     assert(!data::Match(rows, 160, 64, live).image);

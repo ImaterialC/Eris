@@ -1,4 +1,5 @@
 #include "unity/thumbnail.h"
+#include "core/logger.h"
 #include "il2cpp/il2cpp_api.h"
 #include "il2cpp/metadata_resolver.h"
 #include <cstring>
@@ -6,97 +7,160 @@
 namespace eris::unity::textures {
 namespace {
 using namespace il2cpp;
-using Method = const MethodInfo*;
 Il2CppClass* Class(const char* name) {
     return api::GetClass("UnityEngine.CoreModule.dll","UnityEngine",name);
 }
 
-// Use managed invocation for overloaded APIs and Rect by value. A stripped
-// overload or a managed exception must never select a different ABI.
+// Each overload consumes a prefix of the same argument vector. Resolve exact
+// types, including enum vs int, before invoking any managed method.
+struct Call {
+    const MethodInfo* method = nullptr;
+    std::string label;
+    Call(Il2CppClass* owner, const char* type, const char* name, bool stat, const char* result,
+         std::initializer_list<std::initializer_list<const char*>> signatures)
+        : label(std::string(type) + "." + name) {
+        std::string tried;
+        for (auto args : signatures) {
+            method = api::Resolve(owner,name,stat,result,args);
+            if (method) {
+                label += "/" + std::to_string(args.size());
+                return;
+            }
+            tried += "/" + std::to_string(args.size());
+        }
+        label += tried;
+    }
+    Il2CppObject* operator()(void* self, std::initializer_list<void*> args, std::string& error) const {
+        if (!error.empty()) return nullptr;
+        if (!method || !api::il2cpp_runtime_invoke) {
+            error = "missing_method=" + (method ? std::string("il2cpp_runtime_invoke") : label);
+            return nullptr;
+        }
+        Il2CppObject* exception = nullptr;
+        auto value = api::il2cpp_runtime_invoke(method,self,const_cast<void**>(args.begin()),&exception);
+        if (exception) error = "invoke_failed=" + label;
+        return exception ? nullptr : value;
+    }
+};
+
+constexpr auto I = "System.Int32";
+constexpr auto B = "System.Boolean";
+constexpr auto RT = "UnityEngine.RenderTexture";
+constexpr auto Rect = "UnityEngine.Rect";
+constexpr auto Format = "UnityEngine.TextureFormat";
+const Call& Constructor() {
+    static const Call ctor(metadata::Layout().texture2DClass,"Texture2D",".ctor",false,"System.Void",
+                           {{I,I},{I,I,Format,B},{I,I,Format,B,B}});
+    return ctor;
+}
 struct Calls {
     Il2CppClass* rt = Class("RenderTexture");
     Il2CppClass* tex = metadata::Layout().texture2DClass;
-    Method width = api::Resolve(Class("Texture"),"get_width",false,"System.Int32",{});
-    Method height = api::Resolve(Class("Texture"),"get_height",false,"System.Int32",{});
-    Method active = api::Resolve(rt,"get_active",true,"UnityEngine.RenderTexture",{});
-    Method set = api::Resolve(rt,"set_active",true,"System.Void",{"UnityEngine.RenderTexture"});
-    Method get = api::Resolve(rt,"GetTemporary",true,"UnityEngine.RenderTexture",
-                              {"System.Int32","System.Int32","System.Int32","UnityEngine.RenderTextureFormat"});
-    Method release = api::Resolve(rt,"ReleaseTemporary",true,"System.Void",{"UnityEngine.RenderTexture"});
-    Method blit = api::Resolve(Class("Graphics"),"Blit",true,"System.Void",
-                               {"UnityEngine.Texture","UnityEngine.RenderTexture"});
-    Method ctor = api::Resolve(tex,".ctor",false,"System.Void",{"System.Int32","System.Int32"});
-    Method read = api::Resolve(tex,"ReadPixels",false,"System.Void",
-                               {"UnityEngine.Rect","System.Int32","System.Int32","System.Boolean"});
-    Method pixels = api::Resolve(tex,"GetPixels32",false,"UnityEngine.Color32[]",{"System.Int32"});
-    Method destroy = api::Resolve(Class("Object"),"Destroy",true,"System.Void",{"UnityEngine.Object"});
-    bool Ready() const {
-        return active && set && get && release && blit && ctor && read && pixels && destroy &&
-               api::il2cpp_runtime_invoke && api::il2cpp_object_new && tex;
-    }
+    Call width{tex,"Texture2D","get_width",false,I,{{}}};
+    Call height{tex,"Texture2D","get_height",false,I,{{}}};
+    Call active{rt,"RenderTexture","get_active",true,RT,{{}}};
+    Call set{rt,"RenderTexture","set_active",true,"System.Void",{{RT}}};
+    Call get{rt,"RenderTexture","GetTemporary",true,RT,
+             {{I,I,I,"UnityEngine.RenderTextureFormat"},{I,I,I},{I,I}}};
+    Call release{rt,"RenderTexture","ReleaseTemporary",true,"System.Void",{{RT}}};
+    Call blit{Class("Graphics"),"Graphics","Blit",true,"System.Void",{{"UnityEngine.Texture",RT}}};
+    Call read{tex,"Texture2D","ReadPixels",false,"System.Void",{{Rect,I,I,B},{Rect,I,I}}};
+    Call pixels{tex,"Texture2D","GetPixels32",false,"UnityEngine.Color32[]",{{},{I}}};
+    Call destroy{Class("Object"),"Object","Destroy",true,"System.Void",{{"UnityEngine.Object"}}};
 };
 const Calls& Methods() { static const Calls calls; return calls; }
-Il2CppObject* Invoke(Method method, void* self, std::initializer_list<void*> params, bool& ok) {
-    if (!ok || !method || !api::il2cpp_runtime_invoke) { ok=false; return nullptr; }
-    Il2CppObject* error = nullptr;
-    auto value = api::il2cpp_runtime_invoke(method,self,const_cast<void**>(params.begin()),&error);
-    ok = !error;
-    return ok ? value : nullptr;
-}
+
 struct Cleanup {
     const Calls& c;
     void* previous;
     void* temporary;
     void* scratch = nullptr;
     ~Cleanup() {
-        bool ok = true;
-        Invoke(c.set,nullptr,{metadata::IsUnityObjectAlive(previous) ? previous : nullptr},ok);
-        ok = true;
-        if (metadata::IsUnityObjectAlive(temporary)) Invoke(c.release,nullptr,{temporary},ok);
-        ok = true;
-        if (metadata::IsUnityObjectAlive(scratch)) Invoke(c.destroy,nullptr,{scratch},ok);
+        auto clean = [](const Call& call, void* obj) {
+            std::string error;
+            call(nullptr,{obj},error);
+            if (!error.empty()) log::Warn("[Texture] cleanup %s",error.c_str());
+        };
+        clean(c.set,metadata::IsUnityObjectAlive(previous) ? previous : nullptr);
+        if (metadata::IsUnityObjectAlive(temporary)) clean(c.release,temporary);
+        if (metadata::IsUnityObjectAlive(scratch)) clean(c.destroy,scratch);
     }
 };
 }  // namespace
 
-bool Dimensions(void* texture, int& width, int& height) {
-    if (!metadata::IsUnityObjectAlive(texture) || !api::il2cpp_object_unbox ||
-        static_cast<Il2CppObject*>(texture)->klass != metadata::Layout().texture2DClass) return false;
-    auto read = [&](Method method) {
-        bool ok = true;
-        auto box = Invoke(method,texture,{},ok);
+bool InitializeTexture(void* texture, int w, int h, std::string& error) {
+    int rgba32 = 4;
+    bool mipmaps = false, linear = false;
+    Constructor()(texture,{&w,&h,&rgba32,&mipmaps,&linear},error);
+    if (error.empty() && !metadata::IsUnityObjectAlive(texture))
+        error = "invoke_failed=" + Constructor().label;
+    return error.empty();
+}
+
+bool Dimensions(void* texture, int& width, int& height, std::string& error) {
+    if (!metadata::IsUnityObjectAlive(texture) ||
+        static_cast<Il2CppObject*>(texture)->klass != metadata::Layout().texture2DClass) {
+        error = "invalid_texture";
+        return false;
+    }
+    if (!api::il2cpp_object_unbox) {
+        error = "missing_method=il2cpp_object_unbox";
+        return false;
+    }
+    auto read = [&](const Call& call) {
+        auto box = call(texture,{},error);
         auto p = box ? static_cast<int*>(api::il2cpp_object_unbox(box)) : nullptr;
+        if (error.empty() && (!p || *p <= 0)) error = "invoke_failed=" + call.label;
         return p ? *p : 0;
     };
     width = read(Methods().width);
     height = read(Methods().height);
-    return width > 0 && height > 0;
+    return error.empty();
 }
 
-bool ReadThumbnail(void* texture, data::Sig8& pixels) {
+bool ReadThumbnail(void* texture, data::Sig8& pixels, std::string& error) {
     const auto& c = Methods();
-    if (!metadata::IsUnityObjectAlive(texture) || !c.Ready()) return false;
-    bool ok = true;
-    auto previous = Invoke(c.active,nullptr,{},ok);
-    if (!ok || (previous && !metadata::IsUnityObjectAlive(previous))) return false;
-    int eight=8, zero=0, argb32=0;
-    auto rt = Invoke(c.get,nullptr,{&eight,&eight,&zero,&argb32},ok);
-    if (!metadata::IsUnityObjectAlive(rt)) return false;
+    if (!metadata::IsUnityObjectAlive(texture)) error = "invalid_texture";
+    else if (!api::il2cpp_object_new) error = "missing_method=il2cpp_object_new";
+    if (!error.empty()) return false;
+    for (const auto* call : {&c.set,&c.release,&c.destroy,&c.blit,&Constructor(),&c.read,&c.pixels}) {
+        if (!call->method) {
+            error = "missing_method=" + call->label;
+            return false;
+        }
+    }
+    auto previous = c.active(nullptr,{},error);
+    if (!error.empty()) return false;
+    if (previous && !metadata::IsUnityObjectAlive(previous)) {
+        error = "invalid_active_target";
+        return false;
+    }
+    int eight = 8, zero = 0, argb32 = 0;
+    auto rt = c.get(nullptr,{&eight,&eight,&zero,&argb32},error);
+    if (!metadata::IsUnityObjectAlive(rt)) {
+        if (error.empty()) error = "invoke_failed=" + c.get.label;
+        return false;
+    }
     Cleanup cleanup{c,previous,rt};
     cleanup.scratch = api::il2cpp_object_new(c.tex);
-    if (!cleanup.scratch) return false;
-    Invoke(c.ctor,cleanup.scratch,{&eight,&eight},ok);
-    if (!ok || !metadata::IsUnityObjectAlive(cleanup.scratch)) return false;
-    Invoke(c.blit,nullptr,{texture,rt},ok);
-    Invoke(c.set,nullptr,{rt},ok);
+    if (!cleanup.scratch) {
+        error = "invoke_failed=il2cpp_object_new";
+        return false;
+    }
+    if (!InitializeTexture(cleanup.scratch,8,8,error)) return false;
+    c.blit(nullptr,{texture,rt},error);
+    c.set(nullptr,{rt},error);
     float rect[] = {0,0,8,8};
     bool mipmaps = false;
-    Invoke(c.read,cleanup.scratch,{rect,&zero,&zero,&mipmaps},ok);
-    auto array = reinterpret_cast<Il2CppArray*>(Invoke(c.pixels,cleanup.scratch,{&zero},ok));
-    if (!ok || !array || array->max_length!=64) return false;
-    auto bytes = static_cast<uint8_t*>(metadata::ArrayData(array));
-    if (!bytes) return false;
-    for (int y=0; y<8; ++y) std::memcpy(&pixels[y*32],bytes+(7-y)*32,32);
+    c.read(cleanup.scratch,{rect,&zero,&zero,&mipmaps},error);
+    auto array = reinterpret_cast<Il2CppArray*>(c.pixels(cleanup.scratch,{&zero},error));
+    if (!error.empty()) return false;
+    if (!array || array->bounds || array->max_length!=64) {
+        error = "invoke_failed=" + c.pixels.label + " invalid_array";
+        return false;
+    }
+    // Match evaluates both row orders independently for each candidate.
+    std::memcpy(pixels.data(),metadata::ArrayData(array),pixels.size());
     return true;
 }
 }  // namespace eris::unity::textures

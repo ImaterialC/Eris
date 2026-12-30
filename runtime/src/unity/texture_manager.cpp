@@ -36,7 +36,6 @@ namespace {
 
 using namespace il2cpp;
 
-using Texture2DCtorFn = void (*)(void* tex, int32_t w, int32_t h, const void* method);
 using LoadImage2Fn = bool (*)(void* tex, void* bytes, const void* method);
 using LoadImage3Fn = bool (*)(void* tex, void* bytes, bool markNonReadable, const void* method);
 using SetObjectNameFn = void (*)(void* obj, Il2CppString* name, const void* method);
@@ -57,7 +56,6 @@ std::unordered_map<std::string, std::string> g_legacyJsons;
 std::shared_ptr<const data::TextureIndex> g_index;
 std::atomic<Fetch> g_fetch{nullptr};
 
-Texture2DCtorFn pTex2DCtor = nullptr;
 LoadImage2Fn pLoadImage2 = nullptr;
 LoadImage3Fn pLoadImage3 = nullptr;
 SetObjectNameFn pSetObjectName = nullptr;
@@ -68,11 +66,6 @@ MarkChangedFn pMarkSpriteListChanged = nullptr;
 MarkChangedFn pAtlasMarkAsChanged = nullptr;
 
 void ResolveMethods() {
-    const auto& layout = metadata::Layout();
-    if (!pTex2DCtor && layout.texture2DClass) {
-        pTex2DCtor = reinterpret_cast<Texture2DCtorFn>(
-            api::GetMethodAddr(layout.texture2DClass, ".ctor", 2));
-    }
     if (!pLoadImage2 && !pLoadImage3) {
         Il2CppClass* imgConv = api::GetClass("UnityEngine.ImageConversionModule.dll", "UnityEngine", "ImageConversion");
         if (!imgConv) {
@@ -157,9 +150,12 @@ void* CreateTextureFromPng(const std::string& name, const std::string& filePath,
 
     Il2CppObject* texObj = api::il2cpp_object_new(layout.texture2DClass);
     if (!texObj) return nullptr;
-    if (!pTex2DCtor || !api::il2cpp_gchandle_new) return nullptr;
-    pTex2DCtor(texObj, 2, 2, nullptr);
-    if (!metadata::IsUnityObjectAlive(texObj)) return nullptr;
+    if (!api::il2cpp_gchandle_new) return nullptr;
+    std::string error;
+    if (!InitializeTexture(texObj,2,2,error)) {
+        log::Warn("[Texture] replacement %s",error.c_str());
+        return nullptr;
+    }
 
     auto* byteArr = static_cast<Il2CppArray*>(api::il2cpp_array_new(layout.byteClass, bytes.size()));
     if (!byteArr) return nullptr;
@@ -330,14 +326,21 @@ struct Sample {
     std::string name, scope, sha;
     int w = 0, h = 0;
     data::Sig8 pixels{};
-    bool attempted = false, read = false;
+    bool read = false;
 };
 // Accessed only from guarded Unity main-thread hooks. A recycled native
 // address must still match the weak managed identity.
 const data::ImageAsset* Duplicate(const std::string& name, void* src, const data::Variants& rows) {
     auto key = metadata::GetUnityCachedPtr(src);
     if (!key || rows.size()<2 || !api::il2cpp_gchandle_new_weakref ||
-        !api::il2cpp_gchandle_get_target || !api::il2cpp_gchandle_free) return nullptr;
+        !api::il2cpp_gchandle_get_target || !api::il2cpp_gchandle_free) {
+        log::Warn("[Texture] dup name=%s -> stock reason=%s best=- second=-",name.c_str(),
+                  !key ? "invalid_texture" : rows.size()<2 ? "invalid_candidates" :
+                  !api::il2cpp_gchandle_new_weakref ? "missing_method=il2cpp_gchandle_new_weakref" :
+                  !api::il2cpp_gchandle_get_target ? "missing_method=il2cpp_gchandle_get_target" :
+                  "missing_method=il2cpp_gchandle_free");
+        return nullptr;
+    }
     static std::unordered_map<void*,Sample> samples;
     auto scope = data::BundleScope(hooks::bundle::TextureScope(src));
     auto it = samples.find(key);
@@ -356,7 +359,11 @@ const data::ImageAsset* Duplicate(const std::string& name, void* src, const data
             }
         }
         auto weak = api::il2cpp_gchandle_new_weakref(static_cast<Il2CppObject*>(src),false);
-        if (!weak) return nullptr;
+        if (!weak) {
+            log::Warn("[Texture] dup name=%s -> stock reason=invoke_failed=gchandle_new_weakref best=- second=-",
+                      name.c_str());
+            return nullptr;
+        }
         auto& s = samples[key];
         s.weak = weak;
         s.name = name;
@@ -368,28 +375,21 @@ const data::ImageAsset* Duplicate(const std::string& name, void* src, const data
     }
     sample.scope = scope;
     data::Decision hit;
+    std::string error;
     if (auto exact = data::Scoped(rows,scope)) {
-        hit = {exact,0,1};
+        hit.image = exact;
+        hit.reason = "scope";
         sample.w = exact->width;
         sample.h = exact->height;
-    } else if (Dimensions(src,sample.w,sample.h)) {
-        const bool event = scope.rfind("event/",0)==0;
-        const auto possible = [&](auto& row) {
-            return row.width==sample.w && row.height==sample.h && (!event || row.scope==scope);
-        };
-        if (std::any_of(rows.begin(),rows.end(),possible)) {
-            if (!sample.attempted) {
-                sample.attempted = true;
-                sample.read = ReadThumbnail(src,sample.pixels);
-            }
-            if (sample.read) hit = data::Match(rows,sample.w,sample.h,sample.pixels);
-            if (hit.image && !possible(*hit.image)) hit.image = nullptr;
-        }
+    } else if (Dimensions(src,sample.w,sample.h,error)) {
+        if (!sample.read) sample.read = ReadThumbnail(src,sample.pixels,error);
+        if (sample.read) hit = data::MatchDuplicate(rows,name,scope,sample.w,sample.h,sample.pixels);
     }
     sample.sha = hit.image ? hit.image->sha : "";
-    log::Info("[Texture] dup name=%s scope=%s %dx%d -> %s (dist=%.3f margin=%.3f)",
+    log::Info("[Texture] dup name=%s scope=%s %dx%d -> %s reason=%s best=%.3f second=%.3f margin=%.3f",
               name.c_str(),scope.empty() ? "-" : scope.c_str(),sample.w,sample.h,
-              hit.image ? hit.image->path.c_str() : "stock",hit.distance,hit.margin);
+              hit.image ? hit.image->path.c_str() : "stock",error.empty() ? hit.reason : error.c_str(),
+              hit.distance,hit.second,hit.margin);
     return hit.image;
 }
 }  // namespace

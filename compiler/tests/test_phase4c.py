@@ -16,6 +16,7 @@ def test_index_preserves_variants_and_only_packages_uv_by_default(tmp_path):
     assert not profile.texture_test_mode
     for folder, name, color in [
         ("Texture/Event/103 Old", "Btn_EvQuest [ABCDEF1234]", "red"),
+        ("Texture/Event/103 Old", "event_banner_10221 [1234567890]", "red"),
         ("Texture/Event/104", "Btn_EvQuest [1234567890]", "blue"),
         ("Texture/ForAMD", "ignored", "black"),
         ("Texture", "root", "green"),
@@ -30,12 +31,13 @@ def test_index_preserves_variants_and_only_packages_uv_by_default(tmp_path):
     (tmp_path / "config/local.alphaswap.cfg").write_text("NamePrefixes = mask, icon")
     counts = build_texture_index(en, core, profile, "a" * 40)
     index = json.loads((core / "textures-index.json").read_bytes())
-    assert counts["textures_index"] == 5 and counts["duplicate_textures"] == 1
+    assert counts["textures_index"] == 6 and counts["duplicate_textures"] == 1
     rows = index["duplicates"]["Btn_EvQuest"]
     assert [r["bundle_scope"] for r in rows] == ["event/103", "event/104"]
+    assert [r.get("event_scope") for r in rows] == ["seven_eventdata_10221", None]
     assert [r["sig8"] for r in rows] == ["ff0000ff" * 64, "0000ffff" * 64]
     assert all((r["width"], r["height"]) == (32, 16) for r in rows)
-    assert list(index["textures"]) == ["root"]
+    assert set(index["textures"]) == {"root", "event_banner_10221"}
     assert index["alpha_prefixes"] == ["mask", "icon"] and "mask" in index["alpha"]
     assert json.loads((core / index["atlases"]["menu"]["json_file"]).read_bytes())["sprites"] == []
     assert not list(core.rglob("*.png"))
