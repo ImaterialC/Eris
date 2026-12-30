@@ -81,6 +81,15 @@ int main() {
     assert(index.Alpha("mask", true) && !index.Alpha("mask", false));
     assert(index.Alpha("chara_1", false) && !index.Alpha("chara_2", true));
 
+    index.textures["hint"].scopes = {"event_a", "event_b"};
+    index.textures["flat"] = {};
+    index.duplicates["protected"] = rows;
+    index.ApplyOverrides({"hint", "flat", "missing"}, {"protected"});
+    assert(index.bindings.at("hint").at("event_a").size() == 1);
+    assert(index.bindings.at("hint").at("event_b").size() == 1);
+    assert(!index.blocked.count("hint") && index.blocked.count("flat"));
+    assert(index.blocked.count("missing") && index.blocked.count("protected"));
+
     modules::UiRegex regex;
     assert(regex.Load(R"json([
         {"literals":["第","話",""],"captures":[["\\d","+",false],[":R","?",false]],"prefilter":"第",

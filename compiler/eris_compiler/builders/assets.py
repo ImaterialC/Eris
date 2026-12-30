@@ -63,10 +63,13 @@ def _inspect_font_objects(bundle_path: Path) -> tuple[bool, list[str], Optional[
 
     UnityPy.config.FALLBACK_UNITY_VERSION = "6000.0.0f1"
     try:
-        env = UnityPy.load(str(bundle_path))
+        # UnityPy can retain file handles past inspection. Windows must be
+        # able to unlink an incompatible staged font immediately.
+        raw = bundle_path.read_bytes()
+        env = UnityPy.load(raw)
         targets = _targets(env)
         if targets != {13}:
-            digest = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
+            digest = hashlib.sha256(raw).hexdigest()
             return False, [], f"expected Android target 13, found {sorted(targets)}, sha256={digest}"
     except Exception as exc:
         return False, [], f"UnityPy load failed: {exc}"

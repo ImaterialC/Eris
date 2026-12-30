@@ -46,6 +46,13 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _pixel_key(path: Path) -> tuple:
+    from PIL import Image
+
+    with Image.open(path) as image:
+        return image.size, hashlib.sha256(image.convert("RGBA").tobytes()).digest()
+
+
 def _normalize_atlas_json(raw: dict[str, Any], atlas_name: str) -> dict[str, Any]:
     """Convert Unity/XUnity mSprites schema to Eris TextureManager 'sprites' schema with explicit borders."""
     src_sprites = raw.get("sprites")
@@ -331,6 +338,8 @@ def build_texture_index(en: Path, core: Path, profile: PackProfile, commit: str,
     defaults.update(rules["add"])
     defaults.difference_update(rules["remove"])
     omit = settings.get("LoadUnmodifiedTextures", "true").lower() == "false"
+    pattern = settings.get("TextureHashDataPattern")
+    hash_data = re.compile(pattern) if pattern else None
     report["texture_settings"] = settings
     index: dict[str, Any] = {
         "schema_version": 1, "upstream_repo": profile.upstream_repo, "upstream_commit": commit,
@@ -392,6 +401,10 @@ def build_texture_index(en: Path, core: Path, profile: PackProfile, commit: str,
                 token = _strip_hash_suffix(p.stem)[1]
                 if token and token in hashes:
                     reasons.append("event_preferred")
+                if re.search(r"\(Fixup\)$", name, re.IGNORECASE):
+                    reasons.append("fixup_copy")
+                if hash_data and hash_data.search(name):
+                    reasons.append("hash_data_dump")
                 if name in index["atlases"]:
                     reasons.append("canonical_atlas")
                 proof = catalog.get("roots", {}).get(relative(p))
@@ -407,22 +420,36 @@ def build_texture_index(en: Path, core: Path, profile: PackProfile, commit: str,
             continue
         kept.sort(key=lambda p: (_tex2d_priority(relative(p).removeprefix("Texture/")), relative(p)))
         candidates = inventory[name]
-        if len(kept) == 2 and not any(relative(p) in rules["bindings"] for p in kept):
-            for high, low in rules["source_precedence"]:
-                preferred = [p for p in kept if cdn.matches(relative(p), [high])]
-                if len(preferred) == 1 and any(cdn.matches(relative(p), [low]) for p in kept) and len(candidates) == 1:
-                    texture = next(iter(candidates.values()))
-                    with Image.open(preferred[0]) as im:
-                        if im.size == (texture["width"], texture["height"]):
-                            diagnostics.append([list(map(relative, kept)), "source_precedence", relative(preferred[0])])
-                            kept = preferred
-                            break
+        # A reviewed pair of JP/EN digests can settle two edits of a single
+        # stable texture. It must never displace explicit or multi-bundle claims.
+        if len(kept) == 2 and len(candidates) == 1 and not any(relative(p) in rules["bindings"] for p in kept):
+            scope, jp = next(iter(candidates.items()))
+            preferred = []
+            reason = "source_precedence"
+            edit = rules.get("source_edits", {}).get(name, {}).get(jp["jp_group"])
+            if edit:
+                preferred = [p for p in kept if _sha256_file(p) == edit]
+                reason = "source_edit"
+            else:
+                for high, low in rules["source_precedence"]:
+                    preferred = [p for p in kept if cdn.matches(relative(p), [high])]
+                    if len(preferred) == 1 and any(cdn.matches(relative(p), [low]) for p in kept if p not in preferred):
+                        break
+                else:
+                    preferred = []
+            if len(preferred) == 1 and cdn.lifecycle(scope, rules) == "stable":
+                with Image.open(preferred[0]) as im:
+                    if im.size == (jp["width"], jp["height"]):
+                        diagnostics.append([list(map(relative, kept)), reason, relative(preferred[0])])
+                        kept = preferred
         scoped = (name in defaults or any(relative(p) in rules["bindings"] for p in kept)
                   or any(cdn.lifecycle(scope, rules) == "mutable" for scope in candidates))
         if not scoped and len(kept) > 1:
-            scoped = len({_sha256_file(p) for p in kept}) > 1
+            if len({_sha256_file(p) for p in kept}) > 1:
+                scoped = len({_pixel_key(p) for p in kept}) > 1
+                if not scoped:
+                    diagnostics.append([list(map(relative, kept)), "identical_pixels", relative(kept[0])])
         if scoped:
-            defaults.add(name)
             variants = cdn.resolve_retl_variants(name, [image_row(p, True) for p in kept],
                                                  candidates, ids, rules, diagnostics)
             if variants:
@@ -440,7 +467,8 @@ def build_texture_index(en: Path, core: Path, profile: PackProfile, commit: str,
                     row.update(bundle_scopes=[scope], bundle_scope=scope, scope_source="unique", scope_mutable=False)
             index["textures"][name] = row
 
-    blocked.update(defaults - index["duplicates"].keys())
+    # An INI hint alone is not an asset. Keep only actual protected lookups.
+    defaults = blocked | index["duplicates"].keys()
     index["scope_rules"] = dict(defaults=sorted(defaults), blocked=sorted(blocked),
                                 revision=cdn.digest(cdn.encode([rules, settings, provenance["catalog_sha256"]])))
     legacy = cdn.legacy_projection(index)

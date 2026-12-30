@@ -136,7 +136,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "refresh-texture-catalog":
-        from eris_compiler.cdn_texture_catalog import build_catalog_from_cdn, save
+        from eris_compiler.cdn_texture_catalog import build_catalog_from_cdn, save_catalog
         if not args.cdn_dir and not args.fetch_cdn_texture_scopes:
             parser.error("Supply --cdn-dir or opt into live discovery")
         seeds = json.loads(args.kyouka_bundles_json.read_bytes()) if args.kyouka_bundles_json else []
@@ -149,7 +149,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(json.dumps(stats, sort_keys=True))
         if stats["required"]:
             return 1
-        save(args.out, catalog)
+        save_catalog(args.out, catalog)
         return 0
 
     if args.command == "build":

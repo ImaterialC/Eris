@@ -34,6 +34,75 @@ def save(path, obj):
     temp.replace(path)
 
 
+def source_names(en):
+    return {p.stem.split("[")[0].strip() for folder in ("Texture", "Other/Alpha")
+            for p in (en / folder).rglob("*.png")}
+
+
+def metadata(catalog):
+    """Project a refresh or an older seed onto portable evidence only."""
+    result = {k: v for k, v in catalog.items() if k != "samples"}
+    result["bundles"] = {path: {k: v for k, v in bundle.items() if k != "unindexed"}
+                         for path, bundle in catalog["bundles"].items()}
+    for bundle in result["bundles"].values():
+        bundle["textures"] = {name: {k: v for k, v in row.items() if k != "id"}
+                              for name, row in bundle["textures"].items()}
+    return result
+
+
+def save_catalog(path, catalog):
+    # Store repeated records as columns. Only fixed-length digests change
+    # encoding. The matcher and policy always see the original hex values.
+    data = metadata(catalog)
+    columns = {
+        "bundles": ["manifest", "md5", "size", "textures"],
+        "textures": ["width", "height", "format", "mips", "jp_group", "jp_sig8"],
+        "roots": ["bundle", "platform", "comparison", "rms", "sha256", "md5", "android_md5", "windows_md5"],
+    }
+    data["columns"] = columns
+    data["base64_digests"] = ["jp_group", "sha256", "md5", "android_md5", "windows_md5"]
+
+    def pack(rows, keys):
+        result = {}
+        for name, row in rows.items():
+            if row.keys() - set(keys):
+                raise ValueError(f"Unexpected catalog fields for {name}")
+            values = [base64.b64encode(bytes.fromhex(row[k])).decode("ascii")
+                      if k in row and k in data["base64_digests"] else row.get(k) for k in keys]
+            while values and values[-1] is None:
+                values.pop()
+            result[name] = values
+        return result
+
+    data["roots"] = pack(data.get("roots", {}), columns["roots"])
+    for bundle in data["bundles"].values():
+        bundle["textures"] = pack(bundle["textures"], columns["textures"])
+    data["bundles"] = pack(data["bundles"], columns["bundles"])
+    save(path, data)
+
+
+def load_catalog(path):
+    data = json.loads(path.read_bytes())
+    columns = data.pop("columns", None)
+    if columns:
+        digests = data.pop("base64_digests")
+
+        def unpack(rows, keys):
+            result = {}
+            for name, values in rows.items():
+                if not isinstance(values, list) or len(values) > len(keys):
+                    raise ValueError(f"Invalid catalog record for {name}")
+                result[name] = {k: base64.b64decode(v, validate=True).hex() if k in digests else v
+                                for k, v in zip(keys, values) if v is not None}
+            return result
+
+        data["roots"] = unpack(data["roots"], columns["roots"])
+        data["bundles"] = unpack(data["bundles"], columns["bundles"])
+        for bundle in data["bundles"].values():
+            bundle["textures"] = unpack(bundle["textures"], columns["textures"])
+    return metadata(data)
+
+
 def bundle_scope(path):
     path = path.replace("\\", "/").translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
     path = re.sub(r"^[ab]/", "", path).removesuffix(".unity3d")
@@ -100,7 +169,7 @@ def inspect_bundle(data, guarded, names):
         raw = tex.get_image_data()
         if not raw:
             raise ValueError(f"Missing image data for {name}")
-        row = dict(id=obj.path_id, width=tex.m_Width, height=tex.m_Height,
+        row = dict(width=tex.m_Width, height=tex.m_Height,
                    format=int(tex.m_TextureFormat), mips=tex.m_MipCount, jp_group=digest(raw))
         textures[name] = row
         images[name] = tex.image.convert("RGBA")
@@ -185,8 +254,14 @@ def fetch_cdn_delta_bundles(base, rules, en, truth_version, cache_dir, cdn_dir=N
     walk(root, "manifest/manifest_assetmanifest", {"manifest/manifest_assetmanifest"})
     if set(seeds) - entries.keys():
         raise ValueError("Kyouka paths absent from pinned manifest")
-    names = {p.stem.split("[")[0].strip() for folder in ("Texture", "Other/Alpha")
-             for p in (en / folder).rglob("*.png")}
+    names = source_names(en)
+    names_sha = digest(encode(sorted(names)))
+    samples = last.get("samples", {})
+    # New events need a comparison pool even on a cold runner. Rehydrate
+    # unchanged event bundles progressively, without dropping their metadata.
+    event_changed = (any(event_number(path, rules) and base["bundles"].get(path, {}).get("md5") != row[0]
+                         for path, (row, _) in entries.items())
+                     or any(event_number(path, rules) for path in base["bundles"].keys() - entries.keys()))
     folded = {name.lower() for name in names}
     revision = digest(encode([rules, sorted(names)]))
     done = last.get("done", {}) if last.get("revision") == revision else {}
@@ -202,7 +277,7 @@ def fetch_cdn_delta_bundles(base, rules, en, truth_version, cache_dir, cdn_dir=N
     # Cache only evidence for the current source bytes and inventory generation.
     history = last.get("roots", base.get("roots", {}))
     result = dict(schema_version=1, version=1, platform=platform, truth_version=truth_version, root_sha256=digest(root),
-                  manifests=manifests, bundles=bundles, roots={}, folders={}, samples={},
+                  manifests=manifests, bundles=bundles, roots={}, folders={}, names_sha256=names_sha,
                   extractor=1, policy_sha256=digest(encode(rules)))
     for rel, proof in history.items():
         key = normalized.get(proof["bundle"])
@@ -216,12 +291,19 @@ def fetch_cdn_delta_bundles(base, rules, en, truth_version, cache_dir, cdn_dir=N
         known = prior.get(path)
         kind = lifecycle(scope, rules)
         if (known and known["md5"] == md5 and known.get("size", size) == size
-                and not names.intersection(known.get("unindexed", []))
                 and (kind == "stable" or all(
                 "jp_sig8" in t for t in known["textures"].values()))):
             bundles[path] = dict(known, manifest=parent, size=size)
             stats["reused"] += 1
             needed.discard(path)
+            missing_samples = event_changed and event_number(path, rules) and any(
+                t["jp_group"] not in samples for t in known["textures"].values())
+            # Only the local inventory knows negative matches. A new Re-TL
+            # name can be present in a bundle whose MD5 has not changed.
+            revisit = (bool(names.intersection(known["unindexed"])) if "unindexed" in known
+                       else base.get("names_sha256") != names_sha)
+            if missing_samples or revisit:
+                queue.append((1, pending.get(path, epoch), size, path))
             continue
         if known:
             stats["invalidated"] += 1
@@ -274,30 +356,38 @@ def fetch_cdn_delta_bundles(base, rules, en, truth_version, cache_dir, cdn_dir=N
                 bundles[path] = dict(manifest=parent, md5=row[0], size=row[2], textures=textures, unindexed=unindexed)
                 if event_number(path, rules):
                     for name, image in images.items():
-                        result["samples"][textures[name]["jp_group"]] = thumbnail(image)
+                        samples[textures[name]["jp_group"]] = thumbnail(image)
                 record_evidence(en, result, path, images)
             else:
                 complete[path] = row[0]
             remaining.pop(path)
             needed.discard(path)
         except Exception as exc:
-            bundles.pop(path, None)
             if len(stats["failures"]) < 100:
                 stats["failures"][path] = str(exc)
             remaining[path] = epoch + 1
-    samples = {**base.get("samples", {}), **last.get("samples", {}), **result["samples"]}
-    result["samples"] = {t["jp_group"]: samples[t["jp_group"]]
-                         for path, bundle in bundles.items() if event_number(path, rules)
-                         for t in bundle["textures"].values() if t["jp_group"] in samples}
-    result["folders"] = event_votes(en, result, rules)
+    samples = {t["jp_group"]: samples[t["jp_group"]]
+               for path, bundle in bundles.items() if event_number(path, rules)
+               for t in bundle["textures"].values() if t["jp_group"] in samples}
+
+    def event_pool(cat):
+        return {path: (b["md5"], sorted(b["textures"])) for path, b in cat["bundles"].items()
+                if event_number(path, rules)}
+
+    if event_pool(base) == event_pool(result):
+        result["folders"] = dict(base.get("folders", {}))
+    if samples:
+        result["folders"].update(event_votes(en, result, rules, samples))
+    if any(path in bundles for path in remaining):
+        result.pop("names_sha256")
     stats["oversized"] = sum(size > budget["bundle_bytes"] and path in remaining for _, _, size, path in queue)
     stats.update(elapsed_seconds=round(policy["seconds"] + time.monotonic() - deadline, 3),
                  pending=len(remaining), required=sorted(needed), removed=sorted(prior.keys()-entries.keys()),
                  complete=not remaining and not needed)
     save(state, dict(seed=digest(encode(base)), revision=revision, epoch=epoch, bundles=bundles,
-                     roots=result["roots"], samples=result["samples"], pending=remaining,
+                     roots=result["roots"], samples=samples, pending=remaining,
                      done=complete, required=sorted(needed)))
-    return result, stats
+    return metadata(result), stats
 
 
 def event_number(path, rules):
@@ -310,7 +400,7 @@ def thumbnail(image):
     return base64.b64encode(zlib.compress(pixels, 9)).decode("ascii")
 
 
-def event_votes(en, catalog, rules):
+def event_votes(en, catalog, rules, samples):
     candidates = defaultdict(list)
     for path, bundle in sorted(catalog["bundles"].items()):
         event = event_number(path, rules)
@@ -327,13 +417,13 @@ def event_votes(en, catalog, rules):
         name = file.stem.split("[")[0].strip()
         with Image.open(file) as source:
             pool = candidates.get((name, *source.size), [])
-            if len(pool) < 2 or any(group not in catalog["samples"] for _, group in pool):
+            if len(pool) < 2 or any(group not in samples for _, group in pool):
                 continue
             target = source.convert("RGBA").resize((32, 32), Image.Resampling.BILINEAR)
         distances = []
         for event, group in pool:
             if group not in images:
-                data = zlib.decompress(base64.b64decode(catalog["samples"][group], validate=True))
+                data = zlib.decompress(base64.b64decode(samples[group], validate=True))
                 images[group] = Image.frombytes("RGBA", (32, 32), data)
             diff = ImageChops.difference(target, images[group])
             distances.append((round(sum(ImageStat.Stat(diff).mean) / 4, 3), event))
@@ -363,7 +453,7 @@ def record_evidence(en, result, path, images):
 def build_catalog_from_cdn(en, catalog=None, cdn_dir=None, truth_version=None, cache_dir=None,
                            live=False, platform="Android", seeds=()):
     rules = json.loads((DATA / "texture_scope_rules.json").read_bytes())
-    base = json.loads((catalog or DATA / "texture_bundle_catalog.json").read_bytes())
+    base = load_catalog(catalog or DATA / "texture_bundle_catalog.json")
     if (rules["version"] != 1 or base.get("schema_version", base.get("version")) != 1
             or base.get("extractor", 1) != 1 or set(rules["add"]) & set(rules["remove"])):
         raise ValueError("Invalid texture scope policy/catalog")

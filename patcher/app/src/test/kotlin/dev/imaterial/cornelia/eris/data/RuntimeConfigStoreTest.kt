@@ -6,6 +6,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RuntimeConfigStoreTest {
+    @Test fun scopeResetAndUndoPreserveOtherEditsAndRejectStaleState() {
+        val changes = Store.ScopeChanges().change("hint", true).change("protected", false)
+        val saved = Store.editScopes("{}", null, changes).updated
+        assertEquals(changes, Store.scopeChanges(saved))
+        val reset = Store.editScopes(saved.toString(), saved[Store.SCOPES], null)
+        assertFalse(Store.SCOPES in reset.updated)
+        val later = Store.merge(reset.updated.toString(), Store.REMOTE, JsonPrimitive(false))
+        val restored = reset.undo(later.toString())
+        assertEquals(changes, Store.scopeChanges(restored))
+        assertEquals(JsonPrimitive(false), restored[Store.REMOTE])
+        assertThrows(IllegalStateException::class.java) { reset.undo(saved.toString()) }
+        assertThrows(IllegalArgumentException::class.java) { changes.change("a/b", true) }
+    }
+
     @Test fun textureAndTextResetsOnlyTouchTheirOwnSwitch() {
         val raw = """{"modules":{"mod_ui_regex":{"extra":42}}}"""
         val off = Store.mergeSwitch(raw, Store.REGEX, false)

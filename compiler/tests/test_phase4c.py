@@ -1,8 +1,10 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from PIL import Image
 
+from eris_compiler import cdn_texture_catalog as cdn
 from eris_compiler.builders.dynamic import compile_rule, compile_rules
 from eris_compiler.builders.textures import build_texture_index
 from eris_compiler.config import PackProfile
@@ -18,6 +20,12 @@ def test_index_preserves_variants_and_only_packages_uv_by_default(tmp_path):
         ("Texture/Event/103 Old", "Btn_EvQuest [ABCDEF1234]", "red"),
         ("Texture/Event/103 Old", "event_banner_10221 [1234567890]", "red"),
         ("Texture/Event/104", "Btn_EvQuest [1234567890]", "blue"),
+        ("Texture/Event/104", "event_banner_10222", "blue"),
+        ("Texture", "AtlasHistorical [AB]", "red"),
+        ("Texture", "AtlasHistorical [CD]", "blue"),
+        ("Texture", "root (Fixup) [FF]", "red"),
+        ("Texture/Sherif", "serif [AB]", "red"),
+        ("Other/Alpha/Serif", "serif", "blue"),
         ("Texture/ForAMD", "ignored", "black"),
         ("Texture", "root", "green"),
         ("Other/Alpha", "mask", "white"),
@@ -28,19 +36,64 @@ def test_index_preserves_variants_and_only_packages_uv_by_default(tmp_path):
         Image.new("RGBA", (32, 16), color).save(path)
     (en / "Other/atlases/menu.json").write_text('{"mSprites":[]}')
     (tmp_path / "config").mkdir()
-    (tmp_path / "config/local.alphaswap.cfg").write_text("NamePrefixes = mask, icon")
-    counts = build_texture_index(en, core, profile, "a" * 40)
-    index = json.loads((core / "textures-index.json").read_bytes())
-    assert counts["textures_index"] == 6 and counts["duplicate_textures"] == 1
+    (tmp_path / "config/AutoTranslatorConfig.ini").write_text(
+        "[Texture]\nTextureHashDataPattern=^Atlas\nDuplicateTextureNames=Btn_EvQuest;AtlasHistorical;absent")
+    seed = tmp_path / "catalog.json"
+    bundles = {}
+    for scope, name in [("seven_eventdata_10221", "Btn_EvQuest"),
+                        ("seven_eventdata_10222", "Btn_EvQuest"), ("unit_chara_serif", "serif")]:
+        texture = dict(width=32, height=16, format=1, mips=1, jp_group="b" * 64)
+        bundles[f"a/{scope}.unity3d"] = dict(md5="c" * 32, textures={name: texture})
+    cdn.save_catalog(seed, dict(version=1, platform="Android", truth_version="1",
+                                root_sha256="d" * 64, bundles=bundles))
+    counts = build_texture_index(en, core, profile, "a" * 40, options=SimpleNamespace(texture_catalog=seed))
+    legacy = json.loads((core / "textures-index.json").read_bytes())
+    index = json.loads((core / "textures-index.scoped.json").read_bytes())
+    assert legacy == cdn.legacy_projection(index)
+    assert legacy["schema_version"] == index["schema_version"] == 1
+    assert counts["textures_index"] == 4 and counts["duplicate_textures"] == 0
+    assert set(legacy["textures"]) == {"root", "event_banner_10221", "event_banner_10222"}
+    assert index["scope_rules"]["defaults"] == ["Btn_EvQuest"]
+    assert not index["scope_rules"]["blocked"]
     rows = index["duplicates"]["Btn_EvQuest"]
-    assert [r["bundle_scope"] for r in rows] == ["event/103", "event/104"]
-    assert [r.get("event_scope") for r in rows] == ["seven_eventdata_10221", None]
+    assert [r["bundle_scopes"] for r in rows] == [["seven_eventdata_10221"], ["seven_eventdata_10222"]]
     assert [r["sig8"] for r in rows] == ["ff0000ff" * 64, "0000ffff" * 64]
     assert all((r["width"], r["height"]) == (32, 16) for r in rows)
-    assert set(index["textures"]) == {"root", "event_banner_10221"}
-    assert index["alpha_prefixes"] == ["mask", "icon"] and "mask" in index["alpha"]
+    assert set(index["textures"]) == set(legacy["textures"]) | {"mask", "serif"}
+    assert not index["alpha"] and not index["alpha_prefixes"]
+    assert index["textures"]["mask"]["slots"] == ["main", "alpha"]
+    assert index["textures"]["serif"]["path"].endswith("Other/Alpha/Serif/serif.png")
+    assert index["textures"]["serif"]["slots"] == ["main", "alpha"]
     assert json.loads((core / index["atlases"]["menu"]["json_file"]).read_bytes())["sprites"] == []
     assert not list(core.rglob("*.png"))
+
+
+def test_reviewed_edit_requires_matching_jp_and_en(tmp_path, monkeypatch):
+    en, core = tmp_path / "Translation/en", tmp_path / "core"
+    core.mkdir()
+    profile = PackProfile.from_json_file(cdn.DATA.parent / "profiles/priconne-retl-en.json")
+    for folder, color in [("Texture", "red"), ("Other/Alpha", "blue")]:
+        image = en / folder / "pass.png"
+        image.parent.mkdir(parents=True)
+        Image.new("RGBA", (4, 4), color).save(image)
+    rules = json.loads((cdn.DATA / "texture_scope_rules.json").read_bytes())
+    rules["source_edits"] = {"pass": {"a" * 64: cdn.digest(image.read_bytes())}}
+    texture = dict(width=4, height=4, format=1, mips=1, jp_group="a" * 64)
+    catalog = {"bundles": {"a/battlepass_season1.unity3d": dict(md5="c" * 32, textures={"pass": texture})}}
+    monkeypatch.setattr(cdn, "build_catalog_from_cdn", lambda *args: (rules, catalog, {"catalog_sha256": "b" * 64}))
+
+    def build():
+        build_texture_index(en, core, profile, "d" * 40)
+        return json.loads((core / "textures-index.scoped.json").read_bytes())
+
+    assert build()["textures"]["pass"]["slots"] == ["main", "alpha"]
+    texture["jp_group"] = "f" * 64
+    assert build()["scope_rules"]["blocked"] == ["pass"]
+    texture["jp_group"] = "a" * 64
+    Image.new("RGBA", (4, 4), "green").save(image)
+    assert build()["scope_rules"]["blocked"] == ["pass"]
+    Image.new("RGBA", (4, 4), "red").save(image, compress_level=0)
+    assert build()["textures"]["pass"]["slots"] == ["main", "alpha"]
 
 
 def test_ui_prefilter_and_capture_safety():

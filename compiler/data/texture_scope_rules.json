@@ -4,6 +4,23 @@
   "remove": [],
   "bindings": {},
   "group_defaults": {},
+  "source_edits": {
+    "banner_name_pass_normal_26121": {
+      "58c84ca2bea6a697f4ea94d71da8c44a47040919fc70bd1461d9ee67a99eaa07": "74b41da8b738f97195ea9558e4ce1fa2e9b3cdcede57bd09d56460cc8c4279f2"
+    },
+    "fbs_logo": {
+      "25fcc06ca43907a350049f380c01484f6d59c97b70b1069e8f538e1ba8921329": "3d12573d5217f531068375daac631df05b75d4cd9ed1ce2eb809c6ddd9e38e5d"
+    },
+    "event_banner_10203": {
+      "5135c26616274c940362937db22cf303d6a8187edab3c9835c1b6764330632bf": "987bad15e63b09799f1370ef27f2504646f8ec9523c01aa51662e425f1c2a2d4"
+    },
+    "event_banner_10204": {
+      "355e2204db2d1eaae1cfb95c3c7d0f43927726cf0cc5b3e1a7fe0ee6f89ef4f2": "1d8870c16f84c14bccc0f5b507965da4f20040eefad42643ac8ca3f14cae21f2"
+    },
+    "event_banner_10208": {
+      "4e859a1f1b344612188b15ddbbc9f17687ea774e42d8bf889bb6c98f48cf304c": "52bea5eee09b24c287e05e92d86beae90e63f87cee4b0a76afc7546755d5c985"
+    }
+  },
   "season_bindings": {},
   "event_anchor": "(?i)(?:(?:revival_)?event_(?:banner|teaser|photo)|btn_circle_event(?:_tex)?|Atlas_event)_(1[0-9]{4})(?:_.*)?",
   "event_identity": "seven_event(?:data|storytop)_(1[0-9]{4})",
@@ -18,6 +35,9 @@
     "seven_eventstorytop_*": "stable",
     "invasion_invasion_logo_*": "stable",
     "unit_chara_*": "stable",
+    "battlepass_season*": "stable",
+    "icon_fbs_logo": "stable",
+    "event_event_banner_*": "stable",
     "clanbattle_clanbattle_logo": "mutable",
     "abyss_abyss_logo": "mutable",
     "dungeon_spdungeon_logo": "mutable",

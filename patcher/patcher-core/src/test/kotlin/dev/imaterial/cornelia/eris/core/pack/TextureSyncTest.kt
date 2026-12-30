@@ -11,6 +11,27 @@ class TextureSyncTest {
     private val sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     private val path = "src/BepInEx/Translation/en/Texture/Event/104/button [AB].png"
 
+    @Test fun scopedPlanKeepsDualSlotsAndRejectsOverlappingOwnership() {
+        val row = """{"path":"$path","size_bytes":3,"sha256":"$sha","slots":["main","alpha"],
+            "bundle_scope":"event_a","bundle_scopes":["event_a","event_b"],"scope_source":"event",
+            "scope_mutable":false,"sig8":"${"a".repeat(512)}"}"""
+        val raw = """{"schema_version":1,"upstream_repo":"$repo","upstream_commit":"$commit",
+            "raw_host":"raw.githubusercontent.com","raw_prefix":"o/r/$commit/",
+            "atlases":{},"textures":{"hint":$row},"alpha":{},"alpha_prefixes":[],
+            "duplicates":{"button":[$row]},
+            "scope_rules":{"revision":"$sha","defaults":["button","missing"],"blocked":["missing"]}}"""
+        val plan = TextureSync.plan(raw, repo, commit, true, "pack")
+        val scopes = requireNotNull(plan.scopes)
+        assertEquals(1, plan.assets.size)
+        assertEquals(2, scopes.count)
+        assertEquals(setOf("hint"), scopes.hints)
+        assertEquals(setOf("button", "hint"), scopes.available)
+        assertEquals(setOf("missing"), scopes.blocked)
+        assertThrows(IllegalArgumentException::class.java) {
+            TextureSync.plan(raw.replace("[$row]", "[$row,$row]"), repo, commit, true, "pack")
+        }
+    }
+
     @Test fun atlasOnlyAndOfflinePlansDeduplicateContent() {
         val row = """{"path":"$path","size_bytes":3,"sha256":"$sha"}"""
         val other = row.replace(sha, "b".repeat(64))
