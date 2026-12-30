@@ -2,7 +2,7 @@ name: Priconne JP game XAPK
 
 on:
   schedule:
-    - cron: "27 6 * * *"
+    - cron: "27 6 * * 1"
   workflow_dispatch:
     inputs:
       publish:

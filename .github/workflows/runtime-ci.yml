@@ -1,23 +1,26 @@
 name: Runtime CI (liberis.so)
 
 on:
-  push:
-    paths:
-      - "runtime/**"
-      - ".github/workflows/runtime-ci.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "runtime/**"
       - ".github/workflows/runtime-ci.yml"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   host-unit-tests:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Host Core Tests (ASan/UBSan)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -35,8 +38,10 @@ jobs:
         run: ctest --test-dir build-host --output-on-failure
 
   android-ndk-build:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Android NDK r27 (${{ matrix.abi }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
