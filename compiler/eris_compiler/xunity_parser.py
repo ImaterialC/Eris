@@ -500,14 +500,14 @@ def _parse_resizer_file(file_path: Path, corpus: ParsedCorpus) -> None:
         if not norm_path:
             continue
 
-        entry = dict(corpus.ui_resizer_rules.get(norm_path, {}))
+        entry: dict[str, Any] = {}
         matched = False
         m_sz = _RE_CHANGE_FONT_SIZE.search(rhs)
         if m_sz:
             entry["font_size"] = int(m_sz.group(1))
             matched = True
         m_sc = _RE_CHANGE_FONT_SCALE.search(rhs)
-        if m_sc:
+        if m_sc and not m_sz:
             entry["font_size_scale"] = float(m_sc.group(1))
             matched = True
         if matched:

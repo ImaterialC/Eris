@@ -1,6 +1,7 @@
 #pragma once
 
 #include "modules/story_config.h"
+#include "modules/mod_monster_detail.h"
 #include <memory>
 #include <cstdint>
 #include <string>
@@ -16,6 +17,9 @@ struct RuntimeConfig {
     bool enable_story_translation = true;
     bool enable_story_bundle_swap = true;
     bool enable_texture_replacement = true;
+    bool enable_remote_textures = true;
+    bool ui_regex = true, ui_regex_valid = true;
+    bool unit_search_alias = true, unit_search_alias_valid = true;
     bool enable_custom_font = true;
     bool enable_text_settings = true;
     bool enable_bundle_redirection = true;
@@ -24,6 +28,8 @@ struct RuntimeConfig {
     bool allow_legacy_font_bundles = false;
     std::string log_level = "info";
 
+    modules::MonsterConfig monster;
+    bool monster_valid = true;
     modules::StoryConfig story;
     bool story_valid = true;
     // Shared across frequent snapshots. Reopen only on save to merge owned keys.

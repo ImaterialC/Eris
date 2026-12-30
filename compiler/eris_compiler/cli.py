@@ -65,7 +65,8 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also copy storydata_<id>.unity3d into story_bundles/android/ for target 13, retaining JSON",
     )
-    p_build.add_argument("--skip-textures", action="store_true", help="Skip building textures tier ZIP")
+    p_build.add_argument("--emit-textures-zip", action="store_true", help="Also package indexed images for offline import")
+    p_build.add_argument("--skip-textures", action="store_true", help="Omit the texture index, atlas metadata and optional textures ZIP")
     p_build.add_argument(
         "--full-textures",
         action="store_true",
@@ -144,6 +145,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             include_alpha_dir=args.include_alpha_dir,
             passthrough_story_bundles=args.passthrough_story_bundles,
             skip_textures=args.skip_textures,
+            emit_textures_zip=args.emit_textures_zip,
             full_textures=args.full_textures,
             version_override=args.version,
             cache_dir=args.cache_dir,

@@ -16,6 +16,7 @@ void SetDefaultFontName(const std::string& name);
 std::string GetDefaultFontName();
 std::vector<std::string> GetAvailableFontNames();
 
+int Glyph(void* font, char16_t code);  // 1 present, 0 missing, -1 unknown
 bool CurrentFontSupportsJapanese();
 void* GetFontMaterial(void* font);
 

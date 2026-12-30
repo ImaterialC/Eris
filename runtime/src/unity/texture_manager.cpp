@@ -1,6 +1,13 @@
 #include "unity/texture_manager.h"
 
 #include "core/config.h"
+#include "data/story_assets.h"
+#include "data/pack_manifest.h"
+#include "hooks/bundle_hook.h"
+#include "unity/thumbnail.h"
+#include <atomic>
+#include <algorithm>
+#include <memory>
 #include "core/logger.h"
 #include "core/text_utils.h"
 #include "il2cpp/il2cpp_api.h"
@@ -40,15 +47,15 @@ using MarkChangedFn = void (*)(void* atlas, const void* method);
 
 std::shared_mutex g_mutex;
 std::unordered_map<std::string, void*> g_cachedTexturesByPath;
+std::unordered_set<void*> g_created;
 std::unordered_map<std::string, std::string> g_atlasPngs;
 std::unordered_map<std::string, std::string> g_atlasJsons;
 std::unordered_map<std::string, std::string> g_tex2dPngs;
 std::unordered_map<std::string, std::string> g_legacyPngs;
 std::unordered_map<std::string, std::string> g_legacyJsons;
 
-std::mutex g_knownAtlasMutex;
-std::unordered_set<std::string> g_knownAtlasNames;
-std::unordered_set<void*> g_knownAtlasPtrs;
+std::shared_ptr<const data::TextureIndex> g_index;
+std::atomic<Fetch> g_fetch{nullptr};
 
 Texture2DCtorFn pTex2DCtor = nullptr;
 LoadImage2Fn pLoadImage2 = nullptr;
@@ -115,6 +122,7 @@ void ScanDir(const std::filesystem::path& dir,
         std::error_code entryEc;
         if (!it->is_regular_file(entryEc) || entryEc) continue;
         const fs::path p = it->path();
+        if (p.parent_path().filename()=="Cache") continue;
         const std::string ext = text::ToLowerAscii(p.extension().string());
         const std::string stem = p.stem().string();
         if (ext == ".png") {
@@ -125,18 +133,20 @@ void ScanDir(const std::filesystem::path& dir,
     }
 }
 
-void* CreateTextureFromPng(const std::string& name, const std::string& filePath) {
+void* CreateTextureFromPng(const std::string& name, const std::string& filePath, const std::string& digest) {
     std::ifstream file(filePath, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
         log::Warn("[Texture] Failed to open '%s'.", filePath.c_str());
         return nullptr;
     }
     const auto size = static_cast<size_t>(file.tellg());
-    if (size == 0) return nullptr;
+    if (size == 0 || size > (64u<<20)) return nullptr;
 
     std::vector<uint8_t> bytes(size);
     file.seekg(0, std::ios::beg);
     file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
+    if (!file || (!digest.empty() && data::Sha256({reinterpret_cast<char*>(bytes.data()),size}) != digest))
+        return nullptr;
     file.close();
 
     ResolveMethods();
@@ -147,9 +157,9 @@ void* CreateTextureFromPng(const std::string& name, const std::string& filePath)
 
     Il2CppObject* texObj = api::il2cpp_object_new(layout.texture2DClass);
     if (!texObj) return nullptr;
-    if (pTex2DCtor) {
-        pTex2DCtor(texObj, 2, 2, nullptr);
-    }
+    if (!pTex2DCtor || !api::il2cpp_gchandle_new) return nullptr;
+    pTex2DCtor(texObj, 2, 2, nullptr);
+    if (!metadata::IsUnityObjectAlive(texObj)) return nullptr;
 
     auto* byteArr = static_cast<Il2CppArray*>(api::il2cpp_array_new(layout.byteClass, bytes.size()));
     if (!byteArr) return nullptr;
@@ -173,7 +183,7 @@ void* CreateTextureFromPng(const std::string& name, const std::string& filePath)
     }
     if (pSetHideFlags) pSetHideFlags(texObj, 61 /* HideAndDontSave */, nullptr);
     if (pDontDestroyOnLoad) pDontDestroyOnLoad(texObj, nullptr);
-    if (api::il2cpp_gchandle_new) api::il2cpp_gchandle_new(texObj, true);
+    if (!api::il2cpp_gchandle_new(texObj, true)) return nullptr;
 
     log::Debug("[Texture] Loaded custom Texture2D '%s' (%zu bytes).", name.c_str(), size);
     return texObj;
@@ -271,6 +281,22 @@ void Reload() {
         const std::filesystem::path texDir = std::filesystem::path(config::GetTranslationsDirectory()) / "textures";
         ScanDir(texDir / "Atlas", g_atlasPngs, &g_atlasJsons);
         ScanDir(texDir / "Texture2D", g_tex2dPngs, nullptr);
+        auto index = std::make_shared<data::TextureIndex>();
+        std::ifstream stream(texDir.parent_path() / "textures-index.json",std::ios::binary);
+        g_index.reset();
+        if (stream) {
+            std::ostringstream bytes;
+            bytes << stream.rdbuf();
+            if (index->Parse(bytes.str())) {
+                auto pack = data::LoadPackManifestFromDir(config::GetModDirectory());
+                if (!pack.loaded || !pack.compatible || pack.upstream_repo != index->repo ||
+                    pack.upstream_commit != index->commit) {
+                    log::Warn("[Texture] Pack and index pins do not match. Downloads disabled.");
+                    index->prefix.clear();
+                }
+                g_index = index;
+            } else log::Warn("[Texture] Invalid remote index, ignoring it.");
+        }
         ScanDir(texDir, g_legacyPngs, &g_legacyJsons);
 
         log::Info("[Texture] Indexed replacements: atlas_png=%zu, atlas_json=%zu, tex2d_png=%zu, legacy=%zu.",
@@ -280,77 +306,150 @@ void Reload() {
     hooks::texture::ClearCache();
 }
 
-void RegisterAtlas(const std::string& name, void* texturePtr) {
-    std::lock_guard<std::mutex> lock(g_knownAtlasMutex);
-    if (!name.empty()) g_knownAtlasNames.insert(text::ToLowerAscii(name));
-    if (texturePtr) g_knownAtlasPtrs.insert(texturePtr);
+void SetFetcher(Fetch fetch) { g_fetch.store(fetch); }
+
+bool NeedsAtlasOwner(const std::string& name) {
+    std::shared_lock lock(g_mutex);
+    return g_atlasJsons.count(name) || g_legacyJsons.count(name);
 }
 
-bool IsAtlas(const std::string& name, void* texturePtr) {
-    if (texturePtr) {
-        std::lock_guard<std::mutex> lock(g_knownAtlasMutex);
-        if (g_knownAtlasPtrs.find(texturePtr) != g_knownAtlasPtrs.end()) return true;
-    }
-    if (name.empty()) return false;
-    const std::string lower = text::ToLowerAscii(name);
-    {
-        std::lock_guard<std::mutex> lock(g_knownAtlasMutex);
-        if (g_knownAtlasNames.find(lower) != g_knownAtlasNames.end()) return true;
-    }
-    if (lower.rfind("atlas", 0) == 0) return true;
-    std::shared_lock<std::shared_mutex> lock(g_mutex);
-    return g_atlasPngs.find(name) != g_atlasPngs.end() || g_atlasJsons.find(name) != g_atlasJsons.end();
+bool IsAtlas(const std::string& name, void*) {
+    std::shared_lock lock(g_mutex);
+    return (g_index && g_index->atlases.count(name)) || g_atlasPngs.count(name) || g_atlasJsons.count(name);
 }
 
-bool HasReplacement(const std::string& name, bool isAtlas) {
-    if (name.empty()) return false;
-    std::shared_lock<std::shared_mutex> lock(g_mutex);
-    if (isAtlas) {
-        return g_atlasPngs.find(name) != g_atlasPngs.end() ||
-               g_atlasJsons.find(name) != g_atlasJsons.end() ||
-               g_legacyPngs.find(name) != g_legacyPngs.end() ||
-               g_legacyJsons.find(name) != g_legacyJsons.end();
-    }
-    return g_tex2dPngs.find(name) != g_tex2dPngs.end() ||
-           g_legacyPngs.find(name) != g_legacyPngs.end();
+bool HasReplacement(const std::string& name, bool atlas) {
+    std::shared_lock lock(g_mutex);
+    return (g_index && (atlas ? g_index->atlases.count(name) : g_index->textures.count(name))) ||
+           (atlas ? g_atlasPngs : g_tex2dPngs).count(name) || g_legacyPngs.count(name);
 }
 
-void* GetReplacementTexture(const std::string& name, bool isAtlas) {
-    if (name.empty()) return nullptr;
-    std::string filePath;
-    {
-        std::shared_lock<std::shared_mutex> lock(g_mutex);
-        auto findIn = [&](const auto& map) -> bool {
-            auto it = map.find(name);
-            if (it != map.end()) {
-                filePath = it->second;
-                return true;
+namespace {
+struct Sample {
+    uintptr_t weak = 0;
+    std::string name, scope, sha;
+    int w = 0, h = 0;
+    data::Sig8 pixels{};
+    bool attempted = false, read = false;
+};
+// Accessed only from guarded Unity main-thread hooks. A recycled native
+// address must still match the weak managed identity.
+const data::ImageAsset* Duplicate(const std::string& name, void* src, const data::Variants& rows) {
+    auto key = metadata::GetUnityCachedPtr(src);
+    if (!key || rows.size()<2 || !api::il2cpp_gchandle_new_weakref ||
+        !api::il2cpp_gchandle_get_target || !api::il2cpp_gchandle_free) return nullptr;
+    static std::unordered_map<void*,Sample> samples;
+    auto scope = data::BundleScope(hooks::bundle::TextureScope(src));
+    auto it = samples.find(key);
+    bool fresh = it==samples.end() || it->second.name!=name ||
+                 api::il2cpp_gchandle_get_target(it->second.weak)!=src;
+    if (fresh) {
+        if (it!=samples.end()) {
+            api::il2cpp_gchandle_free(it->second.weak);
+            samples.erase(it);
+        }
+        if (samples.size()>=512) {
+            for (auto p=samples.begin(); p!=samples.end();) {
+                if (metadata::IsUnityObjectAlive(api::il2cpp_gchandle_get_target(p->second.weak))) { ++p; continue; }
+                api::il2cpp_gchandle_free(p->second.weak);
+                p=samples.erase(p);
             }
-            return false;
-        };
-        if (isAtlas) {
-            if (!findIn(g_atlasPngs)) findIn(g_legacyPngs);
-        } else {
-            if (!findIn(g_tex2dPngs)) findIn(g_legacyPngs);
         }
-        if (filePath.empty()) return nullptr;
-
-        auto cached = g_cachedTexturesByPath.find(filePath);
-        if (cached != g_cachedTexturesByPath.end() && metadata::IsUnityObjectAlive(cached->second)) {
-            return cached->second;
+        auto weak = api::il2cpp_gchandle_new_weakref(static_cast<Il2CppObject*>(src),false);
+        if (!weak) return nullptr;
+        auto& s = samples[key];
+        s.weak = weak;
+        s.name = name;
+    }
+    auto& sample = samples.at(key);
+    if (!fresh && (scope.empty() || scope==sample.scope)) {
+        for (auto& row : rows) if (row.sha==sample.sha) return &row;
+        return nullptr;
+    }
+    sample.scope = scope;
+    data::Decision hit;
+    if (auto exact = data::Scoped(rows,scope)) {
+        hit = {exact,0,1};
+        sample.w = exact->width;
+        sample.h = exact->height;
+    } else if (Dimensions(src,sample.w,sample.h)) {
+        const bool event = scope.rfind("event/",0)==0;
+        const auto possible = [&](auto& row) {
+            return row.width==sample.w && row.height==sample.h && (!event || row.scope==scope);
+        };
+        if (std::any_of(rows.begin(),rows.end(),possible)) {
+            if (!sample.attempted) {
+                sample.attempted = true;
+                sample.read = ReadThumbnail(src,sample.pixels);
+            }
+            if (sample.read) hit = data::Match(rows,sample.w,sample.h,sample.pixels);
+            if (hit.image && !possible(*hit.image)) hit.image = nullptr;
         }
     }
+    sample.sha = hit.image ? hit.image->sha : "";
+    log::Info("[Texture] dup name=%s scope=%s %dx%d -> %s (dist=%.3f margin=%.3f)",
+              name.c_str(),scope.empty() ? "-" : scope.c_str(),sample.w,sample.h,
+              hit.image ? hit.image->path.c_str() : "stock",hit.distance,hit.margin);
+    return hit.image;
+}
+}  // namespace
 
-    void* created = CreateTextureFromPng(name, filePath);
-    if (!created) return nullptr;
-
-    std::unique_lock<std::shared_mutex> lock(g_mutex);
-    g_cachedTexturesByPath[filePath] = created;
-    return created;
+void* GetReplacementTexture(const std::string& name, bool atlas, void* original,
+                            bool secondary, std::string& pending) {
+    if (name.empty() || !metadata::IsUnityObjectAlive(original) ||
+        static_cast<Il2CppObject*>(original)->klass != metadata::Layout().texture2DClass) return nullptr;
+    std::string path, digest;
+    std::shared_ptr<const data::TextureIndex> index;
+    {
+        std::shared_lock lock(g_mutex);
+        if (g_created.count(original)) return nullptr;
+        index = g_index;
+        const auto& local = atlas ? g_atlasPngs : g_tex2dPngs;
+        if (auto it=local.find(name); it!=local.end()) path=it->second;
+        else if (auto old=g_legacyPngs.find(name); old!=g_legacyPngs.end()) path=old->second;
+    }
+    const data::ImageAsset* row = nullptr;
+    bool alpha = false;
+    if (index) {
+        if (!atlas && (row=index->Alpha(name,secondary))) alpha=true;
+        else if (secondary) return nullptr;
+        else if (auto d=index->duplicates.find(name); !atlas && d!=index->duplicates.end()) {
+            row=Duplicate(name,original,d->second);
+            if (!row) return nullptr; // Never fall through to a legacy flat-stem cache.
+        } else {
+            const auto& map = atlas ? index->atlases : index->textures;
+            if (auto it=map.find(name); it!=map.end()) row=&it->second;
+        }
+        if (row) {
+            digest=row->sha;
+            path=config::GetTranslationsDirectory()+"/textures/Cache/"+digest+".png";
+        }
+    }
+    if (path.empty() || (secondary && !alpha)) return nullptr;
+    {
+        std::shared_lock lock(g_mutex);
+        auto it=g_cachedTexturesByPath.find(path);
+        if (it!=g_cachedTexturesByPath.end() && metadata::IsUnityObjectAlive(it->second)) return it->second;
+    }
+    std::error_code ec;
+    if (!row || std::filesystem::file_size(path,ec)==static_cast<uintmax_t>(row->size)) {
+        if (auto created=CreateTextureFromPng(name,path,digest)) {
+            std::unique_lock lock(g_mutex);
+            g_cachedTexturesByPath[path]=created;
+            g_created.insert(created);
+            if (alpha) log::Info("[Texture] AlphaSwap name=%s secondary=%d",name.c_str(),secondary);
+            return created;
+        }
+    }
+    if (row && !index->prefix.empty() && config::Snapshot().enable_remote_textures) {
+        auto fetch=g_fetch.load();
+        if (fetch && fetch(index->prefix,*row)) pending=digest;
+    }
+    return nullptr;
 }
 
 void ApplyAtlasOverrides(void* atlasPtr, const std::string& atlasName) {
-    if (!atlasPtr || atlasName.empty()) return;
+    if (!metadata::IsUnityObjectAlive(atlasPtr) || atlasName.empty()) return;
 
     std::string jsonPath;
     {

@@ -113,6 +113,8 @@ void TranslationStore::Reset() {
         dumpsDir_.clear();
         packManifest_ = PackManifest{};
         master_.clear();
+        monsterComments_.clear();
+        monsterSkills_.clear();
         masterTableOverlays_.clear();
         masterEntryCount_ = 0;
         constText_.clear();
@@ -239,6 +241,22 @@ bool TranslationStore::LoadMasterJson(std::string_view jsonText, std::string* ou
 
                 auto [insIt, inserted] = rowMap.insert_or_assign(static_cast<int32_t>(colIdx), std::move(text));
                 if (inserted) ++masterEntryCount_;
+                // MasterDB can be cached long before a dialog opens. Keep whole-block
+                // provenance separate from the short-lived, general UI output ring.
+                if (tableName == "skill_data" && colIdx == 46) {
+                    std::string_view skill = insIt->second;
+                    monsterSkills_.insert(utf::HashFnv1a64(skill));
+                    // Boss skills are split on LF by the game before the wrapper.
+                    while (!skill.empty()) {
+                        auto end = skill.find('\n');
+                        if (end) monsterSkills_.insert(utf::HashFnv1a64(skill.substr(0, end)));
+                        if (end == skill.npos) break;
+                        skill.remove_prefix(end + 1);
+                    }
+                }
+                if ((tableName == "unit_enemy_data" && colIdx == 12) ||
+                    (tableName == "enemy_comment_override" && colIdx == 1))
+                    monsterComments_.insert(utf::HashFnv1a64(insIt->second));
             }
         }
     }
@@ -512,6 +530,8 @@ void TranslationStore::LoadAll(const std::string& modDir) {
         modDir_ = modDir;
         dumpsDir_ = modDir + "/Dumps";
         master_.clear();
+        monsterComments_.clear();
+        monsterSkills_.clear();
         masterTableOverlays_.clear();
         masterEntryCount_ = 0;
         constText_.clear();
@@ -864,6 +884,24 @@ void TranslationStore::RecordTranslatedOutput(std::string_view translated) {
         provenanceCursor_ = (provenanceCursor_ + 1) % kMaxProvenanceEntries;
     }
     provenanceSet_.insert(hash);
+}
+
+bool TranslationStore::IsMonsterTranslation(std::string_view block, bool skill) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto hash = utf::HashFnv1a64(block);
+    if (monsterSkills_.count(hash) || (!skill && monsterComments_.count(hash))) return true;
+    // Boss skill headings expand {0} before splitting. Do not replace numbers
+    // in damage values, durations, or other unrelated prose.
+    if (!skill && block.substr(0, 7) == "[Skill ") {
+        for (auto digit : {"1", "2", "3", "4", u8"１", u8"２", u8"３", u8"４"}) {
+            auto len = std::string_view(digit).size();
+            if (block.substr(7, len) != digit || block.substr(7 + len, 1) != "]") continue;
+            std::string pattern(block);
+            pattern.replace(7, len, "{0}");
+            if (monsterSkills_.count(utf::HashFnv1a64(pattern))) return true;
+        }
+    }
+    return false;
 }
 
 bool TranslationStore::WasTranslatedOutput(std::string_view candidate) const {

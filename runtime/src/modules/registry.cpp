@@ -22,6 +22,20 @@ struct Builtin {
     void (*reset)(Registry&);
 };
 constexpr Builtin builtins[] = {
+    {RegexId, [](Registry& r, const config::RuntimeConfig& c, Capabilities) {
+         r.Regex().enabled = c.ui_regex && c.ui_regex_valid;
+     }, [](const Registry& r) { return r.TextStatus(false); },
+     [](Registry& r) { r.Regex().Reset(); }},
+    {AliasId, [](Registry& r, const config::RuntimeConfig& c, Capabilities) {
+         r.Aliases().enabled = c.unit_search_alias && c.unit_search_alias_valid;
+     }, [](const Registry& r) { return r.TextStatus(true); }, [](Registry&) {}},
+    {MonsterId, [](Registry& r, const config::RuntimeConfig& c, Capabilities) {
+         r.Monster() = c.monster;
+         log::Info("[Modules] %s enabled=%d ready=%d", MonsterId, c.monster.enabled,
+                   r.MonsterStatus() == Health::Ready);
+     },
+     [](const Registry& r) { return r.MonsterStatus(); },
+     [](Registry&) {}},  // Stateless policy. Plate bindings belong to the UI hooks.
     {StoryInstantAuto::id, ConfigureStory,
      [](const Registry& r) { return r.Story().Status(); },
      [](Registry& r) { r.Story().Reset(); }},
@@ -34,6 +48,11 @@ static_assert([] {
     return true;
 }(), "Built-in module IDs must be unique and non-empty");
 }  // namespace
+
+Registry& Builtins() {
+    static Registry registry;
+    return registry;
+}
 
 bool Registry::Install(Capabilities available, const config::RuntimeConfig& config) {
     if (installed_) return false;

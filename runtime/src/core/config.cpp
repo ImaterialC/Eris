@@ -1,5 +1,7 @@
 #include "platform/services.h"
 #include "core/config.h"
+#include "modules/mod_ui_regex.h"
+#include "modules/mod_unit_search_alias.h"
 
 #include "core/logger.h"
 
@@ -55,6 +57,60 @@ bool Unique(yyjson_val* obj, const char* name) {
         }
     }
     return true;
+}
+
+bool ReadSwitch(yyjson_val* root, const char* id, bool& enabled) {
+    auto block=yyjson_obj_get(root,"modules");
+    auto obj=yyjson_obj_get(block,id);
+    auto flag=yyjson_obj_get(obj,"enabled");
+    bool valid=(!block || (yyjson_is_obj(block) && Unique(root,"modules"))) &&
+               (!obj || (yyjson_is_obj(obj) && Unique(block,id))) &&
+               (!flag || (yyjson_is_bool(flag) && Unique(obj,"enabled")));
+    enabled=valid && (!flag || yyjson_is_true(flag));
+    return valid;
+}
+
+bool WriteSwitch(yyjson_mut_doc* doc, yyjson_mut_val* root, const char* id, bool enabled) {
+    auto block=yyjson_mut_obj_get(root,"modules");
+    if (!block) block=yyjson_mut_obj_add_obj(doc,root,"modules");
+    if (!block) return false;
+    auto obj=yyjson_mut_obj_get(block,id);
+    if (!obj) obj=yyjson_mut_obj_add_obj(doc,block,id);
+    return obj && yyjson_mut_obj_put(obj,yyjson_mut_str(doc,"enabled"),yyjson_mut_bool(doc,enabled));
+}
+
+bool ReadMonster(yyjson_val* root, modules::MonsterConfig& out) {
+    out = {};
+    auto block = yyjson_obj_get(root, "modules");
+    if (!block) return true;
+    auto obj = yyjson_obj_get(block, modules::MonsterId);
+    if (!yyjson_is_obj(block) || !Unique(root, "modules") ||
+        (obj && (!yyjson_is_obj(obj) || !Unique(block, modules::MonsterId)))) {
+        out.enabled = false;
+        return false;
+    }
+    if (!obj) return true;
+    if (auto flag = yyjson_obj_get(obj, "enabled")) {
+        out.enabled = Unique(obj, "enabled") && yyjson_is_true(flag);
+        if (!yyjson_is_bool(flag) || !Unique(obj, "enabled")) return false;
+    }
+    if (auto v = yyjson_obj_get(obj, "shadow_bullet_symbol")) {
+        if (!yyjson_is_str(v) || !Unique(obj, "shadow_bullet_symbol")) return false;
+        auto s = modules::monster::NormalizeSymbol({yyjson_get_str(v), yyjson_get_len(v)});
+        if (s.empty()) return false;
+        out.shadow_bullet_symbol = std::move(s);
+    }
+    return true;
+}
+
+bool WriteMonster(yyjson_mut_doc* doc, yyjson_mut_val* root, const modules::MonsterConfig& cfg) {
+    auto block = yyjson_mut_obj_get(root, "modules");
+    if (!block) block = yyjson_mut_obj_add_obj(doc, root, "modules");
+    auto obj = yyjson_mut_obj_get(block, modules::MonsterId);
+    if (!obj) obj = yyjson_mut_obj_add_obj(doc, block, modules::MonsterId);
+    return obj && yyjson_mut_obj_put(obj, yyjson_mut_str(doc, "enabled"), yyjson_mut_bool(doc, cfg.enabled)) &&
+           yyjson_mut_obj_put(obj, yyjson_mut_str(doc, "shadow_bullet_symbol"),
+                              yyjson_mut_strcpy(doc, cfg.shadow_bullet_symbol.c_str()));
 }
 
 bool ReadStory(yyjson_val* root, modules::StoryConfig& out) {
@@ -231,6 +287,10 @@ bool ParseJson(const std::string& jsonText, RuntimeConfig& outCfg, std::string* 
 
     RuntimeConfig cfg = outCfg;
     cfg.original_json = std::make_shared<const std::string>(jsonText);
+    cfg.ui_regex_valid = ReadSwitch(root,modules::RegexId,cfg.ui_regex);
+    cfg.unit_search_alias_valid = ReadSwitch(root,modules::AliasId,cfg.unit_search_alias);
+    cfg.monster_valid = ReadMonster(root, cfg.monster);
+    if (!cfg.monster_valid) log::Warn("[Config] Invalid monster setting preserved, using safe defaults.");
     cfg.story_valid = ReadStory(root, cfg.story);
     if (!cfg.story_valid) log::Warn("[Config] Invalid %s, disabled and preserved.", modules::StoryId);
     ReadBool(root, "fps_unlock", cfg.fps_unlock);
@@ -241,6 +301,7 @@ bool ParseJson(const std::string& jsonText, RuntimeConfig& outCfg, std::string* 
     ReadBool(root, "enable_ui_translation", cfg.enable_ui_translation);
     ReadBool(root, "enable_story_translation", cfg.enable_story_translation);
     ReadBool(root, "enable_story_bundle_swap", cfg.enable_story_bundle_swap);
+    ReadBool(root, "enable_remote_textures", cfg.enable_remote_textures);
     ReadBool(root, "enable_texture_replacement", cfg.enable_texture_replacement);
     ReadBool(root, "enable_custom_font", cfg.enable_custom_font);
     ReadBool(root, "enable_text_settings", cfg.enable_text_settings);
@@ -266,7 +327,10 @@ std::string SerializeJson(const RuntimeConfig& cfg) {
     yyjson_doc_free(input);
     if (!doc) return {};
     auto root = yyjson_mut_doc_get_root(doc);
-    if (cfg.story_valid && !WriteStory(doc, root, cfg.story)) {
+    if ((cfg.story_valid && !WriteStory(doc, root, cfg.story)) ||
+        (cfg.ui_regex_valid && !WriteSwitch(doc,root,modules::RegexId,cfg.ui_regex)) ||
+        (cfg.unit_search_alias_valid && !WriteSwitch(doc,root,modules::AliasId,cfg.unit_search_alias)) ||
+        (cfg.monster_valid && !WriteMonster(doc, root, cfg.monster))) {
         yyjson_mut_doc_free(doc);
         return {};
     }
@@ -283,6 +347,7 @@ std::string SerializeJson(const RuntimeConfig& cfg) {
         !set("enable_ui_translation", yyjson_mut_bool(doc, cfg.enable_ui_translation)) ||
         !set("enable_story_translation", yyjson_mut_bool(doc, cfg.enable_story_translation)) ||
         !set("enable_story_bundle_swap", yyjson_mut_bool(doc, cfg.enable_story_bundle_swap)) ||
+        !set("enable_remote_textures", yyjson_mut_bool(doc, cfg.enable_remote_textures)) ||
         !set("enable_texture_replacement", yyjson_mut_bool(doc, cfg.enable_texture_replacement)) ||
         !set("enable_custom_font", yyjson_mut_bool(doc, cfg.enable_custom_font)) ||
         !set("enable_text_settings", yyjson_mut_bool(doc, cfg.enable_text_settings)) ||

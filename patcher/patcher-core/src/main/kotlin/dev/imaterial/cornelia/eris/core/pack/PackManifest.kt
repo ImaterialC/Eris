@@ -33,6 +33,9 @@ data class PackManifestCapabilities(
     @SerialName("full_stories") val fullStories: Boolean? = null,
     @SerialName("truth_version") val truthVersion: String? = null,
     @SerialName("compiler_sha") val compilerSha: String? = null,
+    @SerialName("textures_index") val texturesIndex: Boolean = false,
+    @SerialName("ui_regex") val uiRegex: Boolean = false,
+    @SerialName("unit_aliases") val unitAliases: Boolean = false,
 )
 
 @Serializable
@@ -56,6 +59,11 @@ data class PackCounts(
     @SerialName("atlas_pngs") val atlasPngs: Int = 0,
     @SerialName("atlas_jsons") val atlasJsons: Int = 0,
     val texture2d: Int = 0,
+    @SerialName("textures_index") val texturesIndex: Int = 0,
+    @SerialName("duplicate_textures") val duplicateTextures: Int = 0,
+    val alpha: Int = 0,
+    @SerialName("ui_regex") val uiRegex: Int = 0,
+    @SerialName("unit_aliases") val unitAliases: Int = 0,
 )
 
 @Serializable

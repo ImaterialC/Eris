@@ -3,6 +3,8 @@
 #include "core/logger.h"
 #include "core/text_utils.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -11,6 +13,14 @@
 #include "yyjson.h"
 
 namespace eris::data {
+
+int32_t TextSetting::EffectiveSize(int32_t original) const {
+    double size = hasFontSize ? fontSize : static_cast<double>(original);
+    if (!hasFontSize && hasFontSizeScale && std::isfinite(fontSizeScale))
+        size = std::trunc(size * fontSizeScale);
+    if (hasFontSizeDelta) size += fontSizeDelta;
+    return static_cast<int32_t>(std::clamp(size, 8.0, 512.0));
+}
 
 namespace {
 
@@ -130,6 +140,8 @@ TextSetting ParseSettingObject(yyjson_val* obj) {
 
 void OverlaySetting(const TextSetting& src, TextSetting& dst) {
     if (!src.font.empty()) dst.font = src.font;
+    if (src.hasFontSize || src.hasFontSizeScale)
+        dst.hasFontSize = dst.hasFontSizeScale = false;
     if (src.hasFontSize) { dst.fontSize = src.fontSize; dst.hasFontSize = true; }
     if (src.hasFontSizeScale) { dst.fontSizeScale = src.fontSizeScale; dst.hasFontSizeScale = true; }
     if (src.hasFontSizeDelta) { dst.fontSizeDelta = src.fontSizeDelta; dst.hasFontSizeDelta = true; }

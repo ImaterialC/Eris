@@ -195,7 +195,7 @@ void DeleteNames(void* self, void* arg, Method m) {
 
 // Weak identities permit preloads without retaining abandoned lists or requests.
 struct Identity { uintptr_t handle; std::string value; };
-std::vector<Identity> parsed, requests;
+std::vector<Identity> parsed, requests, bundles, assetRequests, textures;
 bool WeakAvailable() {
     return api::il2cpp_gchandle_new_weakref && api::il2cpp_gchandle_get_target && api::il2cpp_gchandle_free;
 }
@@ -213,7 +213,7 @@ std::string Forget(std::vector<Identity>& table, void* obj) {
 void Remember(std::vector<Identity>& table, void* obj, const std::string& value) {
     if (!obj || !WeakAvailable()) return;
     Forget(table,obj);
-    if (table.size() >= 128) {
+    if (table.size() >= (&table == &textures ? 4096u : 512u)) {
         api::il2cpp_gchandle_free(table.front().handle);
         table.erase(table.begin());
     }
@@ -244,12 +244,73 @@ void* Parse(void* self, Il2CppArray* bytes, Method m) {
     return list;
 }
 
+std::string Lookup(const std::vector<Identity>& table, void* obj) {
+    if (obj && WeakAvailable())
+        for (auto it=table.rbegin(); it!=table.rend(); ++it)
+            if (api::il2cpp_gchandle_get_target(it->handle)==obj) return it->value;
+    return {};
+}
+
+void Tag(void* value, bool array, const std::string& scope) {
+    if (!value || scope.empty() || !WeakAvailable()) return;
+    auto tag = [&](void* obj) {
+        if (obj && static_cast<Il2CppObject*>(obj)->klass == metadata::Layout().texture2DClass &&
+            metadata::IsUnityObjectAlive(obj)) Remember(textures,obj,scope);
+    };
+    if (!array) return tag(value);
+    auto a = static_cast<Il2CppArray*>(value);
+    if (a->max_length > 65536) return;
+    auto items = static_cast<void**>(metadata::ArrayData(a));
+    for (size_t i=0; i<a->max_length; ++i) tag(items[i]);
+}
+
+template<int Route, bool Async, bool Array>
+struct AssetLoad {
+    inline static void* (*original)(void*,Str,void*,Method);
+    static void* Loaded(void* self, Str name, void* type, Method method) {
+        auto result = original(self,name,type,method);
+        if (result && metadata::IsUnityObjectAlive(self)) {
+            std::lock_guard lock(mutex);
+            auto scope = Lookup(bundles,self);
+            if constexpr (Async) {
+                if (!scope.empty()) Remember(assetRequests,result,scope);
+            } else Tag(result,Array,scope);
+        }
+        return result;
+    }
+    static void Install(Il2CppClass* ab, const char* name) {
+        auto ret = Async ? "UnityEngine.AssetBundleRequest" :
+                   Array ? "UnityEngine.Object[]" : "UnityEngine.Object";
+        Bind(api::Resolve(ab,name,false,ret,{"System.String","System.Type"}),Loaded,original,name);
+    }
+};
+template<bool Array>
+struct RequestResult {
+    inline static void* (*original)(void*,Method);
+    static void* Read(void* self, Method method) {
+        auto result = original(self,method);
+        std::lock_guard lock(mutex);
+        Tag(result,Array,Lookup(assetRequests,self));
+        return result;
+    }
+};
+void* (*loadAll)(void*,void*,Method);
+void* LoadedAll(void* self, void* type, Method m) {
+    auto result = loadAll(self,type,m);
+    std::lock_guard lock(mutex);
+    Tag(result,true,Lookup(bundles,self));
+    return result;
+}
+
 void* (*getBundle)(void*,Method);
 void* Complete(void* self, Method m) {
     auto bundle = getBundle(self,m);
     api::Observed("AssetBundleCreateRequest.get_assetBundle",self);
     std::lock_guard lock(mutex);
     auto key = Forget(requests,self);
+    auto found = cache.find(key);
+    if (found!=cache.end() && !found->second.empty() && metadata::IsUnityObjectAlive(bundle))
+        Remember(bundles,bundle,found->second);
     if (!key.empty()) log::Info("[330] completed request=%p bundle=%p path=%s",self,bundle,key.c_str());
     return bundle;
 }
@@ -289,23 +350,31 @@ void* Load(Str path, uint32_t crc, uint64_t offset, Call invoke) {
         return request;
     }
 
+    auto observe = [&](void* bundle) {
+        if (!name.empty() && metadata::IsUnityObjectAlive(bundle)) {
+            std::lock_guard lock(mutex);
+            Remember(bundles,bundle,name);
+        }
+        return bundle;
+    };
+    auto original = [&] { return observe(invoke(path,crc)); };
     const auto cfg = config::Snapshot();
-    if (!safe || blocked || !cfg.enable_bundle_redirection) return invoke(path,crc);
+    if (!safe || blocked || !cfg.enable_bundle_redirection) return original();
     auto asset = assets.find(name);
     std::string replacement;
     if (numeric) {
         if (!cfg.enable_story_translation || !cfg.enable_story_bundle_swap || !parserReady ||
-            asset == assets.end() || !asset->second.Verify()) return invoke(path,crc);
+            asset == assets.end() || !asset->second.Verify()) return original();
         replacement = asset->second.path;
     } else {
         auto& store = data::TranslationStore::Instance();
-        if (name.empty() || !store.HasBundleOverride(name,replacement)) return invoke(path,crc);
+        if (name.empty() || !store.HasBundleOverride(name,replacement)) return original();
     }
     std::error_code ec;
     if (!fs::is_regular_file(key,ec) || ec || !fs::is_regular_file(replacement,ec) || ec)
-        return invoke(path,crc);
+        return original();
     auto selected = api::Utf8ToString(replacement);
-    if (!selected) return invoke(path,crc);
+    if (!selected) return original();
     auto result = invoke(selected,0);
     {
         std::lock_guard lock(mutex);
@@ -320,7 +389,7 @@ void* Load(Str path, uint32_t crc, uint64_t offset, Call invoke) {
         else if (numeric) swapped[asset->second.id] = asset->second.script;
     }
     log::Info("[330] sync %s bundle=%p %s",name.c_str(),result,result ? "selected" : "retry original");
-    return result ? result : invoke(path,crc);
+    return result ? observe(result) : original();
 }
 
 // Prefer the verified internal sync boundary. The async observation scope
@@ -438,6 +507,11 @@ Source Classify(int32_t id, void* list) {
     return hit == swapped.end() ? Source::Original : Source::Unknown;
 }
 
+std::string TextureScope(void* texture) {
+    std::lock_guard lock(mutex);
+    return Lookup(textures,texture);
+}
+
 bool Install() {
     auto manager = api::GetClass("Assembly-CSharp.dll","Cute","AssetManager");
     auto ab = metadata::Layout().assetBundleClass;
@@ -472,6 +546,21 @@ bool Install() {
     auto request = api::GetClass("UnityEngine.AssetBundleModule.dll","UnityEngine","AssetBundleCreateRequest");
     api::Inventory(request,"get_assetBundle_Injected");
     Bind(api::Resolve(request,"get_assetBundle",false,"UnityEngine.AssetBundle",{}),Complete,getBundle,"Request.get_assetBundle");
+    if (WeakAvailable()) {
+        AssetLoad<0,false,false>::Install(ab,"LoadAsset");
+        AssetLoad<1,false,false>::Install(ab,"LoadAsset_Internal");
+        AssetLoad<2,false,true>::Install(ab,"LoadAssetWithSubAssets_Internal");
+        AssetLoad<3,true,false>::Install(ab,"LoadAssetAsync");
+        AssetLoad<4,true,false>::Install(ab,"LoadAssetAsync_Internal");
+        AssetLoad<5,true,true>::Install(ab,"LoadAssetWithSubAssetsAsync_Internal");
+        Bind(api::Resolve(ab,"LoadAllAssets",false,"UnityEngine.Object[]",{"System.Type"}),
+             LoadedAll,loadAll,"LoadAllAssets");
+        auto ar = api::GetClass("UnityEngine.AssetBundleModule.dll","UnityEngine","AssetBundleRequest");
+        Bind(api::Resolve(ar,"get_asset",false,"UnityEngine.Object",{}),
+             RequestResult<false>::Read,RequestResult<false>::original,"Request.asset");
+        Bind(api::Resolve(ar,"get_allAssets",false,"UnityEngine.Object[]",{}),
+             RequestResult<true>::Read,RequestResult<true>::original,"Request.allAssets");
+    }
     api::Inventory(ab,"LoadFromFile_Internal_Injected");
     api::Inventory(ab,"LoadFromFileAsync_Internal_Injected");
     Loader<false,0>::Install(ab,"LoadFromFile_Internal","LoadFromFile_Internal");

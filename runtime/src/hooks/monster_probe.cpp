@@ -1,6 +1,15 @@
 #include "hooks/monster_probe.h"
 
 #include "core/logger.h"
+#include "core/utf.h"
+#include "data/translation_store.h"
+#include "hooks/ui_hook.h"
+#include "modules/registry.h"
+#include "unity/font_manager.h"
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
 #include "hook/hook_engine.h"
 #include "il2cpp/metadata_resolver.h"
 #include "platform/services.h"
@@ -36,7 +45,18 @@ std::mutex g_dbMutex;
 DbRingBuffer g_dbRing;
 
 FieldOffset detailText, sizes, panel, clip, useFloat, floatX, floatY;
-Method hasCharacter;
+namespace policy = modules::monster;
+Method hasCharacter, requestCharacters, characterInfo;
+FieldOffset characterWidth, fontStyle, pivot;
+bool unityController = false;
+
+bool LiveController(Object* controller) {
+    return controller && (!unityController || metadata::IsUnityObjectAlive(controller));
+}
+bool metricsReady = false, diagnostics = false;
+bool Active() {
+    return modules::Builtins().MonsterStatus() == modules::Health::Ready && ui::CanPositionRows();
+}
 Il2CppClass* strings;
 Il2CppClass* integers;
 
@@ -126,6 +146,8 @@ struct Weak {
 };
 
 struct Block {
+    std::u16string source;
+    int first = -1;
     Sample input;
     int rows = -1;
     const char* rejection = nullptr;
@@ -136,7 +158,8 @@ struct Block {
 // Only the thread observed in UIPanel.LateUpdate may touch the capture or invoke Unity.
 // Buffer wrapper observations until Initialize supplies a unit ID and the same list.
 struct Capture {
-    Weak list, checkedFont;
+    Weak list, checkedFont, sampleLabel;
+    bool logging = false;
     int control = -1, marker = -1;
     std::array<Block, 32> blocks{};
     std::array<Weak, 128> lines{};
@@ -148,6 +171,7 @@ struct Capture {
     Clock::time_point expires{};
 
     bool emit() {
+        if (!logging) return false;
         if (events < kOpenLimit) {
             ++events;
             return true;
@@ -159,6 +183,7 @@ struct Capture {
     void clear() {
         list.reset();
         checkedFont.reset();
+        sampleLabel.reset();
         for (int i = 0; i < lineCount; ++i) lines[i].reset();
         *this = Capture{};
     }
@@ -191,7 +216,7 @@ const T* Items(Object* list, int& count, const char*& rejection) {
 }
 
 Object* Detail(void* self, Object* unit, Object* enemy, Method method) {
-    if (!uiThread || trace.inInit || trace.sampling || budget.Exhausted())
+    if (!uiThread || trace.inInit || trace.sampling || (!Active() && budget.Exhausted()))
         return detail(self, unit, enemy, method);
     Scope scope(building);
     if (building != 1) {
@@ -223,6 +248,14 @@ Object* Split(void* opaque, String* input, bool flag, Method method) {
     b.input = Describe(input);
     b.shadow = shadowDepth != 0;
     b.indent = flag;
+    if (Active() && b.input.length > 0 && config::Snapshot().enable_master_translation) {
+        std::u16string_view source(input->chars, input->length);
+        auto body = source;
+        if (b.shadow && body.front() == u'・') body.remove_prefix(1);
+        if (!body.empty() && data::TranslationStore::Instance().IsMonsterTranslation(
+                utf::Utf16ToUtf8(body), b.shadow))
+            b.source.assign(source);
+    }
     auto result = split(opaque, input, flag, method);
     auto rows = Items<String*>(result, b.rows, b.rejection);
     if (rows && b.rows > 0) {
@@ -261,24 +294,305 @@ int UniqueRow(const String* text) {
     return row;
 }
 
+using unity::fonts::Glyph;
+
+struct Root {
+    uintptr_t handle;
+    explicit Root(void* object) : handle(object ? api::il2cpp_gchandle_new(static_cast<Object*>(object), false) : 0) {}
+    Root(const Root&) = delete;
+    ~Root() { if (handle) api::il2cpp_gchandle_free(handle); }
+};
+
+struct BoundRow {
+    Weak text;
+    ui::MonsterRow style;
+};
+struct RowBindings {
+    Weak controller;
+    std::vector<BoundRow> rows;
+
+    void clear() {
+        controller.reset();
+        for (auto& row : rows) row.text.reset();
+        rows.clear();
+    }
+};
+thread_local RowBindings bindings;
+
+Object* StockFont(Object* label) {
+    const auto& l = metadata::Layout();
+    // Do not call UIFont.get_dynamicFont. The getter can replace the font.
+    auto direct = Read<Object*>(label, l.uiLabel_trueTypeFont);
+    auto bitmap = Read<Object*>(label, l.uiLabel_bitmapFont);
+    if (!l.uiLabel_trueTypeFont || !l.uiLabel_bitmapFont || (direct && bitmap)) return nullptr;
+    auto font = direct;
+    if (metadata::IsUnityObjectAlive(bitmap)) font = Read<Object*>(bitmap, l.uiFont_dynamicFont);
+    return metadata::IsUnityObjectAlive(font) && font->klass == l.fontClass ? font : nullptr;
+}
+
+bool InvokeVoid(Method method, Object* target, void** args) {
+    if (!method || !target) return false;
+    Object* error = nullptr;
+    api::il2cpp_runtime_invoke(method, target, args, &error);
+    return !error;
+}
+
+// Unity returns an unboxed CharacterInfo through an out parameter. Field offsets
+// include the boxed header, unlike the storage supplied to runtime_invoke.
+struct Metrics {
+    Object* font;
+    int size, style;
+    float spacing;
+    std::unordered_map<char16_t, int> widths;
+
+    bool Prepare(const std::u16string& text) {
+        auto str = api::Utf8ToString(utf::Utf16ToUtf8(text));
+        Root root(str);
+        void* args[] = {str, &size, &style};
+        return root.handle && metadata::IsUnityObjectAlive(font) && InvokeVoid(requestCharacters, font, args);
+    }
+
+    int Measure(char16_t code) {
+        if (auto it = widths.find(code); it != widths.end()) return it->second;
+        if (!metadata::IsUnityObjectAlive(font) || (code >= 0xd800 && code <= 0xdfff)) return 0;
+        alignas(16) std::array<unsigned char, 128> data{};
+        void* args[] = {&code, data.data(), &size, &style};
+        Object* error = nullptr;
+        auto result = api::il2cpp_runtime_invoke(characterInfo, font, args, &error);
+        if (error || !result) return 0;
+        auto ok = static_cast<const uint8_t*>(api::il2cpp_object_unbox(result));
+        if (!ok || *ok != 1) return 0;
+        float width;
+        std::memcpy(&width, data.data() + characterWidth.offset - sizeof(Object), sizeof(width));
+        if (!std::isfinite(width) || width <= 0 || width > 512) return 0;
+        return widths[code] = static_cast<int>(std::ceil(width + spacing));
+    }
+};
+
+struct RowPlan {
+    policy::Layout layout{};
+    ui::MonsterRow base;
+    Object* stock = nullptr;
+    Object* custom = nullptr;
+    float spacingX = 0;
+    int style = 0;
+    std::u16string symbol;
+
+    bool Prepare(Object* label) {
+        const auto& l = metadata::Layout();
+        if (!metadata::IsUnityObjectAlive(label) || label->klass != l.customUILabelClass ||
+            Read<int>(label, l.uiWidget_width) != 520 || Read<int>(label, l.uiWidget_height) != 28 ||
+            (pivot && Read<int>(label, pivot) != 4) || !ui::DetailPositionValid(label)) return false;
+        auto path = ui::HierarchyPath(label);
+        if (path.find("PartsMonsterDetailTextPlate") == path.npos ||
+            path.find("ScrollView/") == path.npos) return false;
+        auto p = Read<Object*>(label, panel);
+        // The panel isn't assigned during the first SetText on a cold open.
+        // Only the pinned build and the verified plate geometry may use its prefab clip.
+        struct Range { float x, y, width, height; };
+        if (p) {
+            if (!metadata::IsUnityObjectAlive(p)) return false;
+            auto range = Read<Range>(p, clip);
+            if (range.width != 566 || range.height != 304) return false;
+        }
+        stock = StockFont(label);
+        if (!stock || Glyph(stock, u'A') != 1) return false;
+        auto cfg = config::Snapshot();
+        data::TextSetting rule;
+        if (cfg.enable_text_settings) data::TranslationStore::Instance().GetTextSetting(path, rule);
+        if (cfg.enable_custom_font && api::il2cpp_gc_wbarrier_set_field)
+            custom = static_cast<Object*>(unity::fonts::GetFont(rule.font));
+        if (!metadata::IsUnityObjectAlive(custom) || custom->klass != l.fontClass) custom = nullptr;
+        if (!metadata::IsUnityObjectAlive(label)) return false;
+        int size = rule.EffectiveSize(Read<int>(label, l.uiLabel_fontSize));
+        bool fractional = Read<bool>(label, useFloat);
+        spacingX = rule.hasSpacingX ? rule.spacingX :
+            fractional ? Read<float>(label, floatX) : Read<int>(label, l.uiLabel_spacingX);
+        float spacingY = rule.hasSpacingY ? rule.spacingY :
+            fractional ? Read<float>(label, floatY) : Read<int>(label, l.uiLabel_spacingY);
+        style = Read<int>(label, fontStyle);
+        if (size < 8 || size > 48 || style < 0 || style > 3 || !std::isfinite(spacingX) ||
+            !std::isfinite(spacingY) || std::abs(spacingX) > 16 || spacingY < 0 || spacingY > 24) return false;
+        layout = policy::Fit(566, rule.hasWidth ? rule.width : 0, size, spacingY);
+        symbol = utf::Utf8ToUtf16(modules::Builtins().Monster().shadow_bullet_symbol);
+        auto& s = base.setting;
+        s.font = rule.font;
+        s.hasFontSize = s.hasWidth = s.hasHeight = s.hasOverflow = s.hasMaxLines = true;
+        s.hasOffsetX = s.hasOffsetY = s.hasAlignment = s.hasEllipsis = true;
+        s.hasSpacingX = rule.hasSpacingX;
+        s.hasSpacingY = rule.hasSpacingY;
+        s.spacingX = rule.spacingX;
+        s.spacingY = rule.spacingY;
+        s.fontSize = size;
+        s.height = layout.pitch + 4;
+        s.overflow = 1; // ClampContent. The measured rows must never shrink.
+        s.maxLines = 1;
+        s.alignment = 1; // Left
+        return layout.width > 0;
+    }
+
+    std::vector<policy::Row> Wrap(const Block& block, Object* font) const {
+        auto covers = [&](char16_t c) { return Glyph(font, c) == 1; };
+        if (!covers(u'A')) return {};
+        auto source = block.source;
+        bool synthetic = block.shadow && source.front() == u'・';
+        bool authored = source.find(u'►') != source.npos;
+        char16_t arrow = u'►';
+        std::u16string marker = u"►";
+        if (synthetic || authored) {
+            // One NGUI label has one font. Prefer a verified stock arrow over
+            // substituting an ASCII glyph in an otherwise viable custom font.
+            if (font != stock && ((authored && !covers(u'►')) ||
+                (synthetic && !std::all_of(symbol.begin(), symbol.end(), covers)))) return {};
+            if (synthetic) marker = policy::SelectMarker(symbol, covers);
+            if (authored && !covers(u'►')) {
+                if (!covers(u'>')) return {};
+                arrow = u'>';
+            }
+        }
+        Metrics metrics{font, base.setting.fontSize, style, spacingX, {}};
+        if (marker.empty() || !metrics.Prepare(source + u" " + marker + arrow)) return {};
+        return policy::Wrap(source, block.shadow, marker, layout.width - 4,
+                            [&](char16_t c) { return metrics.Measure(c); }, arrow);
+    }
+};
+
+// Construct through the actual closed List<string> class. Never edit the game's
+// backing array, plateSizeList or scroll view. The controller owns virtualization.
+struct Replacement {
+    Object* list;
+    Root root;
+    Method add;
+    int count = 0;
+    RowBindings pending;
+    explicit Replacement(Il2CppClass* type)
+        : list(api::il2cpp_object_new(type)), root(list),
+          add(api::il2cpp_class_get_method_from_name(type, "Add", 1)) {}
+    ~Replacement() { pending.clear(); }
+
+    bool Append(String* text, const ui::MonsterRow* style = nullptr) {
+        if (!text || text->klass != strings || count >= 512) return false;
+        Root item(text);
+        void* args[] = {text};
+        if (!item.handle || !InvokeVoid(add, list, args)) return false;
+        ++count;
+        if (style) {
+            auto& row = pending.rows.emplace_back();
+            row.text.reset(text);
+            if (!row.text.handle) return false;
+            row.style = *style;
+        }
+        return true;
+    }
+
+    bool AppendBlock(const RowPlan& plan, const Block& block) {
+        auto lines = plan.custom ? plan.Wrap(block, plan.custom) : std::vector<policy::Row>{};
+        auto style = plan.base;
+        style.stockFont = lines.empty();
+        if (lines.empty()) lines = plan.Wrap(block, plan.stock);
+        if (lines.empty()) return false;
+        int start = count, index = 0;
+        auto pad = [&](int slots) {
+            while (count < start + slots)
+                if (!Append(api::Utf8ToString(" "))) return false;
+            return true;
+        };
+        for (auto& line : lines) {
+            if (!pad(plan.layout.Slot(index))) return false;
+            auto& s = style.setting;
+            s.width = plan.layout.width - line.indent;
+            s.offsetX = line.indent * 0.5f;
+            s.offsetY = -plan.layout.Inset(index) - (plan.layout.pitch - 24) * 0.5f;
+            if (line.text.empty()) line.text = u" ";
+            if (!Append(api::Utf8ToString(utf::Utf16ToUtf8(line.text)), &style)) return false;
+            ++index;
+        }
+        return pad(plan.layout.Slots(index));
+    }
+};
+
+bool NativePitch(Object* self, int count, int headers) {
+    if (!LiveController(self) || count <= 0 || headers < 0) return false;
+    int n;
+    const char* reason = nullptr;
+    auto h = Items<int32_t>(Read<Object*>(self, sizes), n, reason);
+    return h && n == headers + count &&
+        std::all_of(h + headers, h + n, [](int pitch) { return pitch == 24; });
+}
+
+void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Method method, int headers) {
+    if (trace.truncated || !trace.sampleLabel.handle || !NativePitch(self, trace.lineCount, headers)) return;
+    int previous = 0;
+    bool translated = false;
+    for (int i = 0; i < trace.blockCount; ++i) {
+        auto& b = trace.blocks[i];
+        if (b.first < previous || b.rows <= 0 || b.first + b.rows > trace.lineCount) return;
+        previous = b.first + b.rows;
+        translated |= !b.source.empty();
+    }
+    if (!translated) return;
+    auto label = api::il2cpp_gchandle_get_target(trace.sampleLabel.handle);
+    RowPlan plan;
+    if (!plan.Prepare(label)) return;
+    int n;
+    const char* reason = nullptr;
+    auto rows = Items<String*>(list, n, reason);
+    if (!rows || n != trace.lineCount) return;
+    for (int i = 0; i < n; ++i)
+        if (!trace.lines[i].matches(rows[i])) return;
+
+    Replacement out(list->klass);
+    if (!out.root.handle || !out.add ||
+        !InvokeVoid(api::il2cpp_class_get_method_from_name(list->klass, ".ctor", 0), out.list, nullptr)) return;
+    int cursor = 0;
+    for (int i = 0; i < trace.blockCount; ++i) {
+        auto& b = trace.blocks[i];
+        if (b.source.empty()) continue;
+        while (cursor < b.first)
+            if (!out.Append(rows[cursor++])) return;
+        if (!out.AppendBlock(plan, b)) return;
+        cursor = b.first + b.rows;
+    }
+    while (cursor < n)
+        if (!out.Append(rows[cursor++])) return;
+    // The 28px centered widget extends 2px past its 24px slot. Leave one
+    // native trailing slot only on scrolling lists, for clipping and outlines.
+    if (out.count * 24 > 304 && !out.Append(api::Utf8ToString(" "))) return;
+    if (!Items<String*>(out.list, n, reason) || n != out.count || !LiveController(self)) return;
+    out.pending.controller.reset(self);
+    if (!out.pending.controller.handle) return;
+    std::swap(bindings, out.pending);
+    initialize(self, out.list, enemy, unit, tags, method);
+    if (!NativePitch(self, out.count, headers)) {
+        bindings.clear();
+        if (LiveController(self)) initialize(self, list, enemy, unit, tags, method);
+    }
+}
+
 void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object* tags, Method method) {
     if (!uiThread || trace.inInit || trace.sampling || building)
         return initialize(self, list, enemy, unit, tags, method);
 
-    if (!g_filter.AllowsDialog(unit, enemy)) {
+    if (bindings.controller.handle) bindings.clear();
+    const bool active = Active();
+    trace.logging = diagnostics && g_filter.AllowsDialog(unit, enemy);
+    if (!active && !trace.logging) {
         trace.clear();
         return initialize(self, list, enemy, unit, tags, method);
     }
 
     int open = 0;
     bool newlyTruncated = false;
-    if (!budget.TryAcquire(unit, open, newlyTruncated)) {
+    if (trace.logging && !budget.TryAcquire(unit, open, newlyTruncated)) {
         if (newlyTruncated) {
             log::Debug("[Monster] budget truncated=1 unit=%d tracked=%zu total=%d",
                        unit, budget.entryCount, budget.totalOpens);
         }
-        trace.clear();
-        return initialize(self, list, enemy, unit, tags, method);
+        trace.logging = false;
+        if (!active) {
+            trace.clear();
+            return initialize(self, list, enemy, unit, tags, method);
+        }
     }
 
     bool linked = Clock::now() < trace.expires && trace.list.matches(list);
@@ -286,7 +600,7 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
     const char* rejection = "list-unmatched";
     auto rows = linked ? Items<String*>(list, count, rejection) : nullptr;
     if (!rows || count < 0 || count > static_cast<int>(trace.lines.size())) {
-        log::Debug("[Monster] unit=%d open=%d listMatch=%d rows=%d skipped=1 truncated=%d reason=%s",
+        if (trace.logging) log::Debug("[Monster] unit=%d open=%d listMatch=%d rows=%d skipped=1 truncated=%d reason=%s",
                    unit, open, linked, count, count > static_cast<int>(trace.lines.size()),
                    rejection ? rejection : "row-limit");
         trace.clear();
@@ -296,7 +610,7 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
     trace.list.reset();
     trace.unit = unit;
     trace.open = open;
-    log::Debug("[Monster] unit=%d open=%d enemy=%d listMatch=1 shadowArg=%d blocks=%d rows=%d truncated=%d",
+    if (trace.logging) log::Debug("[Monster] unit=%d open=%d enemy=%d listMatch=1 shadowArg=%d blocks=%d rows=%d truncated=%d",
                unit, open, enemy, trace.shadowUnit, trace.blockCount, count, trace.truncated);
 
     std::array<uint32_t, 32> blockHashes{};
@@ -306,7 +620,7 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
         if (b.input.length > 0 && blockHashCount < blockHashes.size()) {
             blockHashes[blockHashCount++] = b.input.hash;
         }
-        int first = FindBlock(b, rows, count);
+        int first = b.first = FindBlock(b, rows, count);
         if (trace.emit())
             log::Debug("[Monster] unit=%d open=%d block=%d shadow=%d indent=%d len=%d lf=%d prefix=%s hash=%08x lines=%d first=%d%s%s",
                        unit, open, i, b.shadow, b.indent, b.input.length, b.input.breaks, b.input.prefix,
@@ -338,7 +652,7 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
     for (int i = 0; i < count; ++i) {
         trace.lines[i].reset(rows[i]);
         if (rows[i] && !trace.lines[i].handle) {
-            log::Debug("[Monster] unit=%d open=%d rowHandles=failed skipped=1", unit, open);
+            if (trace.logging) log::Debug("[Monster] unit=%d open=%d rowHandles=failed skipped=1", unit, open);
             trace.clear();
             return initialize(self, list, enemy, unit, tags, method);
         }
@@ -349,40 +663,23 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
 
     int n = -1;
     rejection = "invalid-plateSizeList-field";
-    auto heights = sizes ? Items<int32_t>(Read<Object*>(self, sizes), n, rejection) : nullptr;
+    auto heights = sizes && LiveController(self) ? Items<int32_t>(Read<Object*>(self, sizes), n, rejection) : nullptr;
     // Header/tag rows precede TEXT. Report the observed tail, never force pitch.
     int tail = heights && count > 0 && n >= count ? heights[n - 1] : -1;
-    log::Debug("[Monster] unit=%d open=%d plateSizes=%d lastPitch=%d%s%s", unit, open, n, tail,
+    if (trace.logging) log::Debug("[Monster] unit=%d open=%d plateSizes=%d lastPitch=%d%s%s", unit, open, n, tail,
                rejection ? " reason=" : "", rejection ? rejection : "");
-}
-
-int Glyph(Object* font, char16_t code) {
-    if (!hasCharacter || !api::il2cpp_runtime_invoke || !api::il2cpp_object_unbox) return -1;
-    void* args[] = {&code};
-    Object* error = nullptr;
-    auto box = api::il2cpp_runtime_invoke(hasCharacter, font, args, &error);
-    if (error || !box) return -1;
-    auto result = static_cast<const uint8_t*>(api::il2cpp_object_unbox(box));
-    return result && *result <= 1 ? *result : -1;
+    if (active && heights && count > 0) Reflow(self, list, enemy, unit, tags, method, n - count);
 }
 
 void SampleLabel(Object* plate, int row, const char* stage) {
-    if (!trace.emit()) return;
+    if (!trace.emit() || !metadata::IsUnityObjectAlive(plate)) return;
     const auto& l = metadata::Layout();
     auto label = Read<Object*>(plate, detailText);
     if (!metadata::IsUnityObjectAlive(label) || label->klass != l.customUILabelClass) {
         log::Debug("[Monster] unit=%d open=%d row=%d %s label=unknown", trace.unit, trace.open, row, stage);
         return;
     }
-    // Reading UIFont.dynamicFont via its getter can swap the font.
-    auto direct = Read<Object*>(label, l.uiLabel_trueTypeFont);
-    auto bitmap = Read<Object*>(label, l.uiLabel_bitmapFont);
-    Object* font = nullptr;
-    if (l.uiLabel_trueTypeFont && l.uiLabel_bitmapFont && !(direct && bitmap)) {
-        if (direct) font = direct;
-        else if (metadata::IsUnityObjectAlive(bitmap)) font = Read<Object*>(bitmap, l.uiFont_dynamicFont);
-    }
-    if (!metadata::IsUnityObjectAlive(font) || font->klass != l.fontClass) font = nullptr;
+    auto font = StockFont(label);
     if (font && !trace.checkedFont.matches(font)) {
         trace.checkedFont.reset(font);
         trace.control = Glyph(font, u'A');
@@ -409,6 +706,22 @@ void SampleLabel(Object* plate, int row, const char* stage) {
 }
 
 void SetText(Object* self, String* text, Method method) {
+    Object* label = nullptr;
+    if (uiThread && !building && !trace.sampling && Active() && metadata::IsUnityObjectAlive(self)) {
+        label = Read<Object*>(self, detailText);
+        if (!metadata::IsUnityObjectAlive(label) || label->klass != metadata::Layout().customUILabelClass)
+            label = nullptr;
+        if (label) {
+            for (const auto& row : bindings.rows) {
+                if (row.text.matches(text)) {
+                    Scope scope(trace.sampling);
+                    ui::BindMonsterRow(label, api::StringToUtf8(text), &row.style);
+                    return setText(self, text, method);
+                }
+            }
+            ui::BindMonsterRow(label, {}, nullptr);
+        }
+    }
     if (!uiThread || !trace.unit || building || trace.sampling ||
         (!trace.inInit && Clock::now() >= trace.expires))
         return setText(self, text, method);
@@ -421,6 +734,9 @@ void SetText(Object* self, String* text, Method method) {
     Scope scope(trace.sampling);
     SampleLabel(self, row, "before");
     setText(self, text, method);
+    if (label && trace.inInit && metadata::IsUnityObjectAlive(label) &&
+        (!trace.sampleLabel.handle || metadata::IsUnityObjectAlive(Read<Object*>(label, panel))))
+        trace.sampleLabel.reset(label);
     SampleLabel(self, row, "after");
 }
 
@@ -630,6 +946,9 @@ size_t DbRingBuffer::CollectMatches(int32_t unitId, int32_t enemyId, int32_t sha
 void PanelTick() {
     if (!enabled.load(std::memory_order_acquire)) return;
     uiThread = true;
+    if (!trace.inInit && !trace.sampling && bindings.controller.handle &&
+        !LiveController(api::il2cpp_gchandle_get_target(bindings.controller.handle)))
+        bindings.clear();
     if (!building && !trace.inInit && !trace.sampling && trace.expires != Clock::time_point{} &&
         Clock::now() >= trace.expires) trace.clear();
 }
@@ -639,6 +958,7 @@ void ObserveReturn(std::string_view table, int id, int column, const String* val
     const DbTable kind = ClassifyDbCell(table, column);
     if (kind == DbTable::Unknown || id <= 0) return;
 
+    if (!diagnostics) return;
     const Sample sample = Describe(value);
     {
         std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -659,7 +979,12 @@ void ObserveReturn(std::string_view table, int id, int column, const String* val
                ReturnStatusName(outcome), sample.length, sample.breaks, sample.hash);
 }
 
-void InstallProbe(std::string_view traceFileContent) {
+bool Installed() {
+    return enabled.load(std::memory_order_acquire) && metricsReady;
+}
+
+void InstallProbe(std::string_view traceFileContent, bool traceEnabled) {
+    diagnostics = traceEnabled;
     const auto& l = metadata::Layout();
     strings = api::GetClass("mscorlib.dll", "System", "String");
     integers = api::GetClass("mscorlib.dll", "System", "Int32");
@@ -673,6 +998,10 @@ void InstallProbe(std::string_view traceFileContent) {
 
     auto dialog = api::GetClass("Assembly-CSharp.dll", "Elements", "PartsDialogMonsterDetail");
     auto controller = api::GetClass("Assembly-CSharp.dll", "Elements", "PartsMonsterDetailTextController");
+    auto unityObject = api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Object");
+    if (!unityObject || !api::il2cpp_class_get_parent) return;
+    for (auto c = controller; c; c = api::il2cpp_class_get_parent(c))
+        if (c == unityObject) unityController = true;
     auto plate = api::GetClass("Assembly-CSharp.dll", "Elements", "PartsMonsterDetailTextPlate");
     constexpr auto list = "System.Collections.Generic.List<System.String>";
     // BeeByte rotates both MasterDB names. The detours only forward these objects.
@@ -726,6 +1055,8 @@ void InstallProbe(std::string_view traceFileContent) {
     auto widget = api::GetClass("Assembly-CSharp.dll", "", "UIWidget");
     auto label = api::GetClass("Assembly-CSharp.dll", "", "UILabel");
     auto uiPanel = api::GetClass("Assembly-CSharp.dll", "", "UIPanel");
+    pivot = metadata::TypedField(widget, "mPivot", "UIWidget+Pivot");
+    if (!pivot) pivot = metadata::TypedField(widget, "mPivot", "UIWidget.Pivot");
     panel = metadata::TypedField(widget, "panel", "UIPanel");
     clip = metadata::TypedField(uiPanel, "mClipRange", "UnityEngine.Vector4");
     useFloat = metadata::TypedField(label, "mUseFloatSpacing", "System.Boolean");
@@ -733,6 +1064,27 @@ void InstallProbe(std::string_view traceFileContent) {
     floatY = metadata::TypedField(label, "mFloatSpacingY", "System.Single");
     hasCharacter = api::Resolve(l.fontClass, "HasCharacter", false, "System.Boolean", {"System.Char"});
 
+    requestCharacters = api::Resolve(l.fontClass, "RequestCharactersInTexture", false, "System.Void",
+        {"System.String", "System.Int32", "UnityEngine.FontStyle"});
+    characterInfo = api::Resolve(l.fontClass, "GetCharacterInfo", false, "System.Boolean",
+        {"System.Char", "UnityEngine.CharacterInfo&", "System.Int32", "UnityEngine.FontStyle"});
+    fontStyle = metadata::TypedField(label, "mFontStyle", "UnityEngine.FontStyle");
+    auto ci = api::GetClass("UnityEngine.TextRenderingModule.dll", "UnityEngine", "CharacterInfo");
+    characterWidth = metadata::TypedField(ci, "width", "System.Single");
+    uint32_t alignment = 0;
+    int bytes = ci && api::il2cpp_class_value_size ? api::il2cpp_class_value_size(ci, &alignment) : 0;
+    metricsReady = characterWidth && bytes > 0 && bytes <= 128 && alignment <= 16 &&
+        characterWidth.offset + sizeof(float) <= sizeof(Object) + static_cast<size_t>(bytes) &&
+        detailText && sizes && panel && clip && useFloat && floatX && floatY &&
+        l.uiLabel_fontSize && l.uiLabel_alignment && l.uiLabel_maxLineCount && l.uiLabel_overflow &&
+        l.uiLabel_shouldBeProcessed && l.uiWidget_width && l.uiWidget_height &&
+        hasCharacter && requestCharacters && characterInfo && api::il2cpp_object_new &&
+        api::il2cpp_runtime_invoke && api::il2cpp_object_unbox && api::il2cpp_gchandle_new &&
+        api::il2cpp_class_get_method_from_name;
+    if (!metricsReady) {
+        log::Warn("[Monster] Missing metrics or managed list support, keeping original rows.");
+        if (!diagnostics) return;
+    }
     g_filter = ProbeFilter::Parse(traceFileContent);
     {
         std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -748,6 +1100,7 @@ void InstallProbe(std::string_view traceFileContent) {
         }
     }
     enabled.store(true, std::memory_order_release);
+    if (!diagnostics) return;
     if (g_filter.wildcard) {
         log::Debug("[Monster] JP 330 probe enabled (mode=wildcard, maxUnits=%zu, maxOpens=%d). "
                    "Glyphs 1=yes 0=no -1=unknown.",

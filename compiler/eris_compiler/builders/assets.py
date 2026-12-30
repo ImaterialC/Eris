@@ -82,8 +82,8 @@ def _inspect_font_objects(bundle_path: Path) -> tuple[bool, list[str], Optional[
                 names.append(mname)
             else:
                 names.append("")
-        except Exception:
-            names.append("")
+        except Exception as exc:
+            return False, [], f"Unreadable Unity Font asset: {exc}"
     if not names:
         return False, [], "No Unity Font asset found inside bundle"
     return True, [n for n in names if n], None
@@ -100,6 +100,9 @@ def build_fonts(
     result = FontsBuildResult(registry=registry)
     font_src = en_root / "Font"
     fonts_out = out_dir / "fonts"
+    verified = out_dir / "android_fonts.sha256"
+    verified.unlink(missing_ok=True)
+    digests: set[str] = set()
     if fonts_out.is_dir():
         shutil.rmtree(fonts_out)
 
@@ -134,17 +137,23 @@ def build_fonts(
             })
             continue
 
+        fonts_out.mkdir(parents=True, exist_ok=True)
+        staged = fonts_out / entry.name
+        shutil.copy2(entry, staged)
         font_names: list[str] = []
         if verify_font_objects:
-            has_font, font_names, err = _inspect_font_objects(entry)
+            has_font, font_names, err = _inspect_font_objects(staged)
             if not has_font:
                 result.skipped_fonts.append({"file": entry.name, "reason": err or "not a font bundle"})
+                staged.unlink()
                 continue
+            digests.add(hashlib.sha256(staged.read_bytes()).hexdigest())
 
-        fonts_out.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(entry, fonts_out / entry.name)
         registry.register(entry.name, font_names)
         result.included_fonts.append(entry.name)
+
+    if digests:
+        verified.write_bytes("".join(f"{digest}\n" for digest in sorted(digests)).encode("ascii"))
 
     return result
 

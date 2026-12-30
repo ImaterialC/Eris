@@ -416,6 +416,26 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun resetCategory(category: Store.Category) = reset(category.title) { Store.resetCategory(it, category.keys) }
 
+    fun editMonster(key: String, value: JsonPrimitive) = saveConfig { ConfigEdit(Store.mergeMonster(it, key, value)) }
+    fun editSwitch(id: String, value: Boolean) = saveConfig { ConfigEdit(Store.mergeSwitch(it, id, value)) }
+    fun resetSwitch(id: String, label: String) = reset(label) { Store.resetModule(it, id) }
+    fun resetRemote() = reset("Remote textures") { Store.resetCategory(it, setOf(Store.REMOTE)) }
+
+    fun syncTextures(all: Boolean) = work(if (all) "Download all textures offline" else "Sync UI Atlases") {
+        val count = packLock.withLock {
+            withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                storage.syncTextures(all) {
+                    context.ensureActive()
+                    progressEvents.value = it
+                }
+            }
+        }
+        message = if (count == 0) "Textures are up to date." else "Downloaded $count files. Restart the game to refresh textures."
+    }
+
+    fun resetMonsterModule() = reset("Monster Details") { Store.resetModule(it, Store.MONSTER) }
+
     fun resetStoryModule() = reset("Story Instant & Auto") { Store.resetModule(it, Store.STORY) }
 
     private fun reset(title: String, transform: (String?) -> Store.Reset) {
@@ -578,7 +598,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                     val missingStories = (expectFull || (previous?.androidStoryBundles ?: 0) > 0) &&
                         manifest.capabilities?.fullStories != true
                     val missingTextures = (expectFull || previous?.state?.texturesEnabled == true) &&
-                        (!include || manifest.tiers?.textures == null)
+                        manifest.counts.texturesIndex == 0 && (!include || manifest.tiers?.textures == null)
                     val incompatible = !PackManifestParser.isRuntimeVersionCompatible(
                         BuildConfig.ERIS_RUNTIME_VERSION, manifest.minRuntimeVersion)
                     if (reviewed != null || mismatch || replacesPack || missingStories || missingTextures || incompatible) {
@@ -653,7 +673,7 @@ internal class SystemHealth(
     val swapRequested = config != null && Store.flag(config, "enable_story_bundle_swap")
     val riskyFonts = config != null && Store.flag(config, "allow_legacy_font_bundles")
     val missingTextures = config != null && Store.flag(config, "enable_texture_replacement") &&
-        pack?.state?.texturesEnabled == false
+        pack?.state?.texturesEnabled == false && (pack?.counts?.texturesIndex ?: 0) == 0
     val missingFonts = config != null && Store.flag(config, "enable_custom_font") &&
         !riskyFonts && pack?.counts?.fonts == 0
 }

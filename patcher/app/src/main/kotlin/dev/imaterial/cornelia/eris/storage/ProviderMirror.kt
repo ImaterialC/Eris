@@ -82,7 +82,13 @@ internal class ProviderMirror(private val resolver: ContentResolver, private val
             val child = "$path/$name"
             val relative = child.removePrefix("translations/")
             val file = ZipSafeExtractor.resolveSafeChild(target, relative)
-            if (dir) {
+            if (dir && relative == "textures/Cache") {
+                // SHA-addressed downloads survive core upgrades and are never mirrored into staging.
+                directories += child
+                children("$root/$child") { entry, _ ->
+                    if (entry.endsWith(".eris.tmp")) interrupted += "$relative/$entry"
+                }
+            } else if (dir) {
                 check(file.mkdirs())
                 readDirectory(target, child, onProgress)
             } else if (name.endsWith(".eris.tmp")) {
@@ -106,6 +112,26 @@ internal class ProviderMirror(private val resolver: ContentResolver, private val
         }
         return doc("$root/$path")
     }
+
+    fun prepareTextureCache() {
+        var parent = ""
+        for (segment in listOf("translations", "textures", "Cache")) {
+            val path = if (parent.isEmpty()) segment else "$parent/$segment"
+            children(if (parent.isEmpty()) root else "$root/$parent") { name, dir ->
+                if (name == segment) {
+                    check(dir)
+                    directories += path
+                }
+            }
+            directory(path)
+            parent = path
+        }
+        children("$root/$parent") { name, _ ->
+            if (name.endsWith(".eris.tmp")) interrupted += "textures/Cache/$name"
+        }
+    }
+
+    fun publishTexture(file: File) = replace("textures/Cache/${file.name}", file)
 
     private fun replace(path: String, file: File) {
         val parent = directory("translations/$path".substringBeforeLast('/'))

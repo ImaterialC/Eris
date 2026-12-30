@@ -86,6 +86,7 @@ class BuildOptions:
     texture_collision_policy: Optional[str] = None
     include_alpha_dir: bool = False
     passthrough_story_bundles: bool = False
+    emit_textures_zip: bool = False
     skip_textures: bool = False
     full_textures: bool = False
     version_override: Optional[str] = None

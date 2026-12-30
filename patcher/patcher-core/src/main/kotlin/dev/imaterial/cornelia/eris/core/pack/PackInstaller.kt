@@ -152,6 +152,18 @@ object PackInstaller {
         }
         // Verify both archives before changing any installed files.
         val coreZip = core?.let { prepare(it, "core") }
+        if (coreZip != null && (manifest.capabilities?.texturesIndex == true || manifest.counts.texturesIndex > 0)) {
+            ZipFile(coreZip).use { zip ->
+                val entry = requireNotNull(zip.getEntry(TextureSync.INDEX)) { "Missing texture index" }
+                require(entry.size in 1L..(32L shl 20)) { "Invalid texture index size" }
+                val checksums = requireNotNull(zip.getEntry(tiers.core.checksumsFile))
+                val expected = zip.getInputStream(checksums).bufferedReader().use {
+                    ChecksumPruner.parseChecksums(it.readText()).getValue(TextureSync.INDEX)
+                }
+                val raw = zip.getInputStream(entry).use { it.readBytes() }
+                TextureSync.verifiedPlan(manifest, raw, expected, all = true)
+            }
+        }
         val texturesZip = textures?.let { prepare(it, "textures") }
         if (!translationsDir.exists() && !translationsDir.mkdirs()) {
             throw IOException("Failed to create translations directory: ${translationsDir.absolutePath}")

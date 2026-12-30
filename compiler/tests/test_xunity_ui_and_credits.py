@@ -93,3 +93,27 @@ def test_guards_and_credit_retention_in_ui_paths_star(tmp_path: Path) -> None:
     ui_paths = json.loads((out_dir / "ui_paths.json").read_text(encoding="utf-8"))
     assert "■ご注意■" in preserved
     assert ui_paths["*"]["■ご注意■"] == "Priconne TL Team"
+
+
+def test_detail_resize_survives_skipped_font_and_later_scale(tmp_path: Path) -> None:
+    text = tmp_path / "Text"
+    text.mkdir()
+    big = "DialogCommonBig/PartsMonsterDetailTextPlate/TextPlate/DetailLabel"
+    middle = "DialogCommonMiddle/PartsMonsterDetailTextPlate/DetailLabel"
+    (text / "_01.font.txt").write_text(f"/{big}=font_base\n", encoding="utf-8")
+    (text / "_01.resizer.txt").write_text(
+        f"/{middle}=ChangeFontSize(14)\n/{big}=ChangeFontSizeByPercentage(0.8)\n", encoding="utf-8"
+    )
+    (text / "_02.resizer.txt").write_text(f"/{big}=ChangeFontSize(20)\n", encoding="utf-8")
+    corpus = parse_translation_corpus(tmp_path)
+    out = tmp_path / "out"
+    _, warnings = build_text_settings(corpus, FontRegistry(), "", out)
+    rules = json.loads((out / "text_settings.json").read_text(encoding="utf-8"))
+    assert warnings and rules[big] == {"font_size": 20}
+    assert rules[middle] == {"font_size": 14}
+    fonts = FontRegistry()
+    fonts.register("Font_Base.unity3d")
+    build_text_settings(corpus, fonts, "", out)
+    assert json.loads((out / "text_settings.json").read_text(encoding="utf-8"))[big] == {
+        "font_size": 20, "font": "Font_Base.unity3d"
+    }

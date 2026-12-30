@@ -103,6 +103,7 @@ public:
 
     // CJK-safe translation provenance tracking (bounded FIFO 64-bit FNV-1a set).
     void RecordTranslatedOutput(std::string_view translated);
+    bool IsMonsterTranslation(std::string_view block, bool skill) const;
     bool WasTranslatedOutput(std::string_view candidate) const;
 
     // TextSettings
@@ -168,6 +169,7 @@ private:
 
     // Bounded FIFO provenance hash set (FNV-1a 64-bit)
     mutable std::shared_mutex provenanceMutex_;
+    std::unordered_set<uint64_t> monsterComments_, monsterSkills_;
     std::unordered_set<uint64_t> provenanceSet_;
     std::vector<uint64_t> provenanceRing_;
     size_t provenanceCursor_ = 0;

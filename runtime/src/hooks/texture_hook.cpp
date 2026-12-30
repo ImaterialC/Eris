@@ -9,7 +9,8 @@
 
 #include <mutex>
 #include <string>
-#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace eris::hooks::texture {
 
@@ -40,166 +41,225 @@ MaterialSetTextureFn p_Material_set_mainTexture = nullptr;
 MaterialGetTextureFn p_Material_get_mainTexture = nullptr;
 GetObjectNameFn p_Object_get_name = nullptr;
 
-struct AtlasCacheEntry {
-    std::string manifestName;
-    std::string atlasName;
-    std::string texName;
-    bool hasReplacement = false;
+using SetName = void (*)(void*,Il2CppString*,void*,const void*);
+using SetId = void (*)(void*,int,void*,const void*);
+using GetId = void* (*)(void*,int,const void*);
+using PropertyId = int (*)(Il2CppString*,const void*);
+SetName setName = nullptr;
+SetId setId = nullptr;
+GetId getId = nullptr;
+PropertyId propertyId = nullptr;
+
+thread_local bool mainThread = false, busy = false;
+struct Guard {
+    bool active = mainThread && !busy && config::Snapshot().enable_texture_replacement;
+    Guard() { if (active) busy=true; }
+    ~Guard() { if (active) busy=false; }
 };
 
-std::mutex g_cacheMutex;
-std::unordered_map<void*, AtlasCacheEntry> g_atlasCache;
-thread_local bool t_inProcessAtlas = false;
+enum class Slot { Widget, Main, Atlas, Property };
+struct Binding {
+    uintptr_t owner, texture;
+    Slot slot;
+    int id;
+    std::string sha;
+};
+std::vector<Binding> bindings;
+std::mutex readyMutex;
+std::unordered_set<std::string> ready;
+bool reset = false;
 
-std::string CleanName(std::string name) {
-    const size_t pos = name.rfind("(Clone)");
-    if (pos != std::string::npos) {
-        name.erase(pos);
+bool Alive(void* obj) { return obj && metadata::IsUnityObjectAlive(obj); }
+void* Target(uintptr_t handle) { return api::il2cpp_gchandle_get_target(handle); }
+void Release(Binding& b) {
+    if (b.owner) api::il2cpp_gchandle_free(b.owner);
+    if (b.texture) api::il2cpp_gchandle_free(b.texture);
+}
+void Track(void* owner, void* texture, Slot slot, int id, const std::string& sha) {
+    if (!api::il2cpp_gchandle_get_target || !api::il2cpp_gchandle_new_weakref ||
+        !api::il2cpp_gchandle_free || sha.empty()) return;
+    for (auto it=bindings.begin(); it!=bindings.end();) {
+        auto prior=Target(it->owner);
+        if (!Alive(prior) || !Alive(Target(it->texture)) ||
+            (prior==owner && it->slot==slot && it->id==id)) {
+            if (prior==owner && it->slot==slot && it->id==id &&
+                it->sha==sha && Target(it->texture)==texture) return;
+            Release(*it);
+            it=bindings.erase(it);
+        } else ++it;
     }
-    return name;
+    if (bindings.size()>=1024) return;
+    auto weak=[](void* p){return api::il2cpp_gchandle_new_weakref(static_cast<Il2CppObject*>(p),false);};
+    Binding b{weak(owner),weak(texture),slot,id,sha};
+    if (b.owner && b.texture) bindings.push_back(b);
+    else Release(b);
 }
 
-std::string GetObjectName(void* obj) {
-    if (!obj || !p_Object_get_name || !metadata::IsUnityObjectAlive(obj)) return "";
-    return api::StringToUtf8(p_Object_get_name(obj, nullptr));
+std::string Name(void* obj) {
+    if (!Alive(obj) || !p_Object_get_name) return {};
+    auto s=api::StringToUtf8(p_Object_get_name(obj,nullptr));
+    auto pos=s.rfind("(Clone)");
+    if (pos!=s.npos) s.erase(pos);
+    return s;
 }
-
-void* GetAtlasMaterial(void* atlas) {
-    if (!atlas) return nullptr;
-    if (p_Atlas_get_material) {
-        if (void* m = p_Atlas_get_material(atlas, nullptr)) return m;
-    }
-    const auto& L = metadata::Layout();
-    return L.uiAtlas_material ? *L.uiAtlas_material.Ptr<void*>(atlas) : nullptr;
+void* AtlasMaterial(void* atlas) {
+    if (!Alive(atlas)) return nullptr;
+    if (p_Atlas_get_material) return p_Atlas_get_material(atlas,nullptr);
+    const auto& field=metadata::Layout().uiAtlas_material;
+    return field ? *field.Ptr<void*>(atlas) : nullptr;
 }
-
-void* GetSpriteAtlas(void* sprite) {
-    if (!sprite) return nullptr;
-    if (p_UISprite_get_atlas) {
-        if (void* a = p_UISprite_get_atlas(sprite, nullptr)) return a;
-    }
-    const auto& L = metadata::Layout();
-    return L.uiSprite_atlas ? *L.uiSprite_atlas.Ptr<void*>(sprite) : nullptr;
+void ProcessAtlas(void* atlas, void* expected=nullptr) {
+    auto mat=AtlasMaterial(atlas);
+    auto set=o_Material_set_mainTexture ? o_Material_set_mainTexture : p_Material_set_mainTexture;
+    if (!Alive(mat) || !set) return;
+    auto tex=p_Material_get_mainTexture ? p_Material_get_mainTexture(mat,nullptr) :
+             p_Atlas_get_texture ? p_Atlas_get_texture(atlas,nullptr) : nullptr;
+    if (!Alive(tex) || (expected && tex!=expected)) return;
+    auto name=Name(tex), alias=Name(atlas);
+    if (!unity::textures::HasReplacement(name,true)) name=alias;
+    std::string sha;
+    auto rep=unity::textures::GetReplacementTexture(name,true,tex,false,sha);
+    if (Alive(rep) && rep!=tex && Alive(mat) && Alive(atlas)) {
+        set(mat,rep,nullptr);
+        unity::textures::ApplyAtlasOverrides(atlas,name);
+        if (alias!=name) unity::textures::ApplyAtlasOverrides(atlas,alias);
+    } else if (!sha.empty()) Track(atlas,tex,Slot::Atlas,0,sha);
 }
-
-void ProcessAtlas(void* atlas, void* hintMat = nullptr) {
-    if (!atlas || t_inProcessAtlas || !config::Snapshot().enable_texture_replacement) return;
-    struct Guard {
-        bool& b;
-        explicit Guard(bool& ref) : b(ref) { b = true; }
-        ~Guard() { b = false; }
-    } guard(t_inProcessAtlas);
-
-    void* mat = hintMat ? hintMat : GetAtlasMaterial(atlas);
-    void* curTex = p_Atlas_get_texture ? p_Atlas_get_texture(atlas, nullptr) : nullptr;
-    if (!curTex && mat && p_Material_get_mainTexture) {
-        curTex = p_Material_get_mainTexture(mat, nullptr);
-    }
-
-    AtlasCacheEntry entry;
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(g_cacheMutex);
-        auto it = g_atlasCache.find(atlas);
-        if (it != g_atlasCache.end()) {
-            entry = it->second;
-            found = true;
-        }
-    }
-
-    if (!found) {
-        std::string texName = CleanName(curTex ? GetObjectName(curTex) : "");
-        std::string atlasName = CleanName(GetObjectName(atlas));
-        std::string manifestName = !texName.empty() ? texName : atlasName;
-        if (manifestName.empty()) return;
-
-        unity::textures::RegisterAtlas(manifestName, curTex);
-        if (!texName.empty()) unity::textures::RegisterAtlas(texName, curTex);
-        if (!atlasName.empty()) unity::textures::RegisterAtlas(atlasName, curTex);
-
-        entry.manifestName = manifestName;
-        entry.atlasName = atlasName;
-        entry.texName = texName;
-        entry.hasReplacement =
-            unity::textures::HasReplacement(manifestName, true) ||
-            (!texName.empty() && unity::textures::HasReplacement(texName, true)) ||
-            (!atlasName.empty() && unity::textures::HasReplacement(atlasName, true));
-
-        std::lock_guard<std::mutex> lock(g_cacheMutex);
-        g_atlasCache[atlas] = entry;
-    }
-
-    if (!entry.hasReplacement || !mat) return;
-
-    void* repTex = nullptr;
-    if (!entry.texName.empty()) repTex = unity::textures::GetReplacementTexture(entry.texName, true);
-    if (!repTex && !entry.atlasName.empty()) repTex = unity::textures::GetReplacementTexture(entry.atlasName, true);
-    if (!repTex) repTex = unity::textures::GetReplacementTexture(entry.manifestName, true);
-
-    if (repTex && repTex != curTex) {
-        MaterialSetTextureFn setFn = o_Material_set_mainTexture ? o_Material_set_mainTexture : p_Material_set_mainTexture;
-        if (setFn) setFn(mat, repTex, nullptr);
-
-        unity::textures::ApplyAtlasOverrides(atlas, entry.manifestName);
-        if (!entry.atlasName.empty() && entry.atlasName != entry.manifestName) {
-            unity::textures::ApplyAtlasOverrides(atlas, entry.atlasName);
-        }
-    }
+bool Secondary(int id) {
+    if (!propertyId) return true;
+    static int main=[](){
+        auto key=api::Utf8ToString("_MainTex");
+        return key ? propertyId(key,nullptr) : -1;
+    }();
+    return id!=main;
 }
-
-void* ProcessTextureWidget(void* tex) {
-    if (!tex || !config::Snapshot().enable_texture_replacement || !metadata::IsUnityObjectAlive(tex)) {
-        return tex;
-    }
-    const std::string name = CleanName(GetObjectName(tex));
-    if (name.empty()) return tex;
-
-    const bool isAtlas = unity::textures::IsAtlas(name, tex);
-    if (void* rep = unity::textures::GetReplacementTexture(name, isAtlas)) {
-        return rep;
-    }
+void* Swap(void* owner, void* tex, Slot slot, int id=0) {
+    if (!Alive(owner) || !Alive(tex)) return tex;
+    auto name=Name(tex);
+    bool secondary=slot==Slot::Property && Secondary(id);
+    bool atlas=!secondary && unity::textures::IsAtlas(name,tex);
+    // UV metadata and its bitmap must be applied together by ProcessAtlas.
+    if (atlas && slot!=Slot::Widget && unity::textures::NeedsAtlasOwner(name)) return tex;
+    std::string sha;
+    auto rep=unity::textures::GetReplacementTexture(name,atlas,
+                                                    tex,secondary,sha);
+    if (Alive(rep)) return rep;
+    if (!sha.empty()) Track(owner,tex,slot,id,sha);
     return tex;
 }
 
 void Hook_UISprite_set_atlas(void* self, void* atlas, const void* method) {
-    if (atlas) ProcessAtlas(atlas);
-    if (o_UISprite_set_atlas) o_UISprite_set_atlas(self, atlas, method);
+    Guard guard;
+    if (guard.active && Alive(self)) ProcessAtlas(atlas);
+    if (o_UISprite_set_atlas) o_UISprite_set_atlas(self,atlas,method);
 }
-
 void* Hook_UISprite_get_material(void* self, const void* method) {
-    void* mat = o_UISprite_get_material ? o_UISprite_get_material(self, method) : nullptr;
-    if (self) {
-        if (void* atlas = GetSpriteAtlas(self)) {
-            ProcessAtlas(atlas, mat);
-        }
+    Guard guard;
+    auto mat=o_UISprite_get_material ? o_UISprite_get_material(self,method) : nullptr;
+    if (guard.active && Alive(self) && Alive(mat)) {
+        const auto& field=metadata::Layout().uiSprite_atlas;
+        auto atlas=p_UISprite_get_atlas ? p_UISprite_get_atlas(self,nullptr) :
+                   field ? *field.Ptr<void*>(self) : nullptr;
+        ProcessAtlas(atlas);
     }
     return mat;
 }
-
 void Hook_UITexture_set_mainTexture(void* self, void* tex, const void* method) {
-    if (tex) tex = ProcessTextureWidget(tex);
-    if (o_UITexture_set_mainTexture) o_UITexture_set_mainTexture(self, tex, method);
+    Guard guard;
+    if (guard.active) tex=Swap(self,tex,Slot::Widget);
+    if (o_UITexture_set_mainTexture) o_UITexture_set_mainTexture(self,tex,method);
 }
-
 void* Hook_UITexture_get_mainTexture(void* self, const void* method) {
-    void* tex = o_UITexture_get_mainTexture ? o_UITexture_get_mainTexture(self, method) : nullptr;
-    return tex ? ProcessTextureWidget(tex) : nullptr;
+    Guard guard;
+    auto tex=o_UITexture_get_mainTexture ? o_UITexture_get_mainTexture(self,method) : nullptr;
+    return guard.active ? Swap(self,tex,Slot::Widget) : tex;
 }
-
 void Hook_Material_set_mainTexture(void* self, void* tex, const void* method) {
-    if (tex) tex = ProcessTextureWidget(tex);
-    if (o_Material_set_mainTexture) o_Material_set_mainTexture(self, tex, method);
+    Guard guard;
+    if (guard.active) tex=Swap(self,tex,Slot::Main);
+    if (o_Material_set_mainTexture) o_Material_set_mainTexture(self,tex,method);
 }
-
+void HookName(void* self,Il2CppString* key,void* tex,const void* method) {
+    Guard guard;
+    if (guard.active && key && propertyId && Alive(self) && Alive(tex)) tex=Swap(self,tex,Slot::Property,propertyId(key,nullptr));
+    if (setName) setName(self,key,tex,method);
+}
+void HookId(void* self,int key,void* tex,const void* method) {
+    Guard guard;
+    if (guard.active) tex=Swap(self,tex,Slot::Property,key);
+    if (setId) setId(self,key,tex,method);
+}
+void Refresh(const Binding& b) {
+    auto owner=Target(b.owner), tex=Target(b.texture);
+    if (!Alive(owner) || !Alive(tex)) return;
+    if (b.slot==Slot::Atlas) return ProcessAtlas(owner,tex);
+    if (b.slot==Slot::Property) {
+        if (getId && setId && getId(owner,b.id,nullptr)==tex) {
+            auto rep=Swap(owner,tex,b.slot,b.id);
+            if (rep!=tex && Alive(owner)) setId(owner,b.id,rep,nullptr);
+        }
+        return;
+    }
+    auto get=b.slot==Slot::Widget ? o_UITexture_get_mainTexture : p_Material_get_mainTexture;
+    auto set=b.slot==Slot::Widget ? o_UITexture_set_mainTexture : o_Material_set_mainTexture;
+    if (!get || !set || get(owner,nullptr)!=tex) return;
+    auto rep=Swap(owner,tex,b.slot);
+    if (rep!=tex && Alive(owner)) set(owner,rep,nullptr);
+}
 }  // namespace
 
 void ClearCache() {
-    std::lock_guard<std::mutex> lock(g_cacheMutex);
-    g_atlasCache.clear();
+    std::lock_guard lock(readyMutex);
+    reset=mainThread && !bindings.empty();
+}
+void Ready(std::string sha) {
+    std::lock_guard lock(readyMutex);
+    ready.insert(std::move(sha));
+}
+void MarkMainThread() { mainThread=true; }
+void Tick() {
+    MarkMainThread();
+    if (busy) return;
+    std::unordered_set<std::string> done;
+    bool clear;
+    {
+        std::lock_guard lock(readyMutex);
+        if (!reset && ready.empty()) return;
+        clear=reset;
+        reset=false;
+        done.swap(ready);
+    }
+    Guard guard;
+    std::vector<Binding> work;
+    for (auto it=bindings.begin(); it!=bindings.end();) {
+        if (clear || done.count(it->sha)) {
+            work.push_back(std::move(*it));
+            it=bindings.erase(it);
+        } else ++it;
+    }
+    for (auto& b:work) {
+        if (guard.active && (!clear || done.count(b.sha))) Refresh(b);
+        Release(b);
+    }
 }
 
 bool Install() {
     unity::textures::Init();
+    auto material=api::GetClass("UnityEngine.CoreModule.dll","UnityEngine","Material");
+    auto shader=api::GetClass("UnityEngine.CoreModule.dll","UnityEngine","Shader");
+    auto addr=[](const MethodInfo* m){ return m ? api::GetMethodPointer(m) : nullptr; };
+    if (shader) propertyId=reinterpret_cast<PropertyId>(addr(api::Resolve(
+        shader,"PropertyToID",true,"System.Int32",{"System.String"})));
+    if (material) {
+        getId=reinterpret_cast<GetId>(addr(api::Resolve(material,"GetTexture",false,
+                                                     "UnityEngine.Texture",{"System.Int32"})));
+        auto id=addr(api::Resolve(material,"SetTexture",false,"System.Void",{"System.Int32","UnityEngine.Texture"}));
+        auto name=addr(api::Resolve(material,"SetTexture",false,"System.Void",{"System.String","UnityEngine.Texture"}));
+        if (id && id!=name) hook::Install(id,reinterpret_cast<void*>(&HookId),
+            reinterpret_cast<void**>(&setId),"Material.SetTexture(int)");
+        if (name && name!=id && propertyId) hook::Install(name,reinterpret_cast<void*>(&HookName),
+            reinterpret_cast<void**>(&setName),"Material.SetTexture(string)");
+    }
 
     p_Material_get_mainTexture = reinterpret_cast<MaterialGetTextureFn>(
         api::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "Material", "get_mainTexture", 0));

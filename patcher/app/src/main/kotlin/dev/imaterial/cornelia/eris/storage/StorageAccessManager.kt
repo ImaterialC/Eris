@@ -163,6 +163,25 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         }
     }
 
+    fun syncTextures(all: Boolean, progress: (PackProgress) -> Unit): Int {
+        check(hasAccess())
+        fun bytes(name: String) = requireNotNull(packFile(name)) { "Missing $name" }.use { it.readBytes() }
+        val state = requireNotNull(installed()).state
+        val manifest = PackManifestParser.parseOuter(bytes(PackInstaller.OUTER_MANIFEST_NAME).decodeToString())
+        val core = requireNotNull(manifest.tiers).core
+        require(state.packId == manifest.id && state.version == manifest.version && state.coreSha256 == core.sha256)
+        require(core.checksumsFile == "pack-checksums.core.json")
+        val checksums = ChecksumPruner.parseChecksums(bytes(core.checksumsFile).decodeToString())
+        val sha = requireNotNull(checksums[TextureSync.INDEX]) { "This pack has no indexed textures" }
+        val mirror = configProvider()
+        mirror?.prepareTextureCache()
+        val cache = if (mirror == null) ZipSafeExtractor.resolveSafeChild(media, "translations/textures/Cache")
+            else File(context.cacheDir, "texture_sync")
+        return TextureSync.sync(manifest, bytes(TextureSync.INDEX), sha, all, cache,
+            existing = { packFile("textures/Cache/$it") },
+            publish = mirror?.let { it::publishTexture }, progress = progress)
+    }
+
     fun install(
         repo: String, token: String?, local: List<Uri>,
         onProgress: (PackProgress) -> Unit = {},

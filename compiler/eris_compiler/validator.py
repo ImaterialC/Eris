@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import re
+from eris_compiler.builders.dynamic import compile_rule
+from eris_compiler.builders.textures import raw_prefix
 import json
 import zipfile
 from pathlib import Path
@@ -120,6 +123,65 @@ def _validate_overlay(zf: zipfile.ZipFile, errors: list[str], core: bool) -> Non
         errors.append(f"{target}: {exc}")
 
 
+def _validate_extensions(zf: zipfile.ZipFile, manifest: dict, errors: list[str]) -> None:
+    counts, caps = manifest.get("counts", {}), manifest.get("capabilities", {})
+    for key in ("ui_regex", "unit_aliases", "textures_index"):
+        file = key.replace("_", "-") + ".json" if key == "textures_index" else key + ".json"
+        if file not in zf.namelist() and not caps.get(key) and key not in counts:
+            continue
+        try:
+            payload = json.loads(zf.read(file))
+            if key == "ui_regex":
+                valid = isinstance(payload, list) and all(
+                    isinstance(r["is_splitter"], bool) and r == compile_rule(
+                        r["pattern"], r["replacement"], r["is_splitter"]) for r in payload)
+            elif key == "unit_aliases":
+                valid = isinstance(payload, dict) and all(
+                    jp and isinstance(names, list) and names and all(isinstance(n, str) and n for n in names)
+                    for jp, names in payload.items())
+            else:
+                repo, sha = manifest["upstream_repo"], manifest["upstream_commit"]
+                valid = (payload["schema_version"] == 1 and payload["raw_host"] == "raw.githubusercontent.com"
+                         and payload["upstream_repo"] == repo and payload["upstream_commit"] == sha
+                         and payload["raw_prefix"] == raw_prefix(repo, sha)
+                         and counts["duplicate_textures"] == len(payload["duplicates"])
+                         and counts["alpha"] == len(payload["alpha"])
+                         and counts["atlas_pngs"] == len(payload["atlases"])
+                         and isinstance(payload["alpha_prefixes"], list)
+                         and all(isinstance(s, str) and s for s in payload["alpha_prefixes"]))
+                rows = []
+                for group in ("atlases", "textures", "duplicates", "alpha"):
+                    for stem, item in payload[group].items():
+                        variants = item if group == "duplicates" else [item]
+                        if group == "duplicates" and (len(variants) < 2 or stem in payload["textures"]):
+                            valid = False
+                        for row in variants:
+                            rows.append(row)
+                            path = row["path"]
+                            if (not stem or not path.startswith("src/BepInEx/Translation/en/")
+                                    or len(path.encode("utf-8")) > 2048 or any(ord(c) < 32 or c == ":" for c in path)
+                                    or any(x in ("", ".", "..", "foramd") for x in path.lower().split("/"))
+                                    or any(c in path for c in "%?#\\") or not path.lower().endswith((".png", ".jpg", ".jpeg"))
+                                    or not re.fullmatch("[a-f0-9]{64}", row["sha256"])
+                                    or not 0 < row["size_bytes"] <= 67108864
+                                    or not 0 < row["width"] <= 16384 or not 0 < row["height"] <= 16384):
+                                valid = False
+                            if group == "duplicates" and (
+                                not isinstance(row["bundle_scope"], str) or not row["bundle_scope"].strip()
+                                or not re.fullmatch("[a-f0-9]{512}", row["sig8"])
+                            ):
+                                valid = False
+                            if group == "atlases" and row["json_file"] is not None:
+                                uv = row["json_file"]
+                                if uv != f"textures/Atlas/{stem}.json" or not isinstance(json.loads(zf.read(uv))["sprites"], list):
+                                    valid = False
+                payload = rows
+            if not valid or counts[key] != len(payload):
+                errors.append(f"[core] Invalid {file} or count")
+        except (ValueError, KeyError, TypeError, AttributeError, re.error) as exc:
+            errors.append(f"[core] Invalid {file}: {exc}")
+
+
 def _validate_core_contents(
     zf: zipfile.ZipFile,
     manifest: dict[str, Any],
@@ -129,6 +191,7 @@ def _validate_core_contents(
 ) -> None:
     names = set(zf.namelist())
     _validate_overlay(zf, errors, core=True)
+    _validate_extensions(zf, manifest, errors)
     target_major = int((manifest.get("target_game") or {}).get("unity_major", 6000))
 
     # 1. Embedded eris-pack.json must parse cleanly.
@@ -166,6 +229,11 @@ def _validate_core_contents(
             UnityPy.config.FALLBACK_UNITY_VERSION = "6000.0.0f1"
             try:
                 env = UnityPy.load(raw)
+                if {int(f.target_platform) for f in env.assets} != {13}:
+                    errors.append(f"[core] Font bundle '{name}' does not exclusively target Android")
+                if ("android_fonts.sha256" not in names or
+                        _sha256_bytes(raw).encode() not in zf.read("android_fonts.sha256").splitlines()):
+                    errors.append(f"[core] Missing Android font digest for '{name}'")
                 has_font = any(o.type.name == "Font" for o in env.objects)
                 if not has_font:
                     errors.append(f"[core] Font bundle '{name}' contains no Unity Font asset")

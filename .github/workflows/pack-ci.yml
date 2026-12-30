@@ -35,7 +35,7 @@ on:
         type: boolean
         default: true
       skip_textures:
-        description: "Skip textures tier for fast core-only smoke build"
+        description: "Skip the texture index and UV metadata for a fast core-only smoke build"
         required: false
         type: boolean
         default: false
@@ -245,7 +245,7 @@ jobs:
 
       - name: Compile EN translation pack
         run: |
-          EXTRA_FLAGS=""
+          EXTRA_FLAGS="--full-textures"
           if [ "$SKIP_TEXTURES" = "true" ]; then
             EXTRA_FLAGS="--skip-textures"
           fi
@@ -294,6 +294,10 @@ jobs:
           caps = outer.get("capabilities") or {}
           if caps.get("truth_version") != os.environ["TRUTH_VERSION"] or caps.get("compiler_sha") != os.environ["COMPILER_SHA"]:
               raise SystemExit(f"Invalid capabilities metadata: {caps}")
+          if "textures" in outer["tiers"]:
+              raise SystemExit("Remote builds must not ship a textures ZIP")
+          if os.environ.get("SKIP_TEXTURES") != "true" and not caps.get("textures_index"):
+              raise SystemExit("Remote build missing pinned texture index")
           core_archive = outer["tiers"]["core"]["archive"]
           with zipfile.ZipFile(root / core_archive) as core:
               entries = json.loads(core.read("const_text.json"))
