@@ -417,6 +417,7 @@ void SetText(Object* self, String* text, Method method) {
 
 struct Binding {
     const char* name;
+    Method method;
     void* target;
     void* detour;
     void** original;
@@ -424,9 +425,9 @@ struct Binding {
 
 template<class Fn>
 Binding Candidate(Il2CppClass* owner, const char* name, const char* ret,
-                  std::initializer_list<const char*> args, Fn detour, Fn& original) {
-    auto method = api::Resolve(owner, name, false, ret, args);
-    return {name, api::GetMethodPointer(method), reinterpret_cast<void*>(detour),
+                  std::initializer_list<api::Parameter> args, Fn detour, Fn& original) {
+    auto method = api::ResolveDeclaredInstance(owner, name, ret, args);
+    return {name, method, api::GetMethodPointer(method), reinterpret_cast<void*>(detour),
             reinterpret_cast<void**>(&original)};
 }
 
@@ -662,20 +663,29 @@ void InstallProbe(std::string_view traceFileContent) {
     auto controller = api::GetClass("Assembly-CSharp.dll", "Elements", "PartsMonsterDetailTextController");
     auto plate = api::GetClass("Assembly-CSharp.dll", "Elements", "PartsMonsterDetailTextPlate");
     constexpr auto list = "System.Collections.Generic.List<System.String>";
-    constexpr auto parameter = "Elements.Data.MasterEnemyParameter+EnemyParameter";
+    // BeeByte rotates both MasterDB names. The detours only forward these objects.
+    constexpr auto opaque = api::Parameter::ReferenceClass();
+    constexpr auto tags = api::Parameter::ReferenceClass("Elements.PartsEnemyTag.TagUnitInfo",
+                                                         "Elements.PartsEnemyTag+TagUnitInfo");
+    const auto builder = Candidate(dialog, "createDetailStringList", list,
+                                   {opaque, opaque}, Detail, detail);
+    const auto shadowBuilder = Candidate(dialog, "createShadowSkillDescription", list,
+                                         {opaque, "System.Int32"}, Shadow, shadow);
     Binding bindings[] = {
-        Candidate(dialog, "createDetailStringList", list,
-                  {"Elements.Data.MasterUnitEnemyData+UnitEnemyData", parameter}, Detail, detail),
-        Candidate(dialog, "createShadowSkillDescription", list, {parameter, "System.Int32"}, Shadow, shadow),
+        builder, shadowBuilder,
         Candidate(dialog, "noColorStringToLineStringList", list, {"System.String", "System.Boolean"}, Split, split),
         Candidate(controller, "Initialize", "System.Void",
-                  {list, "System.Int32", "System.Int32", "Elements.PartsEnemyTag+TagUnitInfo"}, Initialize, initialize),
+                  {list, "System.Int32", "System.Int32", tags}, Initialize, initialize),
         Candidate(plate, "SetText", "System.Void", {"System.String"}, SetText, setText),
     };
     for (auto& b : bindings) {
-        size_t span = b.target ? platform::FunctionSpan(b.target) : 0;
+        if (!b.target) {
+            log::Warn("[Monster] %s unresolved. Probe disabled.", b.name);
+            return;
+        }
+        size_t span = platform::FunctionSpan(b.target);
         if (span < 16) {
-            log::Warn("[Monster] %s missing or unsafe span=%zu. Probe disabled.", b.name, span);
+            log::Warn("[Monster] %s unsafe span=%zu. Probe disabled.", b.name, span);
             return;
         }
         for (auto prior = bindings; prior != &b; ++prior) {
@@ -684,6 +694,17 @@ void InstallProbe(std::string_view traceFileContent) {
                 return;
             }
         }
+    }
+
+    // Detail(unit, enemy) and Shadow(enemy, id) must agree on the same enemy class.
+    auto paramClass = [](Method method, uint32_t index) {
+        return api::il2cpp_class_from_type(api::il2cpp_method_get_param(method, index));
+    };
+    auto unit = paramClass(builder.method, 0);
+    auto enemy = paramClass(builder.method, 1);
+    if (!unit || !enemy || unit == enemy || enemy != paramClass(shadowBuilder.method, 0)) {
+        log::Warn("[Monster] Inconsistent MasterDB parameter classes. Probe disabled.");
+        return;
     }
 
     detailText = metadata::TypedField(plate, "detailText", "Elements.CustomUILabel");

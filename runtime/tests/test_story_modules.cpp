@@ -46,6 +46,36 @@ void CopiedLists() {
     }
     assert(count == 2);
 }
+void MonsterProbeParameters() {
+    using namespace il2cpp::api;
+    constexpr auto opaque = Parameter::ReferenceClass();
+    constexpr auto tag = Parameter::ReferenceClass("Elements.PartsEnemyTag.TagUnitInfo",
+                                                    "Elements.PartsEnemyTag+TagUnitInfo");
+    int type = 0x12;  // IL2CPP_TYPE_CLASS
+    assert(!opaque.Matches(&type, "Rotated.Name"));  // No metadata exports yet.
+    il2cpp_type_is_byref = [](const void*) { return false; };
+    il2cpp_type_get_type = [](const void* t) { return *static_cast<const int*>(t); };
+    il2cpp_class_from_type = [](const void* t) { return const_cast<void*>(t); };
+    il2cpp_class_is_valuetype = [](void*) { return false; };
+    assert(opaque.Matches(&type, "Rotated.Name"));
+    assert(tag.Matches(&type, "Elements.PartsEnemyTag.TagUnitInfo"));
+    assert(tag.Matches(&type, "Elements.PartsEnemyTag+TagUnitInfo"));
+    assert(!tag.Matches(&type, "Other.TagUnitInfo"));
+    assert(!Parameter("System.Int32").Matches(&type, "System.UInt32"));
+    type = 0x0f;  // IL2CPP_TYPE_PTR
+    assert(!opaque.Matches(&type, "Rotated.Name*"));
+    type = 0x12;
+    il2cpp_class_is_valuetype = [](void*) { return true; };
+    assert(!opaque.Matches(&type, "Rotated.Name"));
+    il2cpp_class_is_valuetype = [](void*) { return false; };
+    il2cpp_type_is_byref = [](const void*) { return true; };
+    assert(!opaque.Matches(&type, "Rotated.Name"));
+    il2cpp_type_is_byref = nullptr;
+    il2cpp_type_get_type = nullptr;
+    il2cpp_class_from_type = nullptr;
+    il2cpp_class_is_valuetype = nullptr;
+}
+
 void MonsterProbeHelpers() {
     using namespace hooks::monster;
 
@@ -119,6 +149,7 @@ void MonsterProbeHelpers() {
 
 int main() {
     CopiedLists();
+    MonsterProbeParameters();
     MonsterProbeHelpers();
     // Synchronous continuation re-entry classification for StoryAuto.
     assert(ClassifyPrintReentry(false, false, false, 0, 0) == PrintReentry::Rotate);
