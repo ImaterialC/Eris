@@ -17,7 +17,9 @@ int main() {
     rows[0].scope = "event/103";
     rows[1].scope = "event/104";
     rows[1].signature.fill(255);
-    assert(data::Scoped(rows, data::BundleScope("Event_104_ui.unity3d")) == &rows[1]);
+    const auto flat = data::BundleScope("Event_104_ui.unity3d");
+    assert(flat == "event_104_ui" && !data::Scoped(rows, flat));
+    assert(data::Scoped(rows, data::BundleScope("A/Event/104.unity3d")) == &rows[1]);
     assert(!data::Scoped(rows, "event/105"));
     auto live = rows[1].signature;
     assert(data::Match(rows, 160, 64, live).image == &rows[1]);
@@ -40,23 +42,24 @@ int main() {
         auto pair = rows;
         const auto scope = data::BundleScope("Seven_EventData_10222.unity3d");
         pair[0].eventScope = "seven_eventdata_10221";
+        pair[1].eventScope = scope;
+        // Legacy signatures require the declared scope regardless of texture name.
+        for (auto name : {"Btn_EvQuest", "Btn_SubContents_lockBack", "event_logo_00000"}) {
+            assert(data::MatchDuplicate(pair, name, scope, 160, 64, live).image == &pair[1]);
+            assert(!data::MatchDuplicate(pair, name, "", 160, 64, live).image);
+            auto wrong = data::MatchDuplicate(pair, name, scope, 160, 64, pair[0].signature);
+            assert(!wrong.image && std::string_view(wrong.reason) == "scope_mismatch");
+        }
         auto translated = live;
-        for (int i = 0; i < 10; ++i)
-            std::fill_n(translated.begin() + 4*(9 + i%5 + 8*(i/5)), 3, 0);
-        assert(data::MatchDuplicate(pair, "Btn_EvQuest", scope, 160, 64, translated).image == &pair[1]);
-        assert(!data::MatchDuplicate(pair, "Btn_EvQuest", scope, 160, 64, pair[0].signature).image);
-        assert(!data::MatchDuplicate(pair, "Btn_SubContents_lockBack", scope, 160, 64, live).image);
         for (size_t i = 0; i < live.size(); ++i) if (i%4 != 3) translated[i] = 173;
         assert(!data::Match(pair, 160, 64, translated).image);
-        assert(data::MatchDuplicate(pair, "event_logo_00000", scope, 160, 64, translated).image == &pair[1]);
+        assert(!data::MatchDuplicate(pair, "event_logo_00000", scope, 160, 64, translated).image);
         const auto story = data::BundleScope("seven_eventstorytop_10222.unity3d");
-        assert(data::MatchDuplicate(pair, "obj_texture", story, 160, 64, translated).image == &pair[1]);
+        pair[1].eventScope = story;
+        assert(data::MatchDuplicate(pair, "obj_texture", story, 160, 64, live).image == &pair[1]);
         assert(!data::MatchDuplicate(pair, "obj_texture", "seven_eventstorytop_10221", 160, 64, live).image);
-        assert(!data::MatchDuplicate(pair, "obj_texture", scope, 160, 64, translated).image);
+        assert(!data::MatchDuplicate(pair, "obj_texture", scope, 160, 64, live).image);
         assert(!data::MatchDuplicate({pair[1]}, "obj_texture", story, 160, 64, translated).image);
-        pair[1].eventScope = "seven_eventdata_10209";
-        assert(data::MatchDuplicate(pair, "event_logo_00000", pair[1].eventScope, 160, 64, live).image == &pair[1]);
-        assert(!data::MatchDuplicate(pair, "obj_texture", story, 160, 64, live).image);
         pair[0].signature.fill(250);
         auto close = data::Match(pair, 160, 64, live);
         assert(!close.image && close.second > 0 && std::string_view(close.reason) == "margin");
