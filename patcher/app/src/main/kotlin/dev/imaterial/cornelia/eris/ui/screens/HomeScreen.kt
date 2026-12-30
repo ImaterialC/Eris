@@ -13,15 +13,18 @@ import androidx.compose.ui.unit.dp
 import dev.imaterial.cornelia.eris.data.RuntimeConfigStore as Store
 import dev.imaterial.cornelia.eris.ui.*
 import dev.imaterial.cornelia.eris.ui.components.CollapsibleGradientCard
+import dev.imaterial.cornelia.eris.service.PatchJobState
+import dev.imaterial.cornelia.eris.ui.components.GameSetupActions
 import dev.imaterial.cornelia.eris.ui.components.UpdatesCard
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.math.roundToInt
 
 @Composable
-internal fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLinks) {
+internal fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLinks, job: PatchJobState) {
     val health = vm.health
-    if (vm.initialRefreshDone && !health.ready) SetupReadiness(health, links)
+    GameSetupActions(vm, enabled, job)
+    if (vm.initialRefreshDone && !health.ready && health.patched) SetupReadiness(vm, links)
     FontRisk(vm, enabled)
     ConfigNotice(vm, enabled)
     val config = vm.config ?: Store.defaults
@@ -30,7 +33,7 @@ internal fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLi
         ConfigFlag(vm, editable, "UI translation", "enable_ui_translation")
         ConfigFlag(vm, editable, "MasterDB translation", "enable_master_translation")
         ConfigFlag(vm, editable, "Story translation", "enable_story_translation")
-        if (health.swapRequested && !health.canSwap) {
+        if (health.pack != null && health.swapRequested && !health.canSwap) {
             DependencyNote("Story bundle swap is paused. Check its requirements in Advanced.",
                 "Review swap", enabled) { links.open(Section.DEBUG) }
         }
@@ -75,7 +78,8 @@ internal fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLi
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SetupReadiness(health: SystemHealth, links: SectionLinks) {
+private fun SetupReadiness(vm: ErisAppViewModel, links: SectionLinks) {
+    val health = vm.health
     val storageReady = health.access && (!health.patched || health.storageMatches)
     val next = when {
         !health.patched -> Section.GAME

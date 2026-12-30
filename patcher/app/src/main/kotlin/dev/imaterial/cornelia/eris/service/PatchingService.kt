@@ -15,6 +15,7 @@ import dev.imaterial.cornelia.eris.R
 import dev.imaterial.cornelia.eris.core.apk.Elf16KbValidator
 import dev.imaterial.cornelia.eris.core.apk.InputSplitDetector
 import dev.imaterial.cornelia.eris.core.apk.ZipSafeExtractor
+import dev.imaterial.cornelia.eris.core.pack.PackProgress
 import dev.imaterial.cornelia.eris.core.pipeline.ErisPatchPipeline
 import dev.imaterial.cornelia.eris.crypto.KeystoreManager
 import dev.imaterial.cornelia.eris.data.Delivery
@@ -36,6 +37,9 @@ data class PatchJobState(
     val splits: List<InputSplitDetector.ApkInspection> = emptyList(),
     val log: List<String> = emptyList(),
     val share: File? = null,
+    val guided: Boolean = false,
+    val progress: PackProgress? = null,
+    val englishPending: Boolean = false,
 ) {
     val busy get() = stage == Stage.Inspecting || stage == Stage.Patching
     val single get() = splits.size == 1
@@ -69,9 +73,11 @@ class PatchingService : Service() {
         if (Build.VERSION.SDK_INT >= 26) notifications.createNotificationChannel(
             NotificationChannel("patch", getString(R.string.patch_channel), NotificationManager.IMPORTANCE_LOW)
         )
+        val guided = intent.action == SETUP
         val inspect = intent.action == INSPECT
         val repatchInstalled = intent.action == REPATCH_INSTALLED
         val initial = when {
+            guided -> "Preparing Priconne JP and English"
             inspect -> "Inspecting game files"
             repatchInstalled -> "Preparing in-place runtime repatch"
             else -> "Preparing patch"
@@ -79,7 +85,8 @@ class PatchingService : Service() {
         startForeground(7, notification(initial))
         mutable.value = PatchJobState(
             stage = if (inspect) Stage.Inspecting else Stage.Patching,
-            splits = if (inspect || repatchInstalled) emptyList() else mutable.value.splits,
+            guided = guided,
+            splits = if (guided || inspect || repatchInstalled) emptyList() else mutable.value.splits,
             log = listOf(initial),
         )
         job = scope.launch {
@@ -92,7 +99,7 @@ class PatchingService : Service() {
             var result: PatchJobState? = null
             try {
                 val dir = when {
-                    inspect || repatchInstalled -> {
+                    guided || inspect || repatchInstalled -> {
                         check(work.deleteRecursively())
                         File(work, UUID.randomUUID().toString()).apply { check(mkdirs()) }
                     }
@@ -100,6 +107,15 @@ class PatchingService : Service() {
                 }
                 workspace = if (dir.name == "splits") dir.parentFile else dir
                 result = when {
+                    guided -> {
+                        GameSetup(this@PatchingService, dir, logger) { progress, pending ->
+                            current.ensureActive()
+                            mutable.update { it.copy(progress = progress, englishPending = pending) }
+                        }.run(intent.getBooleanExtra("prepatched", false), intent.data,
+                            intent.getBooleanExtra("english", false))
+                        logger("Priconne JP and complete English are ready")
+                        mutable.value.copy(stage = Stage.Finished, progress = null, englishPending = false)
+                    }
                     inspect -> {
                         val splits = inspectInputs(intent, dir, logger)
                         logger("Ready to patch ${splits.size} APK(s)")
@@ -160,13 +176,16 @@ class PatchingService : Service() {
 
     private suspend fun repatchFromInstalled(intent: Intent, dir: File, log: (String) -> Unit): File? {
         val delivery = Delivery.valueOf(requireNotNull(intent.getStringExtra("delivery")))
-        val key = KeystoreManager(this).material()
+        check(SignaturePreflightCheck.inspect(this) == SignaturePreflightCheck.TrackAMatch) {
+            "Only a game signed by your personal key can be repatched"
+        }
+        val key = checkNotNull(KeystoreManager(this).existingMaterial())
         val game = InstalledGame.inspect(packageManager, null)
         check(game != null && game.mode != null) {
             "Priconne JP is not patched with Eris. Patch the game from Patcher first."
         }
         if (delivery == Delivery.SESSION || delivery == Delivery.SHIZUKU) {
-            check(SignaturePreflightCheck.inspect(this, key.primaryCertSha256) == SignaturePreflightCheck.CompatibleErisSignature) {
+            check(SignaturePreflightCheck.inspect(this, key.primaryCertSha256) == SignaturePreflightCheck.TrackAMatch) {
                 "Signing key mismatch with installed Priconne JP. Import your matching key first."
             }
             if (delivery == Delivery.SESSION && Build.VERSION.SDK_INT >= 26)
@@ -215,17 +234,17 @@ class PatchingService : Service() {
     private suspend fun patch(intent: Intent, dir: File, log: (String) -> Unit): File? {
         val current = currentCoroutineContext()
         val delivery = Delivery.valueOf(requireNotNull(intent.getStringExtra("delivery")))
-        val key = KeystoreManager(this).material()
+        val route = SignaturePreflightCheck.inspect(this)
         if (delivery == Delivery.SESSION || delivery == Delivery.SHIZUKU) {
-            check(SignaturePreflightCheck.inspect(this, key.primaryCertSha256) != SignaturePreflightCheck.IncompatibleSignature) {
-                "Signature conflict. Link your Cygames ID before uninstalling the existing game."
-            }
+            check(route.localInstallAllowed) { route.guidance }
             if (delivery == Delivery.SESSION && Build.VERSION.SDK_INT >= 26)
                 check(packageManager.canRequestPackageInstalls()) { "Allow installs from Eris first" }
             if (delivery == Delivery.SHIZUKU) check(ShizukuInstaller.status() == ShizukuInstaller.Status.Ready) {
                 "Grant Shizuku permission first"
             }
         }
+        val keys = KeystoreManager(this)
+        val key = if (route == SignaturePreflightCheck.TrackAMatch) checkNotNull(keys.existingMaterial()) else keys.material()
         val selected = mutable.value.splits.map { it.file }
         val overrides = mutableMapOf<String, File>()
         for (name in listOf("libil2cpp.so", "libnative.so", "liberis.so")) {
@@ -256,6 +275,10 @@ class PatchingService : Service() {
         intent: Intent,
         log: (String) -> Unit,
     ): File? {
+        if (delivery == Delivery.SESSION || delivery == Delivery.SHIZUKU) {
+            val route = SignaturePreflightCheck.inspect(this, result.signerCertSha256)
+            check(route.localInstallAllowed) { route.guidance }
+        }
         log(delivery.label)
         when (delivery) {
             Delivery.SESSION -> SessionPackageInstaller.install(this, result.patchedSplitFiles)
@@ -291,10 +314,18 @@ class PatchingService : Service() {
     companion object {
         const val RUNTIME = "runtime/arm64-v8a/liberis.so"
         private const val INSPECT = "inspect"
+        private const val SETUP = "setup"
         private const val REPATCH_INSTALLED = "repatch_installed"
         private val mutable = MutableStateFlow(PatchJobState())
         val state = mutable.asStateFlow()
         fun exportName(single: Boolean) = if (single) "Eris-Priconne.apk" else "Eris-Priconne.xapk"
+
+        fun setup(context: Context, prepatched: Boolean, original: Uri?, englishOnly: Boolean) {
+            val intent = Intent(context, PatchingService::class.java).setAction(SETUP)
+                .putExtra("prepatched", prepatched).putExtra("english", englishOnly)
+            if (original != null) intent.setData(original).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            ContextCompat.startForegroundService(context, intent)
+        }
 
         fun inspect(context: Context, inputs: List<Uri>) {
             ContextCompat.startForegroundService(context, Intent(context, PatchingService::class.java)

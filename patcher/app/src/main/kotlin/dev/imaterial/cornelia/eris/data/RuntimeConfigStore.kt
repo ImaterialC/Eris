@@ -28,7 +28,7 @@ object RuntimeConfigStore {
         put("enable_ui_translation", true)
         put("enable_master_translation", true)
         put("enable_story_translation", true)
-        put("enable_story_bundle_swap", false)
+        put("enable_story_bundle_swap", true)
         put("enable_texture_replacement", true)
         put("enable_custom_font", true)
         put("enable_text_settings", true)

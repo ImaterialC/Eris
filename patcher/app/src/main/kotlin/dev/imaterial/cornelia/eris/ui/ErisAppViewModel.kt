@@ -20,6 +20,8 @@ import dev.imaterial.cornelia.eris.storage.PackCapabilities
 import dev.imaterial.cornelia.eris.storage.StorageAccessManager
 import dev.imaterial.cornelia.eris.unpack.SenbeiJniUnpacker
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
@@ -149,6 +151,9 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
     var progress by mutableStateOf("")
+    // Conflate fast file events instead of queueing a main-thread coroutine for every entry.
+    private val progressEvents = MutableStateFlow<PackProgress?>(null)
+    val taskProgress = progressEvents.asStateFlow()
     var message by mutableStateOf<String?>(null)
     var importUri by mutableStateOf<Uri?>(null)
     var exportUri by mutableStateOf<Uri?>(null)
@@ -188,6 +193,8 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun refresh() {
+        if (PatchingService.state.value.let { it.guided && it.busy }) return
+        textures = prefs.textures
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             game = withContext(Dispatchers.IO) { InstalledGame.inspect(app.packageManager, game) }
@@ -201,7 +208,9 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                 runCatching { app.assets.open(PatchingService.RUNTIME).close() }.isSuccess
             }
             try {
-                signer = withContext(Dispatchers.IO) { keys.material().primaryCertSha256 }
+                signer = withContext(Dispatchers.IO) {
+                    runCatching { keys.existingMaterial()?.primaryCertSha256 }.getOrNull().orEmpty()
+                }
                 fallback = keys.usesFallback
                 signature = SignaturePreflightCheck.inspect(app, signer)
             } catch (e: CancellationException) {
@@ -291,7 +300,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                     channel = targetChannel,
                     app = appStatus,
                     runtime = runtimeStatus,
-                    pack = packStatus,
+                    pack = if (selected == repo) packStatus else PackUpdateStatus.Unknown,
                     checkedAtMs = System.currentTimeMillis(),
                 )
             } catch (e: CancellationException) {
@@ -308,9 +317,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     internal fun startAppSelfUpdate(release: ErisReleaseClient.RemoteReleaseDescriptor) = work("Updating Eris", refreshAfter = false) {
         val result = withContext(Dispatchers.IO) {
-            AppSelfUpdater.downloadAndInstall(app, release) { text ->
-                viewModelScope.launch { progress = text }
-            }
+            AppSelfUpdater.downloadAndInstall(app, release) { progressEvents.value = it }
         }
         when (result) {
             AppSelfUpdater.Result.Installed -> message = "Eris update committed."
@@ -339,6 +346,10 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
             val runtimeAsset = remoteRuntimeRelease.manifest.runtime.arm64V8a
             val runtimeFile = withContext(Dispatchers.IO) {
                 val target = File(File(app.cacheDir, "updates"), runtimeAsset.asset)
+                val title = "Updating Priconne runtime"
+                val download = PackProgress(title, 1, 2, "Downloading liberis.so",
+                    detailTotal = runtimeAsset.sizeBytes, detailUnit = PackProgressUnit.BYTES)
+                progressEvents.value = download
                 ErisReleaseClient().downloadVerifiedAsset(
                     release = remoteRuntimeRelease,
                     assetName = runtimeAsset.asset,
@@ -346,11 +357,9 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                     expectedSha256 = runtimeAsset.sha256,
                     destFile = target,
                 ) { done, total ->
-                    if (total > 0L) {
-                        val pct = ((done * 100L) / total).coerceIn(0L, 100L)
-                        viewModelScope.launch { progress = "Downloading liberis.so ($pct%)" }
-                    }
+                    progressEvents.value = download.copy(detailCurrent = done, detailTotal = total)
                 }
+                progressEvents.value = PackProgress(title, 2, 2, "Verifying 16 KB ELF alignment")
                 Elf16KbValidator.requireAarch6416Kb(target, "liberis.so")
                 target
             }
@@ -439,7 +448,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private fun work(label: String, refreshAfter: Boolean = true, block: suspend () -> Unit) {
-        if (busy) return
+        if (busy || PatchingService.state.value.busy) return
         busy = true
         progress = label
         viewModelScope.launch {
@@ -452,6 +461,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 message = e.message ?: e.javaClass.simpleName
             } finally {
+                progressEvents.value = null
                 busy = false
                 progress = ""
                 if (refreshAfter || !completed) refresh()
@@ -475,10 +485,23 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun chooseDelivery(value: Delivery) { delivery = value; prefs.delivery = value }
-    fun toggleTextures(value: Boolean) { textures = value; prefs.textures = value }
+    fun toggleTextures(value: Boolean) {
+        if (textures == value) return
+        textures = value
+        prefs.textures = value
+        updates = updates?.copy(pack = PackUpdateStatus.Unknown)
+    }
 
     fun inspect(uris: List<Uri>) {
         if (uris.isNotEmpty()) attempt { PatchingService.inspect(app, uris) }
+    }
+
+    fun setup(prepatched: Boolean, original: Uri?, englishOnly: Boolean) = attempt {
+        check(!busy && !PatchingService.state.value.busy) { "Wait for the current task" }
+        refreshJob?.cancel()
+        updateCheckJob?.cancel()
+        updates = null
+        PatchingService.setup(app, prepatched, original, englishOnly)
     }
 
     fun patch(dest: Uri? = null) = attempt {
@@ -486,6 +509,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun select(repo: String) {
+        if (selected != repo) updates = updates?.copy(pack = PackUpdateStatus.Unknown)
         selected = repo
         prefs.selected = selected
         preview = null
@@ -520,25 +544,68 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (!automatic || installed?.packId != latest.id || installed?.version != latest.version) preview = latest
     }
 
-    fun install(local: List<Uri> = emptyList()) = work("Preparing pack") {
+    private class ReviewRequired(val manifest: PackManifest) : Exception()
+
+    val packAction: String
+        get() {
+            val action = if (installed == null) "Install" else "Update"
+            return when {
+                !textures -> "$action core pack"
+                selected == AppPreferences.DEFAULT_REPO -> "$action full pack"
+                else -> "$action pack"
+            }
+        }
+
+    fun install(local: List<Uri> = emptyList(), reviewed: PackManifest? = null) = work("Preparing pack") {
         // Cancel any in-flight resume refresh (e.g. returning from the SAF picker) and serialize
         // pack state updates so PackPills refreshes immediately without stale overwrites.
         refreshJob?.cancel()
         val repo = selected
         val token = tokens[repo]
-        val result = packLock.withLock {
-            val installedResult = withContext(Dispatchers.IO) {
-                storage.install(repo, token, local) { text -> viewModelScope.launch { progress = text } }
+        var latest: PackManifest? = null
+        val result = try {
+            packLock.withLock {
+                val previous = pack
+                val mismatch = mismatchedMode != null
+                val include = textures
+                val expectFull = include && repo == AppPreferences.DEFAULT_REPO
+
+                // Validate the actual download. A rolling release can change after preview.
+                fun checkManifest(manifest: PackManifest) {
+                    latest = manifest
+                    if (manifest == reviewed) return
+                    val replacesPack = previous != null && previous.state.packId != manifest.id
+                    val missingStories = (expectFull || (previous?.androidStoryBundles ?: 0) > 0) &&
+                        manifest.capabilities?.fullStories != true
+                    val missingTextures = (expectFull || previous?.state?.texturesEnabled == true) &&
+                        (!include || manifest.tiers?.textures == null)
+                    val incompatible = !PackManifestParser.isRuntimeVersionCompatible(
+                        BuildConfig.ERIS_RUNTIME_VERSION, manifest.minRuntimeVersion)
+                    if (reviewed != null || mismatch || replacesPack || missingStories || missingTextures || incompatible) {
+                        throw ReviewRequired(manifest)
+                    }
+                }
+
+                val installedResult = withContext(Dispatchers.IO) {
+                    storage.install(repo, token, local,
+                        onProgress = { progressEvents.value = it },
+                        validateManifest = ::checkManifest,
+                        log = { android.util.Log.i("ErisPack", it) },
+                    )
+                }
+                pack = withContext(Dispatchers.IO) { storage.installed() }
+                installedResult
             }
-            pack = withContext(Dispatchers.IO) { storage.installed() }
-            installedResult
+        } catch (review: ReviewRequired) {
+            preview = review.manifest
+            return@work
         }
         updates?.let { current ->
             updates = current.copy(
                 pack = UpdateEvaluator.evaluatePack(
                     selectedRepo = repo,
                     installed = pack,
-                    remoteManifest = (current.pack as? PackUpdateStatus.UpdateAvailable)?.manifest,
+                    remoteManifest = latest,
                     error = null,
                     texturesWanted = textures,
                     activeRuntimeVersion = BuildConfig.ERIS_RUNTIME_VERSION,

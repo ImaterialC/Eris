@@ -59,7 +59,14 @@ class KeystoreManager(private val context: Context) {
     }
 
     fun material(): SigningMaterial = synchronized(lock) {
-        if (!active.baseFile.exists() && !File(dir, "eris-signing.p12.bak").exists()) regenerate()
+        existingMaterial() ?: run {
+            regenerate()
+            checkNotNull(existingMaterial())
+        }
+    }
+
+    fun existingMaterial(): SigningMaterial? = synchronized(lock) {
+        if (!active.baseFile.exists() && !File(dir, "eris-signing.p12.bak").exists()) return@synchronized null
         active.openRead().close()
         ApkSigningService.loadSigningMaterial(KeystoreConfig(active.baseFile, password()))
     }
@@ -132,7 +139,7 @@ class KeystoreManager(private val context: Context) {
 
     fun export(uri: Uri, backupPassword: String) = synchronized(lock) {
         require(backupPassword.isNotBlank()) { "Enter a backup password" }
-        val key = material()
+        val key = checkNotNull(existingMaterial()) { "No personal signing key to export" }
         requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { store(key, backupPassword, it) }
     }
 

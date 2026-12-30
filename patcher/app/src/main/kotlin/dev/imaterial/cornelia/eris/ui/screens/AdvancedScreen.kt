@@ -152,7 +152,7 @@ private fun SignerPanel(vm: ErisAppViewModel, enabled: Boolean) {
             vm.message = "Certificate fingerprint copied"
         }) { Text("Copy fingerprint") }
         Text("Keep a password-protected backup before clearing app data or changing devices.")
-        OutlinedButton(enabled = enabled, onClick = { save.launch("eris-signing.p12") }) { Text("Export .p12") }
+        OutlinedButton(enabled = enabled && vm.signer.isNotBlank(), onClick = { save.launch("eris-signing.p12") }) { Text("Export .p12") }
         OutlinedButton(enabled = enabled, onClick = { load.launch(arrayOf("*/*")) }) { Text("Import .p12 or .jks") }
         TextButton(enabled = enabled, onClick = { regenerate = true }) { Text("Regenerate key") }
     }

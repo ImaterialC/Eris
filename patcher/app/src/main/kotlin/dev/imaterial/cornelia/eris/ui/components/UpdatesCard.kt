@@ -149,7 +149,9 @@ internal fun UpdatesCard(vm: ErisAppViewModel, enabled: Boolean, links: SectionL
             "Priconne Runtime · liberis.so",
             installedSha?.let { "Game $it" } ?: "Not detected",
         )
-        when (runtimeStatus) {
+        if (vm.signature == dev.imaterial.cornelia.eris.installer.SignaturePreflightCheck.TrackBMatch) {
+            Text("Install / Update All updates the game and runtime together.")
+        } else when (runtimeStatus) {
             RuntimeUpdateStatus.Unknown -> Text(
                 bundledSha?.let { "Bundled runtime $it · Check game status in Patcher." }
                     ?: "Bundled runtime unavailable.",
@@ -273,8 +275,17 @@ internal fun UpdatesCard(vm: ErisAppViewModel, enabled: Boolean, links: SectionL
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                FilledTonalButton(enabled = enabled, onClick = { vm.preview = manifest }) {
-                    Text("Review & update pack")
+                if (!vm.hasStorage) {
+                    OutlinedButton(enabled = enabled, onClick = { links.open(Section.STORAGE) }) {
+                        Text("Grant storage access")
+                    }
+                } else if (!packStatus.requiresNewerRuntime) {
+                    FilledTonalButton(enabled = enabled, onClick = { vm.install() }) {
+                        Text(vm.packAction)
+                    }
+                }
+                TextButton(enabled = enabled, onClick = { vm.preview = manifest }) {
+                    Text("Review pack details")
                 }
             }
             is PackUpdateStatus.Error -> Text(

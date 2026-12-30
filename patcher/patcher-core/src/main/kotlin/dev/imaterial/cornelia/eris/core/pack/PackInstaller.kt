@@ -44,6 +44,20 @@ object PackInstaller {
         }.getOrNull()
     }
 
+    // Preserve the original positional logger signatures as well as trailing-lambda callers.
+    fun installFromRemote(
+        repoOrManifestUrl: String, translationsDir: File, workDir: File, activeRuntimeVersion: String,
+        includeTextures: Boolean, forceReinstall: Boolean, bearerToken: String?,
+        releaseClient: GitHubReleaseClient, downloader: TierDownloader, logger: (String) -> Unit,
+    ) = installFromRemote(repoOrManifestUrl, translationsDir, workDir, activeRuntimeVersion, includeTextures,
+        forceReinstall, bearerToken, releaseClient, downloader, onProgress = {}, logger = logger)
+
+    fun installFromLocalDir(
+        localPackDir: File, translationsDir: File, activeRuntimeVersion: String,
+        includeTextures: Boolean, forceReinstall: Boolean, logger: (String) -> Unit,
+    ) = installFromLocalDir(localPackDir, translationsDir, activeRuntimeVersion, includeTextures,
+        forceReinstall, onProgress = {}, logger = logger)
+
     fun installFromRemote(
         repoOrManifestUrl: String,
         translationsDir: File,
@@ -54,130 +68,101 @@ object PackInstaller {
         bearerToken: String? = null,
         releaseClient: GitHubReleaseClient = GitHubReleaseClient(),
         downloader: TierDownloader = TierDownloader(),
+        onProgress: (PackProgress) -> Unit = {},
+        validateManifest: (PackManifest) -> Unit = {},
         logger: (String) -> Unit = {},
     ): InstallResult {
+        onProgress(PackProgress(PackProgress.INSTALL, 1, 0, "Fetching manifest"))
         val remote = releaseClient.fetchLatestManifest(repoOrManifestUrl, bearerToken)
-        val manifest = remote.manifest
-        val tiers = requireNotNull(manifest.tiers) { "Remote eris-pack.json missing 'tiers'" }
-
-        val priorState = readInstalledState(translationsDir)
-        val samePack = priorState?.packId == manifest.id
-
-        val needCore = forceReinstall || !samePack || priorState.coreSha256 != tiers.core.sha256
-        val texTier = if (includeTextures) tiers.textures else null
-        val needTextures = texTier != null &&
-            (forceReinstall || !samePack || priorState.texturesSha256 != texTier.sha256)
-
+        validateManifest(remote.manifest)
         workDir.mkdirs()
-        val coreZip = if (needCore) {
-            val dest = File(workDir, tiers.core.archive)
-            logger("Downloading core tier ${tiers.core.archive} (${tiers.core.sizeBytes / 1024} KB)...")
-            downloader.downloadVerified(remote.tierUrl(tiers.core.archive), tiers.core, dest, bearerToken)
-        } else null
-
-        val texZip = if (needTextures) {
-            val dest = File(workDir, texTier.archive)
-            logger("Downloading textures tier ${texTier.archive} (${texTier.sizeBytes / (1024 * 1024)} MB)...")
-            downloader.downloadVerified(remote.tierUrl(texTier.archive), texTier, dest, bearerToken)
-        } else null
-
-        return try {
-            applyVerifiedPack(
-                manifest = manifest,
-                rawOuterManifestJson = remote.rawManifestJson,
-                repoUrl = repoOrManifestUrl,
-                coreZip = coreZip,
-                texturesZip = texZip,
-                translationsDir = translationsDir,
-                activeRuntimeVersion = activeRuntimeVersion,
-                includeTextures = includeTextures,
-                logger = logger,
-            )
+        val downloads = mutableListOf<File>()
+        try {
+            return install(
+                remote.manifest, remote.rawManifestJson, repoOrManifestUrl, translationsDir,
+                activeRuntimeVersion, includeTextures, forceReinstall, "Downloading", onProgress, logger,
+            ) { tier, report ->
+                logger("Downloading ${tier.archive} (${tier.sizeBytes / 1024} KB)...")
+                downloader.downloadVerified(remote.tierUrl(tier.archive), tier, File(workDir, tier.archive),
+                    bearerToken, report).also { downloads += it }
+            }
         } finally {
-            coreZip?.delete()
-            texZip?.delete()
+            downloads.forEach { it.delete() }
         }
     }
 
-    /**
-     * Installs a pack from a local directory containing `eris-pack.json` and the tier ZIPs
-     * (e.g., Phase 2 `eris-compile` / `contract_fixture` output or user-imported local pack).
-     */
+    /** Installs a pack from a directory containing eris-pack.json and the selected tier ZIPs. */
     fun installFromLocalDir(
         localPackDir: File,
         translationsDir: File,
         activeRuntimeVersion: String,
         includeTextures: Boolean = false,
         forceReinstall: Boolean = false,
+        onProgress: (PackProgress) -> Unit = {},
         logger: (String) -> Unit = {},
     ): InstallResult {
+        onProgress(PackProgress(PackProgress.INSTALL, 1, 0, "Reading manifest"))
         val manifestFile = File(localPackDir, OUTER_MANIFEST_NAME)
         require(manifestFile.isFile) { "Missing $OUTER_MANIFEST_NAME in ${localPackDir.absolutePath}" }
-
-        val rawOuter = manifestFile.readText(Charsets.UTF_8)
-        val manifest = PackManifestParser.parseOuter(rawOuter)
-        val tiers = requireNotNull(manifest.tiers)
-
-        val priorState = readInstalledState(translationsDir)
-        val samePack = priorState?.packId == manifest.id
-
-        val needCore = forceReinstall || !samePack || priorState.coreSha256 != tiers.core.sha256
-        val coreZip = if (needCore) {
-            File(localPackDir, tiers.core.archive).also {
-                TierDownloader.verifyLocalFile(it, tiers.core.sizeBytes, tiers.core.sha256)
+        val raw = manifestFile.readText(Charsets.UTF_8)
+        return install(
+            PackManifestParser.parseOuter(raw), raw, "local://${localPackDir.canonicalPath}", translationsDir,
+            activeRuntimeVersion, includeTextures, forceReinstall, "Verifying", onProgress, logger,
+        ) { tier, report ->
+            File(localPackDir, tier.archive).also {
+                TierDownloader.verifyLocalFile(it, tier.sizeBytes, tier.sha256, report)
             }
-        } else null
-
-        val texTier = if (includeTextures) tiers.textures else null
-        val needTextures = texTier != null &&
-            (forceReinstall || !samePack || priorState.texturesSha256 != texTier.sha256)
-        val texZip = if (needTextures) {
-            File(localPackDir, texTier.archive).also {
-                TierDownloader.verifyLocalFile(it, texTier.sizeBytes, texTier.sha256)
-            }
-        } else null
-
-        return applyVerifiedPack(
-            manifest = manifest,
-            rawOuterManifestJson = rawOuter,
-            repoUrl = "local://${localPackDir.canonicalPath}",
-            coreZip = coreZip,
-            texturesZip = texZip,
-            translationsDir = translationsDir,
-            activeRuntimeVersion = activeRuntimeVersion,
-            includeTextures = includeTextures,
-            logger = logger,
-        )
+        }
     }
 
-    private fun applyVerifiedPack(
+    private fun install(
         manifest: PackManifest,
         rawOuterManifestJson: String,
-        repoUrl: String?,
-        coreZip: File?,
-        texturesZip: File?,
+        repoUrl: String,
         translationsDir: File,
         activeRuntimeVersion: String,
         includeTextures: Boolean,
+        forceReinstall: Boolean,
+        action: String,
+        onProgress: (PackProgress) -> Unit,
         logger: (String) -> Unit,
+        obtain: (TierDescriptor, (Long, Long) -> Unit) -> File,
     ): InstallResult {
         require(PackManifestParser.isRuntimeVersionCompatible(activeRuntimeVersion, manifest.minRuntimeVersion)) {
             "Pack '${manifest.name}' requires liberis.so >= ${manifest.minRuntimeVersion} (installed: $activeRuntimeVersion)"
         }
-        val tiers = requireNotNull(manifest.tiers) { "Outer manifest missing 'tiers'" }
+        val tiers = requireNotNull(manifest.tiers)
+        val priorState = readInstalledState(translationsDir)
+        val switchingPack = priorState != null && priorState.packId != manifest.id
+        val refresh = forceReinstall || switchingPack || priorState == null
+        val core = tiers.core.takeIf { refresh || priorState?.coreSha256 != it.sha256 }
+        val selectedTextures = tiers.textures?.takeIf { includeTextures }
+        val textures = selectedTextures?.takeIf { refresh || priorState?.texturesSha256 != it.sha256 }
+
+        // Manifest, two stages per changed tier, and the final metadata commit.
+        val total = 2 + 2 * listOfNotNull(core, textures).size
+        var index = 1
+        fun stage(label: String, unit: PackProgressUnit, count: Long, detail: String = "") =
+            PackProgress(PackProgress.INSTALL, ++index, total, label, detailTotal = count,
+                detailUnit = unit, detailText = detail).also(onProgress)
+
+        fun prepare(tier: TierDescriptor, label: String): File {
+            val step = stage("$action $label", PackProgressUnit.BYTES, tier.sizeBytes, tier.archive)
+            return obtain(tier) { done, _ -> onProgress(step.copy(detailCurrent = done)) }
+        }
+        // Verify both archives before changing any installed files.
+        val coreZip = core?.let { prepare(it, "core") }
+        val texturesZip = textures?.let { prepare(it, "textures") }
         if (!translationsDir.exists() && !translationsDir.mkdirs()) {
             throw IOException("Failed to create translations directory: ${translationsDir.absolutePath}")
         }
 
-        val priorState = readInstalledState(translationsDir)
-        val switchingPack = priorState != null && priorState.packId != manifest.id
         var totalExtracted = 0
         var totalPruned = 0
 
         // 1. Orphan texture cleanup when switching pack IDs, disabling textures, or new pack has no textures tier.
-        val wantTextures = includeTextures && tiers.textures != null
         val existingTexChecksumsFile = File(translationsDir, tiers.textures?.checksumsFile ?: DEFAULT_TEXTURES_CHECKSUMS)
-        if ((!wantTextures || switchingPack) && existingTexChecksumsFile.isFile) {
+        if ((selectedTextures == null || switchingPack) && existingTexChecksumsFile.isFile) {
             val oldTex = ChecksumPruner.readChecksumsFile(existingTexChecksumsFile)
             val pruned = ChecksumPruner.pruneStaleFiles(translationsDir, oldTex, emptyMap())
             existingTexChecksumsFile.delete()
@@ -185,52 +170,40 @@ object PackInstaller {
             logger("Cleaned up ${pruned.size} orphaned texture file(s)")
         }
 
-        // 2. Apply core tier if changed.
-        if (coreZip != null) {
-            val stats = extractAndPruneTier(
-                tierZip = coreZip,
-                tier = tiers.core,
-                isCoreTier = true,
-                translationsDir = translationsDir,
-                logger = logger,
-            )
-            totalExtracted += stats.first
-            totalPruned += stats.second
+        fun extract(file: File, tier: TierDescriptor, isCore: Boolean, label: String) {
+            val step = stage("Extracting & verifying $label", PackProgressUnit.FILES, 0)
+            val (extracted, pruned) = extractAndPruneTier(file, tier, isCore, translationsDir, logger) { done, count, name ->
+                onProgress(step.copy(detailCurrent = done.toLong(), detailTotal = count.toLong(), detailText = name))
+            }
+            totalExtracted += extracted
+            totalPruned += pruned
         }
+        if (coreZip != null) extract(coreZip, tiers.core, true, "core")
+        if (texturesZip != null) extract(texturesZip, requireNotNull(textures), false, "textures")
 
-        // 3. Apply textures tier if opted in & changed.
-        if (wantTextures && texturesZip != null) {
-            val stats = extractAndPruneTier(
-                tierZip = texturesZip,
-                tier = tiers.textures,
-                isCoreTier = false,
-                translationsDir = translationsDir,
-                logger = logger,
-            )
-            totalExtracted += stats.first
-            totalPruned += stats.second
-        }
-
-        // 4. Atomic commit: write outer eris-pack.json LAST, then installed-state.json.
+        // Commit the outer manifest and installed state last.
+        val commit = stage("Saving pack metadata", PackProgressUnit.FILES, 2)
         writeTextAtomically(File(translationsDir, OUTER_MANIFEST_NAME), rawOuterManifestJson)
+        onProgress(commit.copy(detailCurrent = 1, detailText = OUTER_MANIFEST_NAME))
         val newState = InstalledPackState(
             repoUrl = repoUrl,
             packId = manifest.id,
             version = manifest.version,
             coreSha256 = tiers.core.sha256,
-            texturesSha256 = if (wantTextures) tiers.textures.sha256 else null,
-            texturesEnabled = wantTextures,
+            texturesSha256 = selectedTextures?.sha256,
+            texturesEnabled = selectedTextures != null,
         )
         writeTextAtomically(
             File(translationsDir, INSTALLED_STATE_NAME),
             PackManifestParser.json.encodeToString(newState),
         )
 
+        onProgress(commit.copy(detailCurrent = 2, detailText = INSTALLED_STATE_NAME))
         return InstallResult(
             packId = manifest.id,
             version = manifest.version,
             coreUpdated = coreZip != null,
-            texturesUpdated = wantTextures && texturesZip != null,
+            texturesUpdated = texturesZip != null,
             filesExtracted = totalExtracted,
             filesPruned = totalPruned,
         )
@@ -242,6 +215,7 @@ object PackInstaller {
         isCoreTier: Boolean,
         translationsDir: File,
         logger: (String) -> Unit,
+        report: (Int, Int, String) -> Unit,
     ): Pair<Int, Int> {
         val checksumsName = ZipSafeExtractor.normalizeZipPath(tier.checksumsFile)
         val checksumsDest = ZipSafeExtractor.resolveSafeChild(translationsDir, checksumsName)
@@ -264,6 +238,8 @@ object PackInstaller {
                 ?: throw IOException("Tier ZIP '${tierZip.name}' is missing '$checksumsName'")
             newChecksumsRaw = zf.getInputStream(checksumsEntry).bufferedReader(Charsets.UTF_8).readText()
             newChecksums = ChecksumPruner.parseChecksums(newChecksumsRaw)
+            val total = newChecksums.size.takeIf { it > 0 } ?: tier.fileCount
+            report(0, total, tier.archive)
 
             val buffer = ByteArray(128 * 1024)
             val entries = zf.entries()
@@ -301,6 +277,7 @@ object PackInstaller {
                     }
                     atomicReplace(tmp, target)
                     extractedCount++
+                    report(extractedCount, total, norm)
                 } catch (t: Throwable) {
                     tmp.delete()
                     throw t

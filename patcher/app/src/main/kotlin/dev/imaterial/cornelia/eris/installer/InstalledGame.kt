@@ -90,6 +90,8 @@ internal data class InstalledGame(
             digest.digest().joinToString("") { "%02x".format(it) }
         }.getOrNull()
 
+        fun runtimeDigest(paths: List<String>): String? = scanRuntime(paths)?.sha256
+
         // Single-pass scan over the installed APK/splits: computes exact SHA-256 of lib/arm64-v8a/liberis.so
         // while checking for the Phase 4A-2 story module config key.
         private fun scanRuntime(paths: List<String>): RuntimeScan? {

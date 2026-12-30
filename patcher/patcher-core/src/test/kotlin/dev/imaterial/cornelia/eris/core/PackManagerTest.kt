@@ -3,7 +3,13 @@ package dev.imaterial.cornelia.eris.core
 import dev.imaterial.cornelia.eris.core.pack.GitHubReleaseClient
 import dev.imaterial.cornelia.eris.core.pack.PackInstaller
 import dev.imaterial.cornelia.eris.core.pack.PackManifestParser
+import dev.imaterial.cornelia.eris.core.pack.PackProgress
+import dev.imaterial.cornelia.eris.core.pack.PackProgressUnit
 import dev.imaterial.cornelia.eris.core.pack.TierDownloader
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -40,6 +46,34 @@ class PackManagerTest {
     }
 
     @Test
+    fun remoteUpdateDownloadsOnlyMissingTextures(@TempDir tmp: File) {
+        val source = File(tmp, "pack").apply { mkdirs() }
+        val target = File(tmp, "translations")
+        createPackFixture(source, "test-en", "1.0.0",
+            mapOf("master.json" to "{}"), mapOf("textures/logo.png" to "PNG"))
+        PackInstaller.installFromLocalDir(source, target, "0.1.0")
+
+        val requests = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val name = chain.request().url.pathSegments.last()
+            requests += name
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(File(source, name).readBytes().toResponseBody()).build()
+        }.build()
+        val progress = mutableListOf<PackProgress>()
+        PackInstaller.installFromRemote(
+            "https://example.org/eris-pack.json", target, File(tmp, "downloads"), "0.1.0",
+            includeTextures = true, releaseClient = GitHubReleaseClient(client), downloader = TierDownloader(client),
+            onProgress = { progress += it },
+        )
+        assertEquals(listOf("eris-pack.json", "eris-pack-en-textures.zip"), requests)
+        val download = progress.last { it.detailUnit == PackProgressUnit.BYTES }
+        assertEquals(File(source, requests.last()).length(), download.detailCurrent)
+        assertEquals(4, progress.last().stageTotal)
+        assertTrue(File(target, "textures/logo.png").isFile)
+    }
+
+    @Test
     fun installUpgradePrunesStaleAndTexturesOffCleansOrphans(@TempDir tmp: File) {
         val translationsDir = File(tmp, "translations")
 
@@ -58,12 +92,27 @@ class PackManagerTest {
             ),
         )
 
+        val progress = mutableListOf<PackProgress>()
         val r1 = PackInstaller.installFromLocalDir(
             localPackDir = packV1,
             translationsDir = translationsDir,
             activeRuntimeVersion = "0.1.0",
             includeTextures = true,
+            onProgress = { progress += it },
         )
+        val stages = progress.groupBy { it.stageIndex }
+        assertEquals((1..6).toList(), stages.keys.toList())
+        assertTrue(progress.zipWithNext().all { (a, b) -> a.stageIndex <= b.stageIndex })
+        for (index in 2..6) {
+            val events = stages.getValue(index)
+            assertTrue(events.all { it.stageTotal == 6 })
+            assertTrue(events.zipWithNext().all { (a, b) -> a.detailCurrent <= b.detailCurrent })
+            val end = events.last()
+            assertEquals(if (index <= 3) PackProgressUnit.BYTES else PackProgressUnit.FILES, end.detailUnit)
+            assertTrue(end.detailTotal > 0)
+            assertEquals(end.detailTotal, end.detailCurrent)
+        }
+        assertEquals(listOf(1L, 2L), stages.getValue(4).map { it.detailCurrent }.filter { it > 0 })
         assertTrue(r1.coreUpdated)
         assertTrue(r1.texturesUpdated)
         assertTrue(File(translationsDir, "master.json").isFile)
@@ -72,6 +121,14 @@ class PackManagerTest {
         // Outer eris-pack.json must retain 'tiers' (not overwritten by embedded manifest)
         val installedOuter = PackManifestParser.parseOuter(File(translationsDir, "eris-pack.json").readText())
         assertEquals("1.0.0", installedOuter.version)
+
+        // Rechecking an unchanged pack should skip both archive reads and extractions.
+        progress.clear()
+        PackInstaller.installFromLocalDir(packV1, translationsDir, "0.1.0", includeTextures = true,
+            onProgress = { progress += it })
+        assertEquals(2, progress.last().stageTotal)
+        assertEquals(2, progress.last().stageIndex)
+        assertFalse(progress.any { it.detailUnit == PackProgressUnit.BYTES })
 
         // v2 pack removes stale.json and user turns Textures OFF -> orphaned texture must be pruned!
         val packV2 = File(tmp, "pack-v2").apply { mkdirs() }

@@ -72,6 +72,9 @@ android {
         buildConfigField("String", "ERIS_RUNTIME_VERSION", quoteBuildConfig(detectedRuntimeVersion))
         buildConfigField("String", "APP_CHANNEL", quoteBuildConfig(appChannel))
         buildConfigField("String", "GIT_SHA", quoteBuildConfig(appGitSha))
+        val gamePin = providers.gradleProperty("erisTrackBSignerSha256").orElse("").get().trim().lowercase()
+        require(gamePin.isEmpty() || gamePin.matches(Regex("[0-9a-f]{64}"))) { "Invalid erisTrackBSignerSha256" }
+        buildConfigField("String", "TRACK_B_SIGNER_SHA256", quoteBuildConfig(gamePin))
     }
     buildFeatures {
         compose = true

@@ -12,6 +12,7 @@ import androidx.compose.ui.unit.dp
 import dev.imaterial.cornelia.eris.BuildConfig
 import dev.imaterial.cornelia.eris.core.pack.PackManifest
 import dev.imaterial.cornelia.eris.core.pack.PackManifestParser
+import dev.imaterial.cornelia.eris.data.AppPreferences
 import dev.imaterial.cornelia.eris.ui.ErisAppViewModel
 import dev.imaterial.cornelia.eris.ui.RuntimeUpdateStatus
 import dev.imaterial.cornelia.eris.ui.Toggle
@@ -26,8 +27,8 @@ fun TranslationUpdateDialog(vm: ErisAppViewModel, pack: PackManifest, enabled: B
     var include by remember(pack) { mutableStateOf(textures != null && vm.textures) }
     var credits by remember(pack) { mutableStateOf(false) }
     val storiesCount = pack.capabilities?.androidStoryBundles
-    val downgradeToLean = (vm.health.pack?.androidStoryBundles ?: 0) > 0 &&
-        pack.capabilities?.fullStories == false
+    val hasStories = (vm.health.pack?.androidStoryBundles ?: 0) > 0
+    val expectFull = vm.textures && vm.selected == AppPreferences.DEFAULT_REPO
     fun close() { vm.preview = null }
     AlertDialog(onDismissRequest = ::close, title = { Text("Translation update") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -44,11 +45,10 @@ fun TranslationUpdateDialog(vm: ErisAppViewModel, pack: PackManifest, enabled: B
                 else "Lean Stories (JSON only)"
                 Text(storySummary, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             }
-            if (downgradeToLean) {
-                Text(
-                    "Warning: this Lean pack will replace your installed Full Story bundles and pause Story bundle swap.",
-                    color = MaterialTheme.colorScheme.error,
-                )
+            if ((hasStories || expectFull) && pack.capabilities?.fullStories != true) {
+                Text(if (hasStories) "This update may remove your installed Story bundles."
+                    else "This release does not confirm that it includes Full Stories.",
+                    color = MaterialTheme.colorScheme.error)
             }
             Text("Requires runtime ${pack.minRuntimeVersion} · Bundled $current")
             if (!compatible) Text("Update Eris before installing this pack.", color = MaterialTheme.colorScheme.error)
@@ -65,7 +65,8 @@ fun TranslationUpdateDialog(vm: ErisAppViewModel, pack: PackManifest, enabled: B
             if (textures != null) {
                 Toggle("Include textures · ${Formatter.formatFileSize(context, textures.sizeBytes)}",
                     include, enabled) { include = it }
-            } else Text("No texture tier")
+            } else Text("This release does not include textures.",
+                color = if (expectFull) MaterialTheme.colorScheme.error else LocalContentColor.current)
             if (!include && vm.installed?.texturesEnabled == true) Text("This will remove previously managed textures.")
             if (pack.credits.isNotEmpty()) {
                 TextButton(onClick = { credits = !credits }) { Text(if (credits) "Hide credits" else "Credits") }
@@ -73,10 +74,10 @@ fun TranslationUpdateDialog(vm: ErisAppViewModel, pack: PackManifest, enabled: B
             }
         }
     }, confirmButton = {
-        GradientPillButton("OK", enabled = enabled && compatible && vm.hasStorage) {
-            vm.toggleTextures(include)
+        GradientPillButton(if (vm.installed == null) "Install pack" else "Update pack", enabled = enabled && compatible && vm.hasStorage) {
+            if (textures != null) vm.toggleTextures(include)
             close()
-            vm.install()
+            vm.install(reviewed = pack)
         }
     }, dismissButton = { TextButton(onClick = ::close) { Text("Cancel") } })
 }
