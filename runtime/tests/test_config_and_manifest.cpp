@@ -1,3 +1,4 @@
+#include "core/boot_policy.h"
 #include "core/config.h"
 #include "data/pack_manifest.h"
 
@@ -88,6 +89,53 @@ int main() {
 
     // Invalid JSON rejected cleanly.
     assert(!data::ParsePackManifest("{broken", manifest, "0.1.0", &err));
+
+    // 3. Startup IL2CPP fallback policy (prevents first-boot SIGSEGV before il2cpp_init).
+    {
+        // Cold first boot >5s: corlib stays null until hook enters at 8s.
+        boot::FallbackPollState cold;
+        cold.hookInstalled = true;
+        cold.hasCorlibProbe = true;
+        int slowLogs = 0;
+        for (int ms = 0; ms < 8000; ms += 250) {
+            auto act = cold.Step(ms == 0 ? 0 : 250, false, false, false);
+            assert(act == boot::FallbackAction::Continue);
+            if (cold.ShouldLogSlowBoot()) ++slowLogs;
+        }
+        assert(slowLogs == 1);
+        assert(cold.Step(250, true, false, false) == boot::FallbackAction::GiveUpToHook);
+
+        // Slow o_il2cpp_init: initEntered disarms fallback even after corlib becomes non-null.
+        boot::FallbackPollState slowInit;
+        slowInit.hookInstalled = true;
+        slowInit.hasCorlibProbe = true;
+        assert(slowInit.Step(0, true, false, true) == boot::FallbackAction::GiveUpToHook);
+
+        // 60s timeout cap with corlib still null: exit cleanly without blind fallback.
+        boot::FallbackPollState timeout;
+        timeout.hookInstalled = true;
+        timeout.hasCorlibProbe = true;
+        boot::FallbackAction last = boot::FallbackAction::Continue;
+        for (int ms = 0; ms <= 60000; ms += 250) {
+            last = timeout.Step(ms == 0 ? 0 : 250, false, false, false);
+            if (last != boot::FallbackAction::Continue) break;
+        }
+        assert(last == boot::FallbackAction::GiveUpToHook);
+
+        // Genuine late attach: corlib already ready, settles 1500ms then runs fallback once.
+        boot::FallbackPollState late;
+        late.hookInstalled = true;
+        late.hasCorlibProbe = true;
+        assert(late.Step(0, false, false, true) == boot::FallbackAction::Continue);
+        assert(late.Step(1250, false, false, true) == boot::FallbackAction::Continue);
+        assert(late.Step(250, false, false, true) == boot::FallbackAction::RunFallback);
+
+        // Missing il2cpp_get_corlib probe: never fires blind fallback.
+        boot::FallbackPollState noProbe;
+        noProbe.hookInstalled = true;
+        noProbe.hasCorlibProbe = false;
+        assert(noProbe.Step(0, false, false, false) == boot::FallbackAction::GiveUpToHook);
+    }
 
     std::puts("[PASS] test_config_and_manifest");
     return 0;

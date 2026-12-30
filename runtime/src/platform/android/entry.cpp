@@ -1,3 +1,4 @@
+#include "core/boot_policy.h"
 #include "core/config.h"
 #include "core/logger.h"
 #include "data/translation_store.h"
@@ -11,6 +12,7 @@
 #include "hooks/ui_hook.h"
 #include "il2cpp/il2cpp_api.h"
 #include "il2cpp/metadata_resolver.h"
+#include "platform/services.h"
 
 #include <atomic>
 #include <cstdint>
@@ -34,13 +36,17 @@ constexpr const char* kBootstrapClassName =
     "dev/imaterial/cornelia/eris/bridge/ErisBootstrap";
 
 using Il2CppInitFn = void* (*)(const char* domainName);
+using Il2CppInitUtf16Fn = void* (*)(const char16_t* domainName);
+using Il2CppGetCorlibFn = const eris::il2cpp::Il2CppImage* (*)();
 Il2CppInitFn o_il2cpp_init = nullptr;
+Il2CppInitUtf16Fn o_il2cpp_init_utf16 = nullptr;
 
 std::once_flag g_storageOnce;
 std::atomic<bool> g_storageBootstrapped{false};
 std::atomic<bool> g_jniOnLoadSeen{false};
 std::atomic<bool> g_awaitingJavaPaths{false};
 std::atomic<bool> g_waitThreadStarted{false};
+std::atomic<bool> g_il2cppInitEntered{false};
 std::atomic<bool> g_hooksInitialized{false};
 std::atomic<void*> g_il2cppHandle{nullptr};
 
@@ -99,7 +105,27 @@ bool IsMonsterProbeBuild() {
 }
 #endif
 
-void InitializeRuntime() {
+struct ScopedIl2CppThread {
+    eris::il2cpp::Il2CppThread* attached = nullptr;
+
+    explicit ScopedIl2CppThread(bool needAttach) {
+        if (!needAttach) return;
+        const bool alreadyAttached =
+            eris::il2cpp::api::il2cpp_thread_current &&
+            eris::il2cpp::api::il2cpp_thread_current() != nullptr;
+        if (!alreadyAttached) {
+            attached = eris::il2cpp::api::AttachCurrentThread();
+        }
+    }
+
+    ~ScopedIl2CppThread() {
+        if (attached) {
+            eris::il2cpp::api::DetachCurrentThread(attached);
+        }
+    }
+};
+
+void InitializeRuntime(bool onUnityMain) {
     if (g_hooksInitialized.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
@@ -122,6 +148,8 @@ void InitializeRuntime() {
         return;
     }
 
+    ScopedIl2CppThread threadGuard(!onUnityMain);
+
     // Ensure metadata + hooks see initialized dictionaries without racing PackThread.
     eris::data::TranslationStore::Instance().WaitForLoad();
     eris::il2cpp::metadata::ResolveAll();
@@ -141,16 +169,26 @@ void InitializeRuntime() {
     eris::hooks::story::Install();
     eris::hooks::texture::Install();
     eris::hooks::bundle::Install();
-    eris::hooks::graphics::Install();
+    eris::hooks::graphics::Install(onUnityMain);
 
-    eris::log::Info("[Boot] Runtime ready (backend=%s, hooks=%zu).",
-                    eris::hook::BackendName(), eris::hook::InstalledCount());
+    eris::log::Info("[Boot] Runtime ready (backend=%s, hooks=%zu, path=%s).",
+                    eris::hook::BackendName(), eris::hook::InstalledCount(),
+                    onUnityMain ? "il2cpp_init" : "late-fallback");
 }
 
 void* Hook_il2cpp_init(const char* domainName) {
+    g_il2cppInitEntered.store(true, std::memory_order_release);
     eris::log::Info("[Boot] Hook_il2cpp_init(%s)", domainName ? domainName : "(null)");
     void* domain = o_il2cpp_init ? o_il2cpp_init(domainName) : nullptr;
-    InitializeRuntime();
+    InitializeRuntime(/*onUnityMain=*/true);
+    return domain;
+}
+
+void* Hook_il2cpp_init_utf16(const char16_t* domainName) {
+    g_il2cppInitEntered.store(true, std::memory_order_release);
+    eris::log::Info("[Boot] Hook_il2cpp_init_utf16()");
+    void* domain = o_il2cpp_init_utf16 ? o_il2cpp_init_utf16(domainName) : nullptr;
+    InitializeRuntime(/*onUnityMain=*/true);
     return domain;
 }
 
@@ -190,24 +228,67 @@ void WaitWorkerLoop() {
     g_il2cppHandle.store(handle, std::memory_order_release);
     eris::log::Info("[Boot] Detected libil2cpp.so @ %p.", handle);
 
-    void* pInit = dlsym(handle, "il2cpp_init");
-    if (pInit) {
+    void* pInit = eris::platform::FindSymbol(handle, "il2cpp_init");
+    void* pInitUtf16 = eris::platform::FindSymbol(handle, "il2cpp_init_utf16");
+    auto pGetCorlib = reinterpret_cast<Il2CppGetCorlibFn>(
+        eris::platform::FindSymbol(handle, "il2cpp_get_corlib"));
+
+    bool initHooked = false;
+    if (pInit || pInitUtf16) {
         eris::hook::Init();
-        if (eris::hook::Install(pInit, reinterpret_cast<void*>(&Hook_il2cpp_init),
-                                reinterpret_cast<void**>(&o_il2cpp_init), "il2cpp_init")) {
-            // Safety fallback in case il2cpp_init already executed before the hook attached.
-            usleep(5000 * 1000);
-            if (!g_hooksInitialized.load(std::memory_order_acquire)) {
-                eris::log::Warn("[Boot] il2cpp_init hook did not fire within 5s; running fallback init.");
-                InitializeRuntime();
-            }
-            return;
+        if (pInit) {
+            initHooked = eris::hook::Install(
+                pInit, reinterpret_cast<void*>(&Hook_il2cpp_init),
+                reinterpret_cast<void**>(&o_il2cpp_init), "il2cpp_init") || initHooked;
+        }
+        if (pInitUtf16 && pInitUtf16 != pInit) {
+            initHooked = eris::hook::Install(
+                pInitUtf16, reinterpret_cast<void*>(&Hook_il2cpp_init_utf16),
+                reinterpret_cast<void**>(&o_il2cpp_init_utf16), "il2cpp_init_utf16") || initHooked;
         }
     }
 
-    eris::log::Warn("[Boot] il2cpp_init symbol unavailable or unhookable; waiting 5s before fallback init.");
-    usleep(5000 * 1000);
-    InitializeRuntime();
+    if (!initHooked) {
+        eris::log::Warn("[Boot] il2cpp_init symbol unavailable or unhookable; waiting for VM corlib readiness.");
+    }
+
+    eris::boot::FallbackPollState poll;
+    poll.hookInstalled = initHooked;
+    poll.hasCorlibProbe = (pGetCorlib != nullptr);
+
+    constexpr int64_t kPollStepMs = 250;
+    int64_t stepMs = 0;
+    while (true) {
+        const bool entered = g_il2cppInitEntered.load(std::memory_order_acquire);
+        const bool ready = g_hooksInitialized.load(std::memory_order_acquire);
+        const bool corlibReady = pGetCorlib && (pGetCorlib() != nullptr);
+
+        const auto action = poll.Step(stepMs, entered, ready, corlibReady);
+        if (action == eris::boot::FallbackAction::GiveUpToHook) {
+            if (!entered && !ready) {
+                if (!poll.hasCorlibProbe) {
+                    eris::log::Warn("[Boot] il2cpp_get_corlib unavailable; relying solely on il2cpp_init hook.");
+                } else {
+                    eris::log::Info("[Boot] Wait worker exiting after 60s without VM init; il2cpp_init hook remains active.");
+                }
+            }
+            return;
+        }
+        if (action == eris::boot::FallbackAction::RunFallback) {
+            if (!g_il2cppInitEntered.load(std::memory_order_acquire) &&
+                !g_hooksInitialized.load(std::memory_order_acquire)) {
+                eris::log::Warn("[Boot] Detected already-initialized IL2CPP VM (late attach); running safe fallback init.");
+                InitializeRuntime(/*onUnityMain=*/false);
+            }
+            return;
+        }
+        if (poll.ShouldLogSlowBoot()) {
+            eris::log::Info("[Boot] il2cpp_init not yet invoked at 5s; continuing to wait for hook.");
+        }
+
+        usleep(static_cast<useconds_t>(kPollStepMs * 1000));
+        stepMs = kPollStepMs;
+    }
 }
 
 void StartWaitThreadOnce() {

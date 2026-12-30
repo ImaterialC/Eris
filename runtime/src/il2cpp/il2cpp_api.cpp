@@ -33,7 +33,10 @@ int32_t (*il2cpp_class_value_size)(Il2CppClass*, uint32_t*) = nullptr;
 uint32_t (*il2cpp_class_instance_size)(Il2CppClass*) = nullptr;
 void* (*il2cpp_resolve_icall)(const char*) = nullptr;
 Il2CppString* (*il2cpp_string_new)(const char*) = nullptr;
+const Il2CppImage* (*il2cpp_get_corlib)() = nullptr;
+Il2CppThread* (*il2cpp_thread_current)() = nullptr;
 Il2CppThread* (*il2cpp_thread_attach)(Il2CppDomain*) = nullptr;
+void (*il2cpp_thread_detach)(Il2CppThread*) = nullptr;
 void* (*il2cpp_method_get_pointer)(const MethodInfo*) = nullptr;
 const char* (*il2cpp_method_get_name)(const MethodInfo*) = nullptr;
 uint32_t (*il2cpp_method_get_param_count)(const MethodInfo*) = nullptr;
@@ -105,7 +108,10 @@ bool Init(void* libil2cppHandle) {
         {"il2cpp_class_instance_size",      reinterpret_cast<void**>(&il2cpp_class_instance_size),      false},
         {"il2cpp_resolve_icall",            reinterpret_cast<void**>(&il2cpp_resolve_icall),            false},
         {"il2cpp_string_new",               reinterpret_cast<void**>(&il2cpp_string_new),               false},
+        {"il2cpp_get_corlib",               reinterpret_cast<void**>(&il2cpp_get_corlib),               false},
+        {"il2cpp_thread_current",           reinterpret_cast<void**>(&il2cpp_thread_current),           false},
         {"il2cpp_thread_attach",            reinterpret_cast<void**>(&il2cpp_thread_attach),            false},
+        {"il2cpp_thread_detach",            reinterpret_cast<void**>(&il2cpp_thread_detach),            false},
         {"il2cpp_method_get_pointer",       reinterpret_cast<void**>(&il2cpp_method_get_pointer),       false},
         {"il2cpp_method_get_name",          reinterpret_cast<void**>(&il2cpp_method_get_name),          false},
         {"il2cpp_method_get_param_count",   reinterpret_cast<void**>(&il2cpp_method_get_param_count),   false},
@@ -173,11 +179,18 @@ InitSummary GetInitSummary() {
     return g_summary;
 }
 
-void AttachCurrentThread() {
+Il2CppThread* AttachCurrentThread() {
     if (il2cpp_thread_attach && il2cpp_domain_get) {
         if (Il2CppDomain* domain = il2cpp_domain_get()) {
-            il2cpp_thread_attach(domain);
+            return il2cpp_thread_attach(domain);
         }
+    }
+    return nullptr;
+}
+
+void DetachCurrentThread(Il2CppThread* thread) {
+    if (thread && il2cpp_thread_detach) {
+        il2cpp_thread_detach(thread);
     }
 }
 
