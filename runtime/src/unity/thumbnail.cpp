@@ -48,6 +48,12 @@ constexpr auto B = "System.Boolean";
 constexpr auto RT = "UnityEngine.RenderTexture";
 constexpr auto Rect = "UnityEngine.Rect";
 constexpr auto Format = "UnityEngine.TextureFormat";
+
+// JP v330 (Unity 6000.0.75f1, arm64) registers this even without the managed
+// wrapper. x0 = native Texture2D*, w1 = mip level, x0 returns Color32[].
+constexpr auto PixelsIcall = "UnityEngine.Texture2D::GetPixels32_Injected";
+using GetPixels32Injected = Il2CppArray* (*)(void*, int32_t);
+
 const Call& Constructor() {
     static const Call ctor(metadata::Layout().texture2DClass,"Texture2D",".ctor",false,"System.Void",
                            {{I,I},{I,I,Format,B},{I,I,Format,B,B}});
@@ -65,7 +71,6 @@ struct Calls {
     Call release{rt,"RenderTexture","ReleaseTemporary",true,"System.Void",{{RT}}};
     Call blit{Class("Graphics"),"Graphics","Blit",true,"System.Void",{{"UnityEngine.Texture",RT}}};
     Call read{tex,"Texture2D","ReadPixels",false,"System.Void",{{Rect,I,I,B},{Rect,I,I}}};
-    Call pixels{tex,"Texture2D","GetPixels32",false,"UnityEngine.Color32[]",{{},{I}}};
     Call destroy{Class("Object"),"Object","Destroy",true,"System.Void",{{"UnityEngine.Object"}}};
 };
 const Calls& Methods() { static const Calls calls; return calls; }
@@ -122,8 +127,21 @@ bool ReadThumbnail(void* texture, data::Sig8& pixels, std::string& error) {
     const auto& c = Methods();
     if (!metadata::IsUnityObjectAlive(texture)) error = "invalid_texture";
     else if (!api::il2cpp_object_new) error = "missing_method=il2cpp_object_new";
+    else if (!api::il2cpp_resolve_icall) error = "missing_method=il2cpp_resolve_icall";
+    else if (!api::il2cpp_class_get_element_class) error = "missing_method=il2cpp_class_get_element_class";
+    else if (!api::il2cpp_array_element_size) error = "missing_method=il2cpp_array_element_size";
     if (!error.empty()) return false;
-    for (const auto* call : {&c.set,&c.release,&c.destroy,&c.blit,&Constructor(),&c.read,&c.pixels}) {
+    static const auto getPixels = reinterpret_cast<GetPixels32Injected>(api::il2cpp_resolve_icall(PixelsIcall));
+    static auto* const color32 = Class("Color32");
+    if (!getPixels) {
+        error = std::string("missing_icall=") + PixelsIcall;
+        return false;
+    }
+    if (!color32) {
+        error = "missing_class=UnityEngine.Color32";
+        return false;
+    }
+    for (const auto* call : {&c.set,&c.release,&c.destroy,&c.blit,&Constructor(),&c.read}) {
         if (!call->method) {
             error = "missing_method=" + call->label;
             return false;
@@ -153,10 +171,30 @@ bool ReadThumbnail(void* texture, data::Sig8& pixels, std::string& error) {
     float rect[] = {0,0,8,8};
     bool mipmaps = false;
     c.read(cleanup.scratch,{rect,&zero,&zero,&mipmaps},error);
-    auto array = reinterpret_cast<Il2CppArray*>(c.pixels(cleanup.scratch,{&zero},error));
     if (!error.empty()) return false;
-    if (!array || array->bounds || array->max_length!=64) {
-        error = "invoke_failed=" + c.pixels.label + " invalid_array";
+    auto* native = metadata::GetUnityCachedPtr(cleanup.scratch);
+    if (!native) {
+        error = "invalid_scratch_texture";
+        return false;
+    }
+    Il2CppArray* array;
+    try {
+        array = getPixels(native,0);
+    } catch (...) {
+        // Direct icalls bypass il2cpp_runtime_invoke's exception output.
+        error = std::string("icall_failed=") + PixelsIcall;
+        return false;
+    }
+    static_assert(data::Sig8{}.size() == 64 * 4);
+    if (!array || !array->klass || array->bounds ||
+        api::il2cpp_class_get_element_class(array->klass) != color32) {
+        error = std::string("invalid_array=") + PixelsIcall + " expected=Color32[]";
+        return false;
+    }
+    const auto stride = api::il2cpp_array_element_size(array->klass);
+    if (array->max_length != 64 || stride != 4) {
+        error = "invalid_color32_layout length=" + std::to_string(array->max_length) +
+                " stride=" + std::to_string(stride);
         return false;
     }
     // Match evaluates both row orders independently for each candidate.
