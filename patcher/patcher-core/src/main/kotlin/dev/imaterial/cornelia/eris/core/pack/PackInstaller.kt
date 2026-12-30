@@ -152,16 +152,18 @@ object PackInstaller {
         }
         // Verify both archives before changing any installed files.
         val coreZip = core?.let { prepare(it, "core") }
-        if (coreZip != null && (manifest.capabilities?.texturesIndex == true || manifest.counts.texturesIndex > 0)) {
+        if (coreZip != null && (manifest.capabilities?.texturesIndex == true || manifest.capabilities?.scopedTextures == true || manifest.counts.texturesIndex > 0)) {
             ZipFile(coreZip).use { zip ->
-                val entry = requireNotNull(zip.getEntry(TextureSync.INDEX)) { "Missing texture index" }
-                require(entry.size in 1L..(32L shl 20)) { "Invalid texture index size" }
                 val checksums = requireNotNull(zip.getEntry(tiers.core.checksumsFile))
-                val expected = zip.getInputStream(checksums).bufferedReader().use {
-                    ChecksumPruner.parseChecksums(it.readText()).getValue(TextureSync.INDEX)
+                val hashes = zip.getInputStream(checksums).bufferedReader().use {
+                    ChecksumPruner.parseChecksums(it.readText())
                 }
-                val raw = zip.getInputStream(entry).use { it.readBytes() }
-                TextureSync.verifiedPlan(manifest, raw, expected, all = true)
+                for (file in setOf(TextureSync.INDEX, TextureSync.index(manifest))) {
+                    val entry = requireNotNull(zip.getEntry(file)) { "Missing $file" }
+                    require(entry.size in 1L..(32L shl 20)) { "Invalid texture index size" }
+                    val raw = zip.getInputStream(entry).use(TextureSync::readIndex)
+                    TextureSync.verifiedPlan(manifest, raw, hashes.getValue(file), all = true, file = file)
+                }
             }
         }
         val texturesZip = textures?.let { prepare(it, "textures") }

@@ -36,6 +36,9 @@ data class PackManifestCapabilities(
     @SerialName("textures_index") val texturesIndex: Boolean = false,
     @SerialName("ui_regex") val uiRegex: Boolean = false,
     @SerialName("unit_aliases") val unitAliases: Boolean = false,
+    @SerialName("scoped_textures") val scopedTextures: Boolean = false,
+    @SerialName("scoped_texture_sha256") val scopedTextureSha: String? = null,
+    @SerialName("scoped_texture_count") val scopedTextureCount: Int = 0,
 )
 
 @Serializable

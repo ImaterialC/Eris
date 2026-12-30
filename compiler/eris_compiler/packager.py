@@ -256,11 +256,13 @@ def build_pack(
         tex_skipped: list[str] = []
         has_textures_tier = False
         dynamic = build_dynamic(en_root, core_dir, corpus)
+        scope_report = {}
         indexed = not opts.skip_textures and upstream_commit != "unknown" and not opts.effective_texture_test_mode
         if indexed:
             tex_counts = build_texture_index(en_root, core_dir, opts.profile, upstream_commit,
-                                             tex_stage_dir if opts.emit_textures_zip else None)
-            has_textures_tier = opts.emit_textures_zip and bool(tex_counts["textures_index"])
+                                             tex_stage_dir if opts.emit_textures_zip else None,
+                                             options=opts, report=scope_report)
+            has_textures_tier = opts.emit_textures_zip and bool(scope_report["full_count"])
         elif not opts.skip_textures:  # Legacy local fixtures and explicit test profiles.
             tex_stage_dir.mkdir(parents=True, exist_ok=True)
             tex_res = build_textures(
@@ -318,6 +320,10 @@ def build_pack(
             "android_story_bundles": android_story_bundles,
             "full_stories": bool(opts.passthrough_story_bundles and android_story_bundles > 0),
         }
+        if indexed:
+            capabilities.update(texture_discovery_complete=scope_report["discovery"]["complete"],
+                                scoped_textures=True, scoped_texture_sha256=scope_report["sha256"],
+                                scoped_texture_count=scope_report["full_count"])
         if resolved_truth_version:
             capabilities["truth_version"] = str(resolved_truth_version)
         if opts.compiler_sha:
@@ -463,6 +469,7 @@ def build_pack(
             "text_id_overrides_applied": ui_res.text_id_overrides_applied,
             "preserved_credit_keys": ui_res.preserved_credit_keys,
             "font_warnings": ui_res.font_warnings,
+            "texture_scopes": scope_report,
             "deduplicated_textures": tex_dedup,
             "quarantined_ambiguous_textures": tex_quarantined,
             "skipped_text_files": corpus.skipped_files,

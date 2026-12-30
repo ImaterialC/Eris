@@ -3,10 +3,15 @@
 #include "modules/story_config.h"
 #include "modules/mod_monster_detail.h"
 #include <memory>
+#include <vector>
 #include <cstdint>
 #include <string>
 
 namespace eris::config {
+
+struct TextureOverrides {
+    std::vector<std::string> add, remove;
+};
 
 struct RuntimeConfig {
     bool fps_unlock = true;
@@ -34,6 +39,7 @@ struct RuntimeConfig {
     bool story_valid = true;
     // Shared across frequent snapshots. Reopen only on save to merge owned keys.
     std::shared_ptr<const std::string> original_json;
+    std::shared_ptr<const TextureOverrides> textureOverrides;
 };
 
 // Returns mutable active config (thread-safe snapshot helpers provided below).

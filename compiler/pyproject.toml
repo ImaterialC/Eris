@@ -26,7 +26,10 @@ eris-compile = "eris_compiler.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["eris_compiler*"]
+include = ["eris_compiler*", "data"]
+
+[tool.setuptools.package-data]
+data = ["texture_*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

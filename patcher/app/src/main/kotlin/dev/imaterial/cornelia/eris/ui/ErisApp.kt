@@ -97,7 +97,7 @@ fun ErisApp(vm: ErisAppViewModel) {
     val undo = vm.undo
     LaunchedEffect(undo, enabled) {
         if (undo != null && enabled) {
-            val result = snack.showSnackbar("Reset ${undo.title} to defaults.", actionLabel = "Undo",
+            val result = snack.showSnackbar(undo.notice ?: "Reset ${undo.title} to defaults.", actionLabel = "Undo",
                 withDismissAction = true, duration = SnackbarDuration.Long)
             vm.finishUndo(undo, result == SnackbarResult.ActionPerformed)
         }

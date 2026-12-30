@@ -88,6 +88,9 @@ class BuildOptions:
     passthrough_story_bundles: bool = False
     emit_textures_zip: bool = False
     skip_textures: bool = False
+    texture_catalog: Optional[Path] = None
+    cdn_dir: Optional[Path] = None
+    fetch_cdn_texture_scopes: bool = False
     full_textures: bool = False
     version_override: Optional[str] = None
     cache_dir: Optional[Path] = None

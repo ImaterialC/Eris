@@ -302,54 +302,59 @@ def raw_prefix(repo: str, commit: str) -> str:
 
 
 def build_texture_index(en: Path, core: Path, profile: PackProfile, commit: str,
-                        offline: Optional[Path] = None) -> dict[str, int]:
+                        offline: Optional[Path] = None, *, options=None, report=None) -> dict[str, int]:
     from PIL import Image
+    from eris_compiler import cdn_texture_catalog as cdn
 
+    if report is None:
+        report = {}
+    rules, catalog, provenance = cdn.build_catalog_from_cdn(
+        en, getattr(options, "texture_catalog", None), getattr(options, "cdn_dir", None),
+        getattr(options, "truth_version", None), getattr(options, "cache_dir", None),
+        getattr(options, "fetch_cdn_texture_scopes", False))
+    diagnostics = []
+    report.update(discovery=provenance, decisions=diagnostics)
+    inventory = cdn.inventory(catalog)
+    ids = cdn.folder_ids(en, catalog, rules, inventory)
+    cfg = en.parents[1] / "config/AutoTranslatorConfig.ini"
+    settings = {}
+    section = ""
+    if cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if line.startswith("["):
+                section = line
+            elif section == "[Texture]" and "=" in line:
+                key, value = line.split("=", 1)
+                settings[key.strip()] = value.strip()
+    defaults = {s.strip() for s in settings.get("DuplicateTextureNames", "").split(";") if s.strip()}
+    defaults.update(rules["add"])
+    defaults.difference_update(rules["remove"])
+    omit = settings.get("LoadUnmodifiedTextures", "true").lower() == "false"
+    report["texture_settings"] = settings
     index: dict[str, Any] = {
         "schema_version": 1, "upstream_repo": profile.upstream_repo, "upstream_commit": commit,
         "raw_host": "raw.githubusercontent.com", "raw_prefix": raw_prefix(profile.upstream_repo, commit),
         "atlases": {}, "textures": {}, "duplicates": {}, "alpha": {}, "alpha_prefixes": [],
     }
-    cfg = en.parents[1] / "config/local.alphaswap.cfg"
-    if cfg.is_file():
-        for line in cfg.read_text(encoding="utf-8-sig").splitlines():
-            key, _, value = line.partition("=")
-            if key.strip() == "NamePrefixes":
-                index["alpha_prefixes"] = [s.strip() for s in value.split(",") if s.strip()]
     groups: dict[str, list[Path]] = {}
-    event_ids: dict[Path, set[str]] = {}
-    uv: dict[str, str] = {}
-    count = 0
+    uv = {}
+    sources = {}
 
-    def image_row(path: Path, duplicate: bool = False) -> dict[str, Any]:
-        nonlocal count
+    def relative(path):
+        return path.relative_to(en).as_posix()
+
+    def image_row(path, variant=False):
         digest = _sha256_file(path)
-        rel = path.relative_to(en).as_posix()
+        rel = relative(path)
+        sources[digest] = path
         row = dict(path=f"{profile.translation_subpath.strip('/')}/{rel}", sha256=digest,
                    size_bytes=path.stat().st_size)
         with Image.open(path) as im:
             row.update(width=im.width, height=im.height)
-            if duplicate:
-                # Match a single bilinear GPU blit (pixel centres), top row first.
-                thumb = im.convert("RGBA").transform(
-                    (8, 8), Image.Transform.EXTENT, (0, 0, im.width, im.height), Image.Resampling.BILINEAR
-                )
-                hint = path.parent.relative_to(en / "Texture").as_posix().lower()
-                event = re.fullmatch(r"event/(\d+)(?: [^/]*)?", hint)
-                scope = f"event/{int(event[1])}" if event else hint
-                # Sequential folder numbers are not game IDs. Only an unambiguous
-                # event banner, teaser or circle button can supply the extra hint.
-                ids = event_ids.get(path.parent, set())
-                if len(ids) == 1:
-                    row["event_scope"] = f"seven_eventdata_{next(iter(ids))}"
-                row.update(id=rel, sig8=thumb.tobytes().hex(), scope_hint=hint, bundle_scope=scope,
-                           xunity_hash=_strip_hash_suffix(path.stem)[1])
-        if offline:
-            target = offline / "textures/Cache" / f"{digest}.png"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():
-                shutil.copyfile(path, target)
-        count += 1
+            if variant:
+                slots = ["main", "alpha"] if cdn.matches(rel, rules["secondary"]) else ["main"]
+                row.update(id=rel, sig8=cdn.sig8(im), slots=slots, xunity_hash=_strip_hash_suffix(path.stem)[1])
         return row
 
     for folder in ("Other/atlases", "Other/Alpha", "Texture"):
@@ -360,37 +365,100 @@ def build_texture_index(en: Path, core: Path, profile: PackProfile, commit: str,
             ext = path.suffix.lower()
             if not name:
                 continue
-            if folder == "Other/atlases" and ext == ".json":
+            atlas = folder == "Other/atlases" or relative(path).lower().startswith("texture/atlas/")
+            if atlas and ext == ".json" and name not in uv:
                 normalized = _normalize_atlas_json(json.loads(path.read_text(encoding="utf-8-sig")), name)
                 uv[name] = f"textures/Atlas/{name}.json"
                 dest = core / uv[name]
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode())
+                dest.write_bytes(cdn.encode(normalized))
             elif ext in IMAGE_EXTENSIONS:
-                if folder == "Other/Alpha":
-                    if name in index["alpha"]:
-                        raise ValueError(f"Ambiguous AlphaSwap stem {name}")
-                    index["alpha"][name] = dict(stem=name, **image_row(path))
-                elif folder == "Other/atlases" or path.relative_to(en).parts[1].lower() == "atlas":
+                if atlas:
                     if name not in index["atlases"]:
                         index["atlases"][name] = image_row(path)
                     else:
-                        groups.setdefault(name, []).append(path)
+                        diagnostics.append([relative(path), "canonical_atlas"])
                 else:
-                    if path.parent.parent == en / "Texture/Event":
-                        token = re.fullmatch(
-                            r"(?:(?:revival_)?event_(?:banner|teaser)|btn_circle_event)_(1[0-9]{4})", name, re.I
-                        )
-                        if token:
-                            event_ids.setdefault(path.parent, set()).add(token[1])
                     groups.setdefault(name, []).append(path)
     for name, row in index["atlases"].items():
         row["json_file"] = uv.get(name)
-    for name, paths in groups.items():
-        if len(paths) == 1:
-            index["textures"][name] = image_row(paths[0])
+    blocked = set()
+    for name, paths in sorted(groups.items()):
+        hashes = {_strip_hash_suffix(p.stem)[1] for p in paths if re.match(r"Texture/Event/\d+[^/]*/", relative(p))}
+        kept = []
+        for p in paths:
+            reasons = []
+            if p.parent == en / "Texture":
+                token = _strip_hash_suffix(p.stem)[1]
+                if token and token in hashes:
+                    reasons.append("event_preferred")
+                if name in index["atlases"]:
+                    reasons.append("canonical_atlas")
+                proof = catalog.get("roots", {}).get(relative(p))
+                if (omit and proof and proof.get("comparison") == 1 and proof["platform"] in ("Android", "Windows")
+                        and re.fullmatch("[0-9a-f]{32}", proof["md5"]) and proof.get("bundle")
+                        and 0 <= proof["rms"] < 1.5 and proof["sha256"] == _sha256_file(p)):
+                    reasons.append("verified_jp")
+            if reasons:
+                diagnostics.append([relative(p), reasons])
+            else:
+                kept.append(p)
+        if not kept:
+            continue
+        kept.sort(key=lambda p: (_tex2d_priority(relative(p).removeprefix("Texture/")), relative(p)))
+        candidates = inventory[name]
+        if len(kept) == 2 and not any(relative(p) in rules["bindings"] for p in kept):
+            for high, low in rules["source_precedence"]:
+                preferred = [p for p in kept if cdn.matches(relative(p), [high])]
+                if len(preferred) == 1 and any(cdn.matches(relative(p), [low]) for p in kept) and len(candidates) == 1:
+                    texture = next(iter(candidates.values()))
+                    with Image.open(preferred[0]) as im:
+                        if im.size == (texture["width"], texture["height"]):
+                            diagnostics.append([list(map(relative, kept)), "source_precedence", relative(preferred[0])])
+                            kept = preferred
+                            break
+        scoped = (name in defaults or any(relative(p) in rules["bindings"] for p in kept)
+                  or any(cdn.lifecycle(scope, rules) == "mutable" for scope in candidates))
+        if not scoped and len(kept) > 1:
+            scoped = len({_sha256_file(p) for p in kept}) > 1
+        if scoped:
+            defaults.add(name)
+            variants = cdn.resolve_retl_variants(name, [image_row(p, True) for p in kept],
+                                                 candidates, ids, rules, diagnostics)
+            if variants:
+                index["duplicates"][name] = variants
+            else:
+                blocked.add(name)
         else:
-            index["duplicates"][name] = [image_row(p, True) for p in paths]
-    (core / "textures-index.json").write_bytes(json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode())
-    return dict(atlas_pngs=len(index["atlases"]), atlas_jsons=len(uv), texture2d=sum(map(len, groups.values())),
-                duplicate_textures=len(index["duplicates"]), alpha=len(index["alpha"]), textures_index=count)
+            row = image_row(kept[0])
+            row["slots"] = (["main", "alpha"] if any(cdn.matches(relative(p), rules["secondary"])
+                                                     for p in kept) else ["main"])
+            if len(candidates) == 1:
+                scope, jp = next(iter(candidates.items()))
+                if (cdn.lifecycle(scope, rules) == "stable" and
+                        (row["width"], row["height"]) == (jp["width"], jp["height"])):
+                    row.update(bundle_scopes=[scope], bundle_scope=scope, scope_source="unique", scope_mutable=False)
+            index["textures"][name] = row
+
+    blocked.update(defaults - index["duplicates"].keys())
+    index["scope_rules"] = dict(defaults=sorted(defaults), blocked=sorted(blocked),
+                                revision=cdn.digest(cdn.encode([rules, settings, provenance["catalog_sha256"]])))
+    legacy = cdn.legacy_projection(index)
+    rows = [*index["atlases"].values(), *index["textures"].values(),
+            *(row for variants in index["duplicates"].values() for row in variants)]
+    report.update(full_count=len(rows), scoped_names=len(index["duplicates"]), blocked=sorted(blocked),
+                  distinct_images=len({row["sha256"] for row in rows}))
+    for filename, data in (("textures-index.json", legacy), ("textures-index.scoped.json", index)):
+        payload = cdn.encode(data)
+        if len(payload) > 32 << 20:
+            raise ValueError(f"{filename} exceeds reader limit")
+        (core / filename).write_bytes(payload)
+        if data is index:
+            report["sha256"] = cdn.digest(payload)
+    if offline:
+        cache = offline / "textures/Cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        for sha in sorted({row["sha256"] for row in rows}):
+            shutil.copyfile(sources[sha], cache / f"{sha}.png")
+    return dict(atlas_pngs=len(index["atlases"]), atlas_jsons=len(uv), texture2d=len(legacy["textures"]),
+                duplicate_textures=0, alpha=0, textures_index=len(index["atlases"]) + len(legacy["textures"]))

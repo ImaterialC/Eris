@@ -5,6 +5,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <unordered_set>
 
 namespace eris::data {
 using Sig8 = std::array<uint8_t, 256>;
@@ -13,6 +14,8 @@ struct ImageAsset {
     int size = 0, width = 0, height = 0;
     Sig8 signature{};
     std::string eventScope;
+    std::vector<std::string> scopes;
+    bool seasonal = false, alphaSlot = false;
 };
 using Variants = std::vector<ImageAsset>;
 struct TextureIndex {
@@ -20,6 +23,10 @@ struct TextureIndex {
     std::unordered_map<std::string, ImageAsset> atlases, textures, alpha;
     std::unordered_map<std::string, Variants> duplicates;
     std::vector<std::string> prefixes;
+    std::string revision;
+    std::unordered_set<std::string> blocked;
+    std::unordered_map<std::string,std::unordered_map<std::string,Variants>> bindings;
+    void ApplyOverrides(const std::vector<std::string>& add, const std::vector<std::string>& remove);
     bool Parse(std::string_view json);
     const ImageAsset* Alpha(const std::string& name, bool secondary) const;
 };

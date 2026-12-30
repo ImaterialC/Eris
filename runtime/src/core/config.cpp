@@ -12,6 +12,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "yyjson.h"
@@ -55,6 +56,45 @@ bool Unique(yyjson_val* obj, const char* name) {
             if (seen) return false;
             seen = true;
         }
+    }
+    return true;
+}
+
+constexpr auto overrideKey = "texture_scope_overrides";
+
+std::shared_ptr<const TextureOverrides> ReadOverrides(yyjson_val* root) {
+    auto block = yyjson_obj_get(root,overrideKey);
+    if (!block || !Unique(root,overrideKey) || !yyjson_is_obj(block)) return {};
+    auto parsed = std::make_shared<TextureOverrides>();
+    for (auto key : {"add","remove"}) {
+        auto list = yyjson_obj_get(block,key);
+        if (!Unique(block,key) || !yyjson_is_arr(list) || yyjson_arr_size(list)>256) return {};
+        auto& target = std::string_view(key)=="add" ? parsed->add : parsed->remove;
+        size_t i,n;
+        yyjson_val* v;
+        yyjson_arr_foreach(list,i,n,v) {
+            if (!yyjson_is_str(v)) return {};
+            std::string s(yyjson_get_str(v),yyjson_get_len(v));
+            if (s.empty() || s.size()>256 || s.front()==' ' || s.back()==' ' || s=="." || s==".." ||
+                s.find_first_of("/\\:*?[];")!=s.npos ||
+                std::any_of(s.begin(),s.end(),[](unsigned char c){ return c<32 || c==127; }) ||
+                std::find(parsed->add.begin(),parsed->add.end(),s)!=parsed->add.end() ||
+                std::find(parsed->remove.begin(),parsed->remove.end(),s)!=parsed->remove.end()) return {};
+            target.push_back(std::move(s));
+        }
+    }
+    return parsed;
+}
+
+bool WriteOverrides(yyjson_mut_doc* doc, yyjson_mut_val* root, const TextureOverrides& value) {
+    auto block = yyjson_mut_obj_get(root,overrideKey);
+    if (!block) block = yyjson_mut_obj_add_obj(doc,root,overrideKey);
+    if (!block) return false;
+    for (auto key : {"add","remove"}) {
+        auto list = yyjson_mut_arr(doc);
+        if (!list || !yyjson_mut_obj_put(block,yyjson_mut_str(doc,key),list)) return false;
+        for (auto& name : (std::string_view(key)=="add" ? value.add : value.remove))
+            if (!yyjson_mut_arr_add_strcpy(doc,list,name.c_str())) return false;
     }
     return true;
 }
@@ -287,6 +327,7 @@ bool ParseJson(const std::string& jsonText, RuntimeConfig& outCfg, std::string* 
 
     RuntimeConfig cfg = outCfg;
     cfg.original_json = std::make_shared<const std::string>(jsonText);
+    cfg.textureOverrides = ReadOverrides(root);
     cfg.ui_regex_valid = ReadSwitch(root,modules::RegexId,cfg.ui_regex);
     cfg.unit_search_alias_valid = ReadSwitch(root,modules::AliasId,cfg.unit_search_alias);
     cfg.monster_valid = ReadMonster(root, cfg.monster);
@@ -327,7 +368,8 @@ std::string SerializeJson(const RuntimeConfig& cfg) {
     yyjson_doc_free(input);
     if (!doc) return {};
     auto root = yyjson_mut_doc_get_root(doc);
-    if ((cfg.story_valid && !WriteStory(doc, root, cfg.story)) ||
+    if ((cfg.textureOverrides && !WriteOverrides(doc,root,*cfg.textureOverrides)) ||
+        (cfg.story_valid && !WriteStory(doc, root, cfg.story)) ||
         (cfg.ui_regex_valid && !WriteSwitch(doc,root,modules::RegexId,cfg.ui_regex)) ||
         (cfg.unit_search_alias_valid && !WriteSwitch(doc,root,modules::AliasId,cfg.unit_search_alias)) ||
         (cfg.monster_valid && !WriteMonster(doc, root, cfg.monster))) {

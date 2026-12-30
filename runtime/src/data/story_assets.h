@@ -20,5 +20,6 @@ using StoryAssets = std::unordered_map<std::string, StoryAsset>;
 StoryAssets IndexStoryAssets(const std::string& root);
 int32_t StoryAssetId(std::string_view filename);
 std::string Sha256(std::string_view bytes);
+bool VerifyCoreEntry(const std::string& directory, const std::string& filename, const std::string& digest);
 
 }  // namespace eris::data

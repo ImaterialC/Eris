@@ -49,6 +49,7 @@ internal fun AdvancedScreen(vm: ErisAppViewModel, enabled: Boolean, links: Secti
         }
         CategoryReset(vm, enabled, Store.Category.DEBUG)
     }
+    TextureScopeEditor(vm, enabled)
     CollapsibleGradientCard("Show eris.log", initiallyExpanded = false) {
         Console(vm.log.ifBlank { "No runtime log available in ${vm.mode.label}" })
         Row {
@@ -187,5 +188,80 @@ private fun SignerPanel(vm: ErisAppViewModel, enabled: Boolean) {
                         close()
                     }) { Text(if (incoming != null) "Import" else "Export") }
             }, dismissButton = { TextButton(onClick = ::close) { Text("Cancel") } })
+    }
+}
+
+@Composable
+private fun TextureScopeEditor(vm: ErisAppViewModel, enabled: Boolean) {
+    CollapsibleGradientCard("Path-scoped textures", initiallyExpanded = false) {
+        val canEdit = enabled && vm.hasStorage && vm.config != null
+        val rules = vm.textureRules
+        Text("Match exact texture names to game bundles. Changes take effect after a game restart.")
+        OutlinedButton(onClick = vm::loadTextureRules, enabled = canEdit) {
+            Text(if (rules == null) "Load pack rules" else "Reload rules and settings")
+        }
+        val root = vm.config ?: return@CollapsibleGradientCard
+        if (rules == null) return@CollapsibleGradientCard
+        val saved = remember(root[Store.SCOPES]) { runCatching { Store.scopeChanges(root) }.getOrNull() }
+        if (saved == null) {
+            Text("Invalid texture overrides. Reset this section to restore pack defaults.")
+        } else {
+            var draft by remember(rules.pack, saved) { mutableStateOf(saved) }
+            var query by remember(rules.pack) { mutableStateOf("") }
+            val effective = (rules.defaults + draft.add) - draft.remove
+            Text("${effective.size} scoped · ${rules.defaults.size} pack defaults · revision ${rules.revision.take(10)}")
+            Text("Changes from pack defaults · +${draft.add.size} / −${draft.remove.size}")
+            OutlinedTextField(
+                value = query, onValueChange = { query = it }, singleLine = true,
+                label = { Text("Search or enter exact name") },
+                modifier = Modifier.fillMaxWidth(),
+                isError = query.isNotEmpty() && !Store.validScopeName(query)
+            )
+            val names = (rules.defaults + draft.add + draft.remove).sorted()
+                .filter { it.contains(query, ignoreCase = true) }
+            var page by remember(query, draft) { mutableIntStateOf(0) }
+            fun status(name: String): String = when {
+                name in draft.remove && name in rules.defaults -> "Replacement disabled"
+                name in draft.remove -> "Override no longer needed"
+                name in rules.blocked || name in draft.add && name !in rules.hints && name !in rules.defaults ->
+                    "Waiting for a pack binding"
+                name in draft.add && name !in rules.defaults -> "Local addition"
+                name in rules.defaults -> "Pack default"
+                name in rules.hints -> "Binding available"
+                name in rules.available -> "Flat lookup only"
+                else -> "Missing from pack"
+            }
+            names.drop(page * 6).take(6).forEach { name ->
+                TextButton(onClick = { query = name }) { Text("$name · ${status(name)}") }
+            }
+            if (names.size > 6) Row {
+                TextButton(onClick = { page-- }, enabled = page > 0) { Text("Previous") }
+                TextButton(onClick = { page++ }, enabled = (page + 1) * 6 < names.size) { Text("Next") }
+            }
+            if (Store.validScopeName(query)) {
+                Text(status(query))
+                Row {
+                    TextButton(onClick = { draft = draft.change(query, true) },
+                        enabled = canEdit && query !in effective && query !in rules.defaults && draft.add.size < 256) {
+                        Text("Add")
+                    }
+                    TextButton(onClick = { draft = draft.change(query, false) },
+                        enabled = canEdit && query in rules.defaults && query !in draft.remove && draft.remove.size < 256) {
+                        Text("Disable")
+                    }
+                    TextButton(onClick = { draft = draft.change(query, null) },
+                        enabled = canEdit && (query in draft.add || query in draft.remove)) { Text("Inherit") }
+                }
+            }
+            if (draft != saved) {
+                val changed = (saved.add + saved.remove + draft.add + draft.remove).filter {
+                    (it in saved.add) != (it in draft.add) || (it in saved.remove) != (it in draft.remove)
+                }
+                Text(changed.sorted().joinToString("\n") { "$it · ${status(it)}" })
+                Button(onClick = { vm.saveTextureRules(rules, draft) }, enabled = canEdit) { Text("Save changes") }
+            }
+        }
+        OutlinedButton(onClick = { vm.saveTextureRules(rules, null) },
+            enabled = canEdit && Store.SCOPES in root) { Text("Reset texture scope overrides") }
     }
 }

@@ -27,6 +27,10 @@ on:
         required: false
         type: boolean
         default: true
+      fetch_cdn_texture_scopes:
+        description: "Refresh scoped Android textures from the pinned JP CDN"
+        type: boolean
+        default: false
       skip_textures:
         description: "Skip the texture index and UV metadata for a fast core-only smoke build"
         required: false
@@ -193,6 +197,7 @@ jobs:
                       and str(caps.get("truth_version", "")) == truth_version
                       and str(caps.get("compiler_sha", "")) == compiler_sha
                       and caps.get("full_stories") is True
+                      and caps.get("texture_discovery_complete") is True
                   ):
                       print("pack-en-latest is already up to date with Re-TL, TruthVersion, and compiler_sha; skipping build.")
                       should_build = False
@@ -249,11 +254,22 @@ jobs:
           key: eris-master-db-${{ runner.os }}-${{ env.TRUTH_VERSION }}-${{ github.run_id }}
           restore-keys: eris-master-db-${{ runner.os }}-${{ env.TRUTH_VERSION }}-
 
+      - name: Restore Android texture inventory across TruthVersions
+        if: github.event_name == 'schedule' || (inputs.fetch_cdn_texture_scopes && !inputs.skip_textures)
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/eris-texture-inventory
+          key: eris-scopes-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: eris-scopes-v1-
+
       - name: Compile EN translation pack
         run: |
           EXTRA_FLAGS="--full-textures"
           if [ "$SKIP_TEXTURES" = "true" ]; then
             EXTRA_FLAGS="--skip-textures"
+          elif [ "${{ github.event_name }}" = schedule ] || [ "${{ inputs.fetch_cdn_texture_scopes }}" = true ]; then
+            export ERIS_TEXTURE_CACHE=/tmp/eris-texture-inventory
+            EXTRA_FLAGS="$EXTRA_FLAGS --fetch-cdn-texture-scopes"
           fi
           if [ "$FULL_STORIES" = "true" ]; then
             EXTRA_FLAGS="$EXTRA_FLAGS --passthrough-story-bundles"
@@ -270,6 +286,13 @@ jobs:
             --cache-dir /tmp/eris-cache \
             --out dist/pack \
             $EXTRA_FLAGS
+
+      - name: Persist verified inventory and pending work
+        if: always() && (github.event_name == 'schedule' || (inputs.fetch_cdn_texture_scopes && !inputs.skip_textures))
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/eris-texture-inventory
+          key: eris-scopes-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Validate compiled pack strictly
         run: |
@@ -288,6 +311,12 @@ jobs:
           root = Path("dist/pack")
           outer = json.loads((root / "eris-pack.json").read_bytes())
           report = json.loads((root / "build-report.json").read_bytes())
+          discovery = report.get("texture_scopes", {}).get("discovery", {})
+          if discovery:
+              print("Texture inventory", discovery)
+              publishing = os.environ.get("STAMP_ARCHIVES") == "true"
+              if publishing and (discovery.get("required") or discovery["truth_version"] != os.environ["TRUTH_VERSION"]):
+                  raise SystemExit("Current texture membership unavailable. Refresh before publishing.")
           sources = report["sources"]
           if sources["const_text"] != "fetched_cdn":
               raise SystemExit("Missing fresh ConstText")

@@ -7,10 +7,93 @@ import kotlinx.serialization.json.*
 
 object TextureSync {
     const val INDEX = "textures-index.json"
-    internal data class Asset(val path: String, val sha: String, val size: Int)
-    internal data class Plan(val prefix: String, val assets: List<Asset>)
+    const val SCOPED = "textures-index.scoped.json"
+    fun index(manifest: PackManifest) =
+        if (manifest.capabilities?.scopedTextures == true) SCOPED else INDEX
 
-    internal fun plan(raw: String, repo: String, commit: String, all: Boolean): Plan {
+    fun readIndex(input: InputStream): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(65536)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            require(n > 0 && out.size() + n <= (32 shl 20)) { "Invalid texture index length" }
+            out.write(buffer, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    data class ScopeInfo(
+        val pack: String, val revision: String, val count: Int, val defaults: Set<String>,
+        val blocked: Set<String>, val hints: Set<String>, val available: Set<String>
+    )
+
+    private fun scopeInfo(root: JsonObject, identity: String): ScopeInfo {
+        val rules = root.getValue("scope_rules").jsonObject
+        fun names(key: String): Set<String> {
+            val values = rules.getValue(key).jsonArray.map {
+                it.jsonPrimitive.also { v -> require(v.isString && v.content.isNotEmpty()) }.content
+            }
+            return values.toSet().also { require(it.size == values.size) }
+        }
+        val revision = rules.getValue("revision").jsonPrimitive.content
+        require(revision.matches(Regex("[a-f0-9]{64}")))
+        val defaults = names("defaults")
+        val blocked = names("blocked")
+        val flat = root.getValue("textures").jsonObject
+        val scoped = root.getValue("duplicates").jsonObject
+        require(defaults == blocked + scoped.keys && blocked.intersect(scoped.keys).isEmpty())
+        require(defaults.intersect(flat.keys).isEmpty() && root.getValue("alpha").jsonObject.isEmpty())
+        require(root.getValue("alpha_prefixes").jsonArray.isEmpty())
+        val hints = mutableSetOf<String>()
+        fun checkRow(row: JsonObject, required: Boolean, used: MutableSet<String>) {
+            val slots = row.getValue("slots").jsonArray.map { it.jsonPrimitive.content }
+            require(slots == listOf("main") || slots == listOf("main", "alpha"))
+            val scopes = row["bundle_scopes"]?.jsonArray?.map { it.jsonPrimitive.content }
+            if (scopes == null) {
+                require(!required && "bundle_scope" !in row && "scope_mutable" !in row)
+                return
+            }
+            require(scopes.isNotEmpty() && scopes == scopes.distinct().sorted())
+            require(scopes.first() == row.getValue("bundle_scope").jsonPrimitive.content)
+            require(row.getValue("scope_source").jsonPrimitive.content.isNotBlank())
+            val seasonal = row.getValue("scope_mutable").jsonPrimitive.also { require(!it.isString) }.boolean
+            if (!seasonal) require("jp_sig8" !in row)
+            val sig = Regex("[a-f0-9]{512}")
+            if (required) require(row.getValue("sig8").jsonPrimitive.content.matches(sig))
+            if (seasonal) require(required && scopes.size == 1 && row.getValue("jp_sig8").jsonPrimitive.content.matches(sig))
+            for (scope in scopes) {
+                require(scope.split('/').none { it in setOf("", ".", "..") })
+                require(!scope.startsWith("a/") && !scope.startsWith("b/") && !scope.endsWith(".unity3d"))
+                require(scope.none { it in 'A'..'Z' || it.code < 32 || it in "\\:?#%" })
+                if (seasonal) {
+                    require(scope !in used && used.add(scope + "\u0000" + row.getValue("jp_sig8").jsonPrimitive.content))
+                    used.add(scope + "\u0000")
+                } else require(scope + "\u0000" !in used && used.add(scope))
+            }
+        }
+        for ((name, value) in flat) {
+            checkRow(value.jsonObject, false, mutableSetOf())
+            if ("bundle_scopes" in value.jsonObject) hints.add(name)
+        }
+        for (value in scoped.values) {
+            require(value.jsonArray.isNotEmpty())
+            val used = mutableSetOf<String>()
+            value.jsonArray.forEach { checkRow(it.jsonObject, true, used) }
+        }
+        val count = root.getValue("atlases").jsonObject.size + flat.size + scoped.values.sumOf { it.jsonArray.size }
+        return ScopeInfo(identity, revision, count, defaults, blocked, hints, flat.keys + scoped.keys)
+    }
+
+    fun verifiedScopes(manifest: PackManifest, raw: ByteArray, expected: String): ScopeInfo {
+        require(index(manifest) == SCOPED)
+        return requireNotNull(verifiedPlan(manifest, raw, expected, true).scopes)
+    }
+
+    internal data class Asset(val path: String, val sha: String, val size: Int)
+    internal data class Plan(val prefix: String, val assets: List<Asset>, val scopes: ScopeInfo? = null)
+
+    internal fun plan(raw: String, repo: String, commit: String, all: Boolean, identity: String? = null): Plan {
         val root = Json.parseToJsonElement(raw).jsonObject
         fun JsonObject.string(key: String) = getValue(key).jsonPrimitive.also { require(it.isString) }.content
         require(root["schema_version"] == JsonPrimitive(1))
@@ -31,13 +114,21 @@ object TextureSync {
             for (key in listOf("textures", "alpha")) root.getValue(key).jsonObject.values.forEach(::add)
             for (rows in root.getValue("duplicates").jsonObject.values) rows.jsonArray.forEach(::add)
         }
-        return Plan(prefix, images.values.toList())
+        return Plan(prefix, images.values.toList(), identity?.let { scopeInfo(root, it) })
     }
 
-    internal fun verifiedPlan(manifest: PackManifest, raw: ByteArray, expected: String, all: Boolean): Plan {
+    internal fun verifiedPlan(manifest: PackManifest, raw: ByteArray, expected: String, all: Boolean,
+                              file: String = index(manifest)): Plan {
+        require(raw.size in 1..(32 shl 20))
+        val identity = if (file == SCOPED) {
+            require(expected == manifest.capabilities?.scopedTextureSha)
+            requireNotNull(manifest.tiers).core.sha256 + "/" + expected
+        } else null
         require(TextureDownload.valid(raw.inputStream(), expected, raw.size)) { "Texture index checksum mismatch" }
-        return plan(raw.decodeToString(throwOnInvalidSequence = true),
-            requireNotNull(manifest.upstreamRepo), requireNotNull(manifest.upstreamCommit), all)
+        val text = raw.decodeToString(throwOnInvalidSequence = true)
+        val result = plan(text, requireNotNull(manifest.upstreamRepo), requireNotNull(manifest.upstreamCommit), all, identity)
+        if (identity != null) require(result.scopes?.count == manifest.capabilities?.scopedTextureCount)
+        return result
     }
 
     /** For SAF, stage a single verified file and commit it before advancing. */

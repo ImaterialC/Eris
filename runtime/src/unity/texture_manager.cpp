@@ -278,22 +278,32 @@ void Reload() {
         ScanDir(texDir / "Atlas", g_atlasPngs, &g_atlasJsons);
         ScanDir(texDir / "Texture2D", g_tex2dPngs, nullptr);
         auto index = std::make_shared<data::TextureIndex>();
-        std::ifstream stream(texDir.parent_path() / "textures-index.json",std::ios::binary);
+        auto pack = data::LoadPackManifestFromDir(config::GetModDirectory());
+        const auto filename = pack.scopedTextures ? "textures-index.scoped.json" : "textures-index.json";
+        auto file = texDir.parent_path() / filename;
+        std::error_code ec;
+        auto length = std::filesystem::file_size(file,ec);
         g_index.reset();
-        if (stream) {
-            std::ostringstream bytes;
-            bytes << stream.rdbuf();
-            if (index->Parse(bytes.str())) {
-                auto pack = data::LoadPackManifestFromDir(config::GetModDirectory());
-                if (!pack.loaded || !pack.compatible || pack.upstream_repo != index->repo ||
-                    pack.upstream_commit != index->commit) {
-                    log::Warn("[Texture] Pack and index pins do not match. Downloads disabled.");
-                    index->prefix.clear();
-                }
+        if (!ec && length && length <= (32u << 20)) {
+            std::ifstream stream(file,std::ios::binary);
+            std::string bytes(length, char{});
+            if (stream.read(bytes.data(),length) && stream.peek()==EOF &&
+                    (!pack.scopedTextures || (data::Sha256(bytes)==pack.scopedSha &&
+                     data::VerifyCoreEntry(texDir.parent_path().string(),filename,pack.scopedSha)))
+                    && index->Parse(bytes) && pack.scopedTextures == !index->revision.empty()
+                    && pack.loaded && pack.compatible && pack.upstream_repo==index->repo &&
+                    pack.upstream_commit==index->commit) {
+                auto overrides = config::Snapshot().textureOverrides;
+                if (overrides) index->ApplyOverrides(overrides->add,overrides->remove);
                 g_index = index;
-            } else log::Warn("[Texture] Invalid remote index, ignoring it.");
+            }
         }
-        ScanDir(texDir, g_legacyPngs, &g_legacyJsons);
+        if (!g_index && pack.scopedTextures) {
+            log::Warn("[Texture] Invalid or missing scoped index. Suppressing unverified replacements.");
+            g_atlasPngs.clear();
+            g_atlasJsons.clear();
+            g_tex2dPngs.clear();
+        } else ScanDir(texDir, g_legacyPngs, &g_legacyJsons);
 
         log::Info("[Texture] Indexed replacements: atlas_png=%zu, atlas_json=%zu, tex2d_png=%zu, legacy=%zu.",
                   g_atlasPngs.size(), g_atlasJsons.size(), g_tex2dPngs.size(),
@@ -323,28 +333,23 @@ bool HasReplacement(const std::string& name, bool atlas) {
 namespace {
 struct Sample {
     uintptr_t weak = 0;
-    std::string name, scope, sha;
+    std::string name, scope, sha, revision;
+    bool secondary = false;
     int w = 0, h = 0;
     data::Sig8 pixels{};
     bool read = false, retryRead = false;
 };
 // Accessed only from guarded Unity main-thread hooks. A recycled native
 // address must still match the weak managed identity.
-const data::ImageAsset* Duplicate(const std::string& name, void* src, const data::Variants& rows) {
+const data::ImageAsset* Duplicate(const std::string& name, void* src, const data::Variants& rows,
+                                  const std::string& scope, const std::string& revision, bool secondary) {
     auto key = metadata::GetUnityCachedPtr(src);
-    if (!key || rows.size()<2 || !api::il2cpp_gchandle_new_weakref ||
-        !api::il2cpp_gchandle_get_target || !api::il2cpp_gchandle_free) {
-        log::Warn("[Texture] dup name=%s -> stock reason=%s best=- second=-",name.c_str(),
-                  !key ? "invalid_texture" : rows.size()<2 ? "invalid_candidates" :
-                  !api::il2cpp_gchandle_new_weakref ? "missing_method=il2cpp_gchandle_new_weakref" :
-                  !api::il2cpp_gchandle_get_target ? "missing_method=il2cpp_gchandle_get_target" :
-                  "missing_method=il2cpp_gchandle_free");
-        return nullptr;
-    }
+    if (!key || rows.empty() || !api::il2cpp_gchandle_new_weakref ||
+        !api::il2cpp_gchandle_get_target || !api::il2cpp_gchandle_free) return nullptr;
     static std::unordered_map<void*,Sample> samples;
-    auto scope = data::BundleScope(hooks::bundle::TextureScope(src));
     auto it = samples.find(key);
-    bool fresh = it==samples.end() || it->second.name!=name ||
+    bool fresh = it==samples.end() || it->second.name!=name || it->second.revision!=revision ||
+                 it->second.secondary!=secondary || it->second.scope!=scope ||
                  api::il2cpp_gchandle_get_target(it->second.weak)!=src;
     if (fresh) {
         if (it!=samples.end()) {
@@ -357,6 +362,11 @@ const data::ImageAsset* Duplicate(const std::string& name, void* src, const data
                 api::il2cpp_gchandle_free(p->second.weak);
                 p=samples.erase(p);
             }
+            if (samples.size()>=512) {
+                auto victim = samples.begin();
+                api::il2cpp_gchandle_free(victim->second.weak);
+                samples.erase(victim);
+            }
         }
         auto weak = api::il2cpp_gchandle_new_weakref(static_cast<Il2CppObject*>(src),false);
         if (!weak) {
@@ -367,9 +377,10 @@ const data::ImageAsset* Duplicate(const std::string& name, void* src, const data
         auto& s = samples[key];
         s.weak = weak;
         s.name = name;
+        s.revision = revision;
+        s.secondary = secondary;
     }
     auto& sample = samples.at(key);
-    if (scope.empty()) scope = sample.scope;
     const bool retry = !fresh && scope==sample.scope && sample.retryRead;
     if (!fresh && scope==sample.scope && !retry) {
         for (auto& row : rows) if (row.sha==sample.sha) return &row;
@@ -378,14 +389,26 @@ const data::ImageAsset* Duplicate(const std::string& name, void* src, const data
     sample.scope = scope;
     data::Decision hit;
     std::string error;
-    if (auto exact = data::Scoped(rows,scope)) {
-        hit.image = exact;
-        hit.reason = "scope";
-        sample.w = exact->width;
-        sample.h = exact->height;
-    } else if (Dimensions(src,sample.w,sample.h,error)) {
+    if (Dimensions(src,sample.w,sample.h,error)) {
+        data::Variants eligible;
+        if (rows.front().seasonal) {
+            for (auto& row : rows)
+                if (row.width==sample.w && row.height==sample.h && (!secondary || row.alphaSlot))
+                    eligible.push_back(row);
+            if (eligible.empty()) return nullptr;
+        }
         if (!sample.read) sample.read = ReadThumbnail(src,sample.pixels,error);
-        if (sample.read) hit = data::MatchDuplicate(rows,name,scope,sample.w,sample.h,sample.pixels);
+        if (sample.read && !rows.front().seasonal) {
+            hit = data::MatchDuplicate(rows,name,scope,sample.w,sample.h,sample.pixels);
+        } else if (sample.read) {
+            hit = data::Match(eligible,sample.w,sample.h,sample.pixels);
+            if (hit.image) {
+                auto offset = hit.image - eligible.data();
+                hit.image = nullptr;
+                for (auto& row : rows) if (row.sha==eligible[offset].sha) { hit.image=&row; break; }
+                hit.reason = "scope_sig8";
+            }
+        }
     }
     // A newly bound texture may not be readable yet. Allow one more observation,
     // never repeatedly sample a threshold/margin rejection on the getter path.
@@ -416,14 +439,50 @@ void* GetReplacementTexture(const std::string& name, bool atlas, void* original,
     const data::ImageAsset* row = nullptr;
     bool alpha = false;
     if (index) {
-        if (!atlas && (row=index->Alpha(name,secondary))) alpha=true;
-        else if (secondary) return nullptr;
+        if (!atlas && index->blocked.count(name)) {
+            static std::atomic<unsigned> blockedLogs{0};
+            if (blockedLogs.load(std::memory_order_relaxed)<16 && blockedLogs.fetch_add(1)<16)
+                log::Info("[Texture] name=%s reason=scope_blocked",name.c_str());
+            return nullptr;
+        }
+        auto bound = index->bindings.find(name);
+        if (!atlas && bound!=index->bindings.end()) {
+            const auto scope = data::BundleScope(hooks::bundle::TextureScope(original));
+            auto it = bound->second.find(scope);
+            if (scope.empty() || it==bound->second.end()) {
+                static std::atomic<unsigned> reported{0};
+                if (reported.load(std::memory_order_relaxed)<32 && reported.fetch_add(1)<32)
+                    log::Info("[Texture] name=%s scope=%s reason=%s",name.c_str(),scope.c_str(),
+                              scope.empty() ? "scope_missing" : "scope_miss");
+                return nullptr;
+            }
+            const auto& rows = it->second;
+            if (secondary && std::none_of(rows.begin(),rows.end(),[](const auto& r){ return r.alphaSlot; })) {
+                static std::atomic<unsigned> slotLogs{0};
+                if (slotLogs.load(std::memory_order_relaxed)<16 && slotLogs.fetch_add(1)<16)
+                    log::Info("[Texture] name=%s reason=slot_mismatch",name.c_str());
+                return nullptr;
+            }
+            row = rows.front().seasonal ? Duplicate(name,original,rows,scope,index->revision,secondary)
+                                        : &rows.front();
+            if (!row || (secondary && !row->alphaSlot)) return nullptr;
+            if (!row->seasonal) {
+                static std::atomic<unsigned> reported{0};
+                if (reported.load(std::memory_order_relaxed)<32 && reported.fetch_add(1)<32)
+                    log::Info("[Texture] name=%s scope=%s reason=bundle_scope",name.c_str(),scope.c_str());
+            }
+            alpha = secondary;
+        } else if (!atlas && (row=index->Alpha(name,secondary))) alpha=true;
         else if (auto d=index->duplicates.find(name); !atlas && d!=index->duplicates.end()) {
-            row=Duplicate(name,original,d->second);
-            if (!row) return nullptr; // Never fall through to a legacy flat-stem cache.
+            if (secondary || !index->revision.empty()) return nullptr;
+            row=Duplicate(name,original,d->second,data::BundleScope(hooks::bundle::TextureScope(original)),
+                          index->commit,secondary);
+            if (!row) return nullptr;
         } else {
             const auto& map = atlas ? index->atlases : index->textures;
             if (auto it=map.find(name); it!=map.end()) row=&it->second;
+            if (secondary && (!row || !row->alphaSlot)) return nullptr;
+            alpha = secondary;
         }
         if (row) {
             digest=row->sha;

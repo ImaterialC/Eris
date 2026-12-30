@@ -112,8 +112,32 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         }
     }
 
+    private fun installedManifest(): PackManifest {
+        val state = requireNotNull(installed()).state
+        val manifest = requireNotNull(packFile(PackInstaller.OUTER_MANIFEST_NAME)).bufferedReader().use {
+            PackManifestParser.parseOuter(it.readText())
+        }
+        require(state.packId == manifest.id && state.version == manifest.version &&
+            state.coreSha256 == requireNotNull(manifest.tiers).core.sha256)
+        return manifest
+    }
+
+    fun textureScopes(): TextureSync.ScopeInfo {
+        val manifest = installedManifest()
+        require(TextureSync.index(manifest) == TextureSync.SCOPED) { "Install a pack with texture scopes first." }
+        val file = requireNotNull(manifest.tiers).core.checksumsFile
+        val sha = requireNotNull(packFile(file)).bufferedReader().use {
+            ChecksumPruner.parseChecksums(it.readText()).getValue(TextureSync.SCOPED)
+        }
+        val raw = requireNotNull(packFile(TextureSync.SCOPED)).use(TextureSync::readIndex)
+        return TextureSync.verifiedScopes(manifest, raw, sha)
+    }
+
     // Check the installed file even when the installer reused an unchanged core.
     internal fun validTextureIndex(checksumsFile: String): Boolean {
+        val manifest = runCatching { installedManifest() }.getOrNull() ?: return false
+        val file = TextureSync.index(manifest)
+        if (file == TextureSync.SCOPED) return runCatching { textureScopes() }.isSuccess
         val expected = packFile(checksumsFile)?.bufferedReader()?.use {
             ChecksumPruner.parseChecksums(it.readText())[TextureSync.INDEX]
         } ?: return false
@@ -145,7 +169,11 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
             }
         }.getOrNull()
         val stories = manifest?.let { runCatching { storyCount() }.getOrNull() }
-        return PackCapabilities(state, manifest?.counts, stories, manifest?.minRuntimeVersion)
+        val counts = manifest?.let {
+            if (it.capabilities?.scopedTextures == true) it.counts.copy(texturesIndex = it.capabilities?.scopedTextureCount ?: 0)
+            else it.counts
+        }
+        return PackCapabilities(state, counts, stories, manifest?.minRuntimeVersion)
     }
 
     // Lean packs omit the index. An unreadable or invalid index is unknown, never Full.
@@ -194,12 +222,13 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         require(state.packId == manifest.id && state.version == manifest.version && state.coreSha256 == core.sha256)
         require(core.checksumsFile == "pack-checksums.core.json")
         val checksums = ChecksumPruner.parseChecksums(bytes(core.checksumsFile).decodeToString())
-        val sha = requireNotNull(checksums[TextureSync.INDEX]) { "This pack has no indexed textures" }
+        val sha = requireNotNull(checksums[TextureSync.index(manifest)]) { "This pack has no indexed textures" }
         val mirror = configProvider()
         mirror?.prepareTextureCache()
         val cache = if (mirror == null) ZipSafeExtractor.resolveSafeChild(media, "translations/textures/Cache")
             else File(context.cacheDir, "texture_sync")
-        return TextureSync.sync(manifest, bytes(TextureSync.INDEX), sha, all, cache,
+        val index = requireNotNull(packFile(TextureSync.index(manifest))).use(TextureSync::readIndex)
+        return TextureSync.sync(manifest, index, sha, all, cache,
             existing = { packFile("textures/Cache/$it") },
             publish = mirror?.let { it::publishTexture }, progress = progress)
     }

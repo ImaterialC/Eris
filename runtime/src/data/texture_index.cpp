@@ -14,7 +14,7 @@ std::string String(yyjson_val* obj, const char* key) {
 bool Hex(std::string_view s, size_t n) {
     return s.size() == n && s.find_first_not_of("0123456789abcdef") == s.npos;
 }
-bool Row(yyjson_val* obj, ImageAsset& out, bool dup) {
+bool Row(yyjson_val* obj, ImageAsset& out, bool dup, bool extended) {
     out.path = String(obj, "path");
     out.sha = String(obj, "sha256");
     if (!Hex(out.sha,64) || out.path.empty() || out.path.size() > 2048 || out.path.front() == '/' ||
@@ -30,14 +30,46 @@ bool Row(yyjson_val* obj, ImageAsset& out, bool dup) {
     out.width = number("width",16384);
     out.height = number("height",16384);
     if (!out.size || !out.width || !out.height) return false;
-    if (!dup) return true;
-    out.scope = BundleScope(String(obj,"bundle_scope"));
-    if (out.scope.empty()) return false;
-    out.eventScope = String(obj,"event_scope");
-    if (!out.eventScope.empty() && (out.eventScope.size()!=21 ||
-        out.eventScope.rfind("seven_eventdata_",0)!=0 ||
-        out.eventScope.find_first_not_of("0123456789",16)!=out.eventScope.npos)) return false;
     auto encoded = String(obj,"sig8");
+    if (dup && !Hex(encoded,512)) return false;
+    if (extended) {
+        auto slots = yyjson_obj_get(obj,"slots");
+        auto count = yyjson_arr_size(slots);
+        auto is = [](yyjson_val* v, const char* s) {
+            return yyjson_is_str(v) && std::string_view(yyjson_get_str(v),yyjson_get_len(v)) == s;
+        };
+        if ((count!=1 && count!=2) || !is(yyjson_arr_get(slots,0),"main") ||
+            (count==2 && !is(yyjson_arr_get(slots,1),"alpha"))) return false;
+        out.alphaSlot = count==2;
+        auto scopes = yyjson_obj_get(obj,"bundle_scopes");
+        auto lifecycle = yyjson_obj_get(obj,"scope_mutable");
+        if (!scopes && !dup) return !lifecycle && !yyjson_obj_get(obj,"bundle_scope");
+        if (!yyjson_arr_size(scopes) || !yyjson_is_bool(lifecycle) || String(obj,"scope_source").empty())
+            return false;
+        size_t i,n;
+        yyjson_val* v;
+        yyjson_arr_foreach(scopes,i,n,v) {
+            if (!yyjson_is_str(v)) return false;
+            std::string value(yyjson_get_str(v),yyjson_get_len(v));
+            if (value.empty() || BundleScope(value)!=value ||
+                (!out.scopes.empty() && value<=out.scopes.back())) return false;
+            out.scopes.push_back(std::move(value));
+        }
+        out.scope = String(obj,"bundle_scope");
+        if (out.scope!=out.scopes.front()) return false;
+        out.seasonal = yyjson_get_bool(lifecycle);
+        if (out.seasonal) {
+            if (!dup || out.scopes.size()!=1) return false;
+            encoded = String(obj,"jp_sig8");
+        } else if (yyjson_obj_get(obj,"jp_sig8")) return false;
+        if (!dup) return true;
+    } else {
+        if (!dup) return true;
+        out.scope = BundleScope(String(obj,"bundle_scope"));
+        if (out.scope.empty()) return false;
+        out.eventScope = String(obj,"event_scope");
+        if (!out.eventScope.empty() && BundleScope(out.eventScope)!=out.eventScope) return false;
+    }
     if (!Hex(encoded,512)) return false;
     auto nibble = [](char c) { return c <= '9' ? c-'0' : c-'a'+10; };
     for (size_t i=0; i<256; ++i)
@@ -83,6 +115,21 @@ bool TextureIndex::Parse(std::string_view json) {
 
     size_t i,n,j,m;
     yyjson_val *key,*v,*item;
+    auto rules = yyjson_obj_get(root,"scope_rules");
+    std::unordered_set<std::string> defaults;
+    if (rules) {
+        next.revision = String(rules,"revision");
+        if (!Hex(next.revision,64)) return false;
+        for (auto field : {"defaults","blocked"}) {
+            auto list = yyjson_obj_get(rules,field);
+            if (!yyjson_is_arr(list)) return false;
+            auto& names = std::string_view(field)=="defaults" ? defaults : next.blocked;
+            yyjson_arr_foreach(list,i,n,item) {
+                if (!yyjson_is_str(item) || !yyjson_get_len(item) ||
+                    !names.emplace(yyjson_get_str(item),yyjson_get_len(item)).second) return false;
+            }
+        }
+    }
     for (std::string group : {"atlases","textures","alpha","duplicates"}) {
         auto map = yyjson_obj_get(root,group.c_str());
         if (!yyjson_is_obj(map)) return false;
@@ -90,12 +137,22 @@ bool TextureIndex::Parse(std::string_view json) {
             std::string name(yyjson_get_str(key),yyjson_get_len(key));
             if (name.empty() || name.find('\0')!=name.npos) return false;
             if (group=="duplicates") {
-                if (next.textures.count(name) || next.duplicates.count(name) || yyjson_arr_size(v)<2) return false;
+                if (next.textures.count(name) || next.duplicates.count(name) || yyjson_arr_size(v)<(rules ? 1u : 2u)) return false;
                 auto& rows = next.duplicates[name];
-                yyjson_arr_foreach(v,j,m,item) if (!Row(item,rows.emplace_back(),true)) return false;
+                yyjson_arr_foreach(v,j,m,item) {
+                    auto& asset = rows.emplace_back();
+                    if (!Row(item,asset,true,rules!=nullptr)) return false;
+                    for (auto& scope : asset.scopes) {
+                        auto& bucket = next.bindings[name][scope];
+                        for (auto& other : bucket)
+                            if (!asset.seasonal || !other.seasonal || other.signature==asset.signature)
+                                return false;
+                        bucket.push_back(asset);
+                    }
+                }
             } else {
                 auto& rows = group=="alpha" ? next.alpha : group=="atlases" ? next.atlases : next.textures;
-                if (rows.count(name) || !Row(v,rows[name],false)) return false;
+                if (rows.count(name) || !Row(v,rows[name],false,rules && group=="textures")) return false;
             }
         }
     }
@@ -104,6 +161,12 @@ bool TextureIndex::Parse(std::string_view json) {
     yyjson_arr_foreach(prefixes,i,n,item) {
         if (!yyjson_is_str(item) || !yyjson_get_len(item)) return false;
         next.prefixes.emplace_back(yyjson_get_str(item));
+    }
+    if (rules) {
+        if (!next.alpha.empty() || !next.prefixes.empty()) return false;
+        for (auto& name : next.blocked) if (!defaults.erase(name) || next.textures.count(name)) return false;
+        for (auto& pair : next.bindings) if (!defaults.erase(pair.first)) return false;
+        if (!defaults.empty()) return false;
     }
     *this = std::move(next);
     return true;
@@ -120,12 +183,11 @@ const ImageAsset* TextureIndex::Alpha(const std::string& name, bool secondary) c
 std::string BundleScope(std::string name) {
     name = text::ToLowerAscii(text::NormalizeSlashes(name));
     if (name.size()>8 && name.substr(name.size()-8)==".unity3d") name.resize(name.size()-8);
-    // Only an explicit event component qualifies. Never search arbitrary asset IDs for digits.
-    if (name.rfind("event_",0)==0 || name.rfind("event/",0)==0) {
-        auto stop = name.find_first_not_of("0123456789",6);
-        if (stop!=6 && (stop==name.npos || name[stop]=='/' || name[stop]=='_'))
-            return "event/"+name.substr(6,stop-6);
-    }
+    if (name.rfind("a/",0)==0 || name.rfind("b/",0)==0) name.erase(0,2);
+    auto path = "/" + name + "/";
+    if (path.find("//")!=path.npos || path.find("/./")!=path.npos || path.find("/../")!=path.npos ||
+        name.find_first_of(":?#%")!=name.npos ||
+        std::any_of(name.begin(),name.end(),[](unsigned char c){ return c < 32; })) return {};
     return name;
 }
 const ImageAsset* Scoped(const Variants& variants, const std::string& scope) {
@@ -137,14 +199,14 @@ const ImageAsset* Scoped(const Variants& variants, const std::string& scope) {
     }
     return found;
 }
-static bool CompatibleScope(const Variants& variants, const ImageAsset& winner, const std::string& scope) {
-    if (scope.rfind("event/",0)==0) return winner.scope == scope;
-    if (scope.rfind("seven_eventdata_",0)!=0) return true;
-    // Keep game IDs separate from folder ordinals. A hint may veto a
-    // conflicting result but must never promote the runner-up.
-    if (!winner.eventScope.empty()) return winner.eventScope == scope;
-    return std::none_of(variants.begin(),variants.end(),
-                        [&](const auto& row) { return row.eventScope == scope; });
+void TextureIndex::ApplyOverrides(const std::vector<std::string>& add, const std::vector<std::string>& remove) {
+    for (auto& name : add) {
+        if (bindings.count(name)) continue;
+        auto it = textures.find(name);
+        if (it==textures.end() || it->second.scopes.empty()) blocked.insert(name);
+        else for (auto& scope : it->second.scopes) bindings[name][scope].push_back(it->second);
+    }
+    for (auto& name : remove) if (bindings.count(name) || duplicates.count(name)) blocked.insert(name);
 }
 Decision Match(const Variants& variants, int w, int h, const Sig8& live, double max_distance, double min_margin) {
     Decision result;
@@ -175,29 +237,11 @@ Decision Match(const Variants& variants, int w, int h, const Sig8& live, double 
 
 Decision MatchDuplicate(const Variants& variants, std::string_view name, const std::string& scope,
                         int width, int height, const Sig8& live) {
-    const bool seven = scope.rfind("seven_eventdata_",0)==0;
-    const auto eventBundle = [&](std::string_view prefix) {
-        return scope.size() == prefix.size()+5 && scope.compare(0,prefix.size(),prefix)==0 &&
-               scope.find_first_not_of("0123456789",prefix.size()) == std::string::npos;
-    };
-    // Top and Story use different bundles. Both share the compiler's banner-derived ID.
-    const bool story = name == "obj_texture" && eventBundle("seven_eventstorytop_");
-    const bool logo = story || (name == "event_logo_00000" && eventBundle("seven_eventdata_"));
-    auto hit = logo ? Match(variants,width,height,live,0.220,0.075)
-                    : Match(variants,width,height,live);
-    if (!hit.image) return hit;
-    // 10207 and 10209 reuse the same lock background. Pixels cannot prove
-    // ownership of that asset, including in older indexes without ID hints.
-    const bool compatible = story
-        ? CompatibleScope(variants,*hit.image,"seven_eventdata_" + scope.substr(scope.size()-5))
-        : CompatibleScope(variants,*hit.image,scope);
-    if (!compatible ||
-        (seven && name == "Btn_SubContents_lockBack" && hit.image->eventScope != scope)) {
+    (void)name;
+    auto hit = Match(variants,width,height,live);
+    if (hit.image && !hit.image->eventScope.empty() && hit.image->eventScope != scope) {
         hit.image = nullptr;
         hit.reason = "scope_mismatch";
-    } else if (logo && hit.distance > MaxTextureDistance && hit.second < 0) {
-        hit.image = nullptr;
-        hit.reason = "margin";
     }
     return hit;
 }

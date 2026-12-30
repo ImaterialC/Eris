@@ -44,6 +44,12 @@ Digests Parse(const std::string& bytes) {
 uint32_t Rotate(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
 }  // namespace
 
+bool VerifyCoreEntry(const std::string& directory, const std::string& filename, const std::string& digest) {
+    const auto checksums = Parse(Read(fs::path(directory) / "pack-checksums.core.json"));
+    auto entry = checksums.find(filename);
+    return entry != checksums.end() && entry->second == digest;
+}
+
 // FIPS 180-4 SHA-256 for the existing core checksum format and raw TextAsset identity.
 std::string Sha256(std::string_view bytes) {
     constexpr uint32_t k[] = {

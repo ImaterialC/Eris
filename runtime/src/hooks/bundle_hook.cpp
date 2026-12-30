@@ -68,7 +68,7 @@ std::string Logical(const std::string& key) {
     auto found = crypt.find(key);
     if (found != crypt.end()) return found->second;
     auto name = text::ToLowerAscii(key);
-    if (name.find("a/") == 0 || name.find("b/") == 0) name.erase(0, 2);
+    if (name.find("a/") == 0 || name.find("b/") == 0) return name.substr(2);
     return name.find('/') == std::string::npos ? name : std::string{};
 }
 
@@ -294,6 +294,17 @@ struct RequestResult {
         return result;
     }
 };
+void* (*loadAllAsync)(void*,void*,Method);
+void* LoadedAllAsync(void* self, void* type, Method m) {
+    auto request = loadAllAsync(self,type,m);
+    if (request && metadata::IsUnityObjectAlive(self)) {
+        std::lock_guard lock(mutex);
+        auto scope = Lookup(bundles,self);
+        if (!scope.empty()) Remember(assetRequests,request,scope);
+    }
+    return request;
+}
+
 void* (*loadAll)(void*,void*,Method);
 void* LoadedAll(void* self, void* type, Method m) {
     auto result = loadAll(self,type,m);
@@ -550,6 +561,9 @@ bool Install() {
         AssetLoad<0,false,false>::Install(ab,"LoadAsset");
         AssetLoad<1,false,false>::Install(ab,"LoadAsset_Internal");
         AssetLoad<2,false,true>::Install(ab,"LoadAssetWithSubAssets_Internal");
+        AssetLoad<6,false,true>::Install(ab,"LoadAssetWithSubAssets");
+        Bind(api::Resolve(ab,"LoadAllAssetsAsync",false,"UnityEngine.AssetBundleRequest",{"System.Type"}),
+             LoadedAllAsync,loadAllAsync,"LoadAllAssetsAsync");
         AssetLoad<3,true,false>::Install(ab,"LoadAssetAsync");
         AssetLoad<4,true,false>::Install(ab,"LoadAssetAsync_Internal");
         AssetLoad<5,true,true>::Install(ab,"LoadAssetWithSubAssetsAsync_Internal");

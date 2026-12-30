@@ -131,6 +131,18 @@ def _validate_extensions(zf: zipfile.ZipFile, manifest: dict, errors: list[str])
             continue
         try:
             payload = json.loads(zf.read(file))
+            scoped = key == "textures_index" and caps.get("scoped_textures") is True
+            if scoped:
+                from eris_compiler.cdn_texture_catalog import digest, validate_projection
+                legacy = payload
+                data = zf.read("textures-index.scoped.json")
+                if len(data) > 32 << 20 or digest(data) != caps["scoped_texture_sha256"]:
+                    raise ValueError("Scoped texture index pin mismatch")
+                payload = json.loads(data)
+                validate_projection(payload, legacy, caps)
+                if (counts[key] != len(legacy["atlases"]) + len(legacy["textures"])
+                        or counts["duplicate_textures"] != 0 or counts["texture2d"] != len(legacy["textures"])):
+                    raise ValueError("Legacy texture count mismatch")
             if key == "ui_regex":
                 valid = isinstance(payload, list) and all(
                     isinstance(r["is_splitter"], bool) and r == compile_rule(
@@ -144,7 +156,7 @@ def _validate_extensions(zf: zipfile.ZipFile, manifest: dict, errors: list[str])
                 valid = (payload["schema_version"] == 1 and payload["raw_host"] == "raw.githubusercontent.com"
                          and payload["upstream_repo"] == repo and payload["upstream_commit"] == sha
                          and payload["raw_prefix"] == raw_prefix(repo, sha)
-                         and counts["duplicate_textures"] == len(payload["duplicates"])
+                         and (scoped or counts["duplicate_textures"] == len(payload["duplicates"]))
                          and counts["alpha"] == len(payload["alpha"])
                          and counts["atlas_pngs"] == len(payload["atlases"])
                          and isinstance(payload["alpha_prefixes"], list)
@@ -153,7 +165,7 @@ def _validate_extensions(zf: zipfile.ZipFile, manifest: dict, errors: list[str])
                 for group in ("atlases", "textures", "duplicates", "alpha"):
                     for stem, item in payload[group].items():
                         variants = item if group == "duplicates" else [item]
-                        if group == "duplicates" and (len(variants) < 2 or stem in payload["textures"]):
+                        if group == "duplicates" and (len(variants) < (1 if scoped else 2) or stem in payload["textures"]):
                             valid = False
                         for row in variants:
                             rows.append(row)
@@ -176,7 +188,7 @@ def _validate_extensions(zf: zipfile.ZipFile, manifest: dict, errors: list[str])
                                 if uv != f"textures/Atlas/{stem}.json" or not isinstance(json.loads(zf.read(uv))["sprites"], list):
                                     valid = False
                 payload = rows
-            if not valid or counts[key] != len(payload):
+            if not valid or (not scoped and counts[key] != len(payload)):
                 errors.append(f"[core] Invalid {file} or count")
         except (ValueError, KeyError, TypeError, AttributeError, re.error) as exc:
             errors.append(f"[core] Invalid {file}: {exc}")

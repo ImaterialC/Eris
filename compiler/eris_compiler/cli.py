@@ -31,6 +31,17 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_build = sub.add_parser("build", help="Compile a translation pack and tiered ZIP archives")
+    refresh = sub.add_parser("refresh-texture-catalog")
+    for parser_ in (refresh, p_build):
+        parser_.add_argument("--texture-catalog", type=Path)
+        parser_.add_argument("--cdn-dir", type=Path)
+        parser_.add_argument("--fetch-cdn-texture-scopes", action="store_true")
+    refresh.add_argument("--retl-dir", type=Path, required=True)
+    refresh.add_argument("--truth-version", required=True)
+    refresh.add_argument("--platform", choices=["Android", "Windows"], default="Android")
+    refresh.add_argument("--cache-dir", type=Path, default=Path(".cache"))
+    refresh.add_argument("--kyouka-bundles-json", type=Path)
+    refresh.add_argument("--out", type=Path, required=True)
     p_build.add_argument("--profile", required=True, type=Path, help="Path to pack profile JSON")
     p_build.add_argument("--retl-dir", required=True, type=Path, help="Path to upstream translation checkout")
     p_build.add_argument("--out", required=True, type=Path, help="Output directory for eris-pack.json & ZIPs")
@@ -124,6 +135,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "refresh-texture-catalog":
+        from eris_compiler.cdn_texture_catalog import build_catalog_from_cdn, save
+        if not args.cdn_dir and not args.fetch_cdn_texture_scopes:
+            parser.error("Supply --cdn-dir or opt into live discovery")
+        seeds = json.loads(args.kyouka_bundles_json.read_bytes()) if args.kyouka_bundles_json else []
+        if isinstance(seeds, dict):
+            seeds = seeds.get("bundles", seeds)
+        paths = {entry if isinstance(entry, str) else entry["path"] for entry in seeds}
+        _, catalog, stats = build_catalog_from_cdn(
+            args.retl_dir / "src/BepInEx/Translation/en", args.texture_catalog, args.cdn_dir,
+            args.truth_version, args.cache_dir, args.fetch_cdn_texture_scopes, args.platform, paths)
+        print(json.dumps(stats, sort_keys=True))
+        if stats["required"]:
+            return 1
+        save(args.out, catalog)
+        return 0
+
     if args.command == "build":
         profile = PackProfile.from_json_file(args.profile)
         opts = BuildOptions(
@@ -145,6 +173,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             include_alpha_dir=args.include_alpha_dir,
             passthrough_story_bundles=args.passthrough_story_bundles,
             skip_textures=args.skip_textures,
+            texture_catalog=args.texture_catalog, cdn_dir=args.cdn_dir,
+            fetch_cdn_texture_scopes=args.fetch_cdn_texture_scopes,
             emit_textures_zip=args.emit_textures_zip,
             full_textures=args.full_textures,
             version_override=args.version,

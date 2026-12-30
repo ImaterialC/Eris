@@ -17,6 +17,8 @@ struct PackManifest {
     std::string min_runtime_version;
     std::string generated_at;
     bool compatible = true;
+    bool scopedTextures = false;
+    std::string scopedSha;
 };
 
 // Parses eris-pack.json text. Returns false on invalid JSON or non-object root.

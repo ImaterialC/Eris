@@ -129,18 +129,25 @@ void ProcessAtlas(void* atlas, void* expected=nullptr) {
         if (alias!=name) unity::textures::ApplyAtlasOverrides(atlas,alias);
     } else if (!sha.empty()) Track(atlas,tex,Slot::Atlas,0,sha);
 }
-bool Secondary(int id) {
-    if (!propertyId) return true;
-    static int main=[](){
-        auto key=api::Utf8ToString("_MainTex");
+int PropertySlot(int id) {
+    if (!propertyId) return -1;
+    static auto main = [] {
+        auto key = api::Utf8ToString("_MainTex");
         return key ? propertyId(key,nullptr) : -1;
     }();
-    return id!=main;
+    static auto alpha = [] {
+        auto key = api::Utf8ToString("_AlphaTex");
+        return key ? propertyId(key,nullptr) : -1;
+    }();
+    if (main == alpha || id == -1) return -1;
+    return id == main ? 0 : id == alpha ? 1 : -1;
 }
 void* Swap(void* owner, void* tex, Slot slot, int id=0) {
     if (!Alive(owner) || !Alive(tex)) return tex;
     auto name=Name(tex);
-    bool secondary=slot==Slot::Property && Secondary(id);
+    const int property = slot==Slot::Property ? PropertySlot(id) : 0;
+    if (property < 0) return tex;
+    const bool secondary = property == 1;
     bool atlas=!secondary && unity::textures::IsAtlas(name,tex);
     // UV metadata and its bitmap must be applied together by ProcessAtlas.
     if (atlas && slot!=Slot::Widget && unity::textures::NeedsAtlasOwner(name)) return tex;

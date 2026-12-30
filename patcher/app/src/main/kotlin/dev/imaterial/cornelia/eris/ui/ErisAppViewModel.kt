@@ -61,7 +61,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
         appearance = value
     }
 
-    internal class Undo(val title: String, val restore: () -> Unit)
+    internal class Undo(val title: String, val notice: String? = null, val restore: () -> Unit)
     internal var undo by mutableStateOf<Undo?>(null)
         private set
 
@@ -389,7 +389,37 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private class ConfigEdit(val updated: JsonObject, val undo: Undo? = null)
+    var textureRules by mutableStateOf<TextureSync.ScopeInfo?>(null)
+        private set
+
+    fun loadTextureRules() = work("Reading texture scopes", refreshAfter = false) {
+        textureRules = null
+        configLock.withLock { loadConfig() }
+        textureRules = withContext(Dispatchers.IO) { storage.textureScopes() }
+    }
+
+    fun saveTextureRules(rules: TextureSync.ScopeInfo, changes: Store.ScopeChanges?) {
+        val previous = config?.get(Store.SCOPES)
+        val originalMode = mode
+        fun checkPack() {
+            check(mode == originalMode && storage.textureScopes().pack == rules.pack) {
+                "Pack or storage changed. Reload texture scopes."
+            }
+        }
+        saveConfig { raw ->
+            checkPack()
+            val edit = Store.editScopes(raw, previous, changes)
+            val restore = Undo("Texture scopes", "Texture scopes updated. Restart game to apply.") {
+                saveConfig { latest ->
+                    checkPack()
+                    ConfigEdit(edit.undo(latest), restart = true)
+                }
+            }
+            ConfigEdit(edit.updated, restore)
+        }
+    }
+
+    private class ConfigEdit(val updated: JsonObject, val undo: Undo? = null, val restart: Boolean = false)
 
     private fun saveConfig(transform: (String?) -> ConfigEdit) {
         if (config == null || !hasStorage || busy) {
@@ -406,6 +436,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
                 config = edit.updated
                 edit.undo?.let { undo = it }
+                if (edit.restart) message = "Texture scopes restored. Restart game to apply."
             }
         }
     }
@@ -598,7 +629,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                     val missingStories = (expectFull || (previous?.androidStoryBundles ?: 0) > 0) &&
                         manifest.capabilities?.fullStories != true
                     val missingTextures = (expectFull || previous?.state?.texturesEnabled == true) &&
-                        manifest.counts.texturesIndex == 0 && (!include || manifest.tiers?.textures == null)
+                        manifest.capabilities?.scopedTextures != true && manifest.counts.texturesIndex == 0 && (!include || manifest.tiers?.textures == null)
                     val incompatible = !PackManifestParser.isRuntimeVersionCompatible(
                         BuildConfig.ERIS_RUNTIME_VERSION, manifest.minRuntimeVersion)
                     if (reviewed != null || mismatch || replacesPack || missingStories || missingTextures || incompatible) {

@@ -103,6 +103,9 @@ bool ParsePackManifest(std::string_view jsonText,
     if (m.upstream_commit.empty()) m.upstream_commit = GetString(root, "retl_commit");
     m.min_runtime_version = GetString(root, "min_runtime_version");
     if (m.min_runtime_version.empty()) m.min_runtime_version = GetString(root, "min_liberis_version");
+    auto caps = yyjson_obj_get(root,"capabilities");
+    m.scopedTextures = yyjson_is_true(yyjson_obj_get(caps,"scoped_textures"));
+    if (m.scopedTextures) m.scopedSha = GetString(caps,"scoped_texture_sha256");
     m.generated_at = GetString(root, "generated_at");
     m.compatible = IsRuntimeVersionCompatible(runtimeVersion, m.min_runtime_version);
 

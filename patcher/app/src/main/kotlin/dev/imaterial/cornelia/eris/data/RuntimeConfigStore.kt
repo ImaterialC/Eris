@@ -4,6 +4,57 @@ import kotlinx.serialization.json.*
 
 /** Unedited values retain their original JSON types. */
 object RuntimeConfigStore {
+    const val SCOPES = "texture_scope_overrides"
+
+    data class ScopeChanges(val add: Set<String> = emptySet(), val remove: Set<String> = emptySet()) {
+        init {
+            require(add.size <= 256 && remove.size <= 256 && add.intersect(remove).isEmpty())
+            require((add + remove).all { RuntimeConfigStore.validScopeName(it) })
+        }
+
+        fun change(name: String, state: Boolean?) = ScopeChanges(
+            if (state == true) add + name else add - name,
+            if (state == false) remove + name else remove - name
+        )
+    }
+
+    fun validScopeName(name: String) = name.isNotEmpty() && name.trim(' ') == name &&
+        name !in setOf(".", "..") && name.encodeToByteArray().size <= 256 &&
+        name.none { it.code < 32 || it.code == 127 || it in "/\\:*?[];" }
+
+    fun scopeChanges(root: JsonObject): ScopeChanges {
+        val block = root[SCOPES]?.jsonObject ?: return ScopeChanges()
+        fun read(key: String): Set<String> {
+            val items = block.getValue(key).jsonArray.map {
+                require(it.jsonPrimitive.isString)
+                it.jsonPrimitive.content
+            }
+            return items.toSet().also { require(it.size == items.size) }
+        }
+        return ScopeChanges(read("add"), read("remove"))
+    }
+
+    class ScopeEdit(private val prior: JsonElement?, val updated: JsonObject) {
+        fun undo(raw: String?): JsonObject {
+            val root = parse(requireNotNull(raw))
+            check(root[SCOPES] == updated[SCOPES]) { "Texture settings changed. Undo cancelled." }
+            return JsonObject(if (prior == null) root - SCOPES else root + (SCOPES to prior))
+        }
+    }
+
+    fun editScopes(raw: String?, expected: JsonElement?, changes: ScopeChanges?): ScopeEdit {
+        val root = parse(raw)
+        check(root[SCOPES] == expected) { "Texture settings changed. Reload settings." }
+        if (changes == null) return ScopeEdit(expected, JsonObject(root - SCOPES))
+        scopeChanges(root)
+        val block = buildJsonObject {
+            expected?.jsonObject?.forEach { (key, value) -> put(key, value) }
+            put("add", JsonArray(changes.add.sorted().map { JsonPrimitive(it) }))
+            put("remove", JsonArray(changes.remove.sorted().map { JsonPrimitive(it) }))
+        }
+        return ScopeEdit(expected, JsonObject(root + (SCOPES to block)))
+    }
+
     const val REGEX = "mod_ui_regex"
     const val ALIAS = "mod_unit_search_alias"
     const val REMOTE = "enable_remote_textures"

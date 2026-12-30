@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "add": [],
+  "remove": [],
+  "bindings": {},
+  "group_defaults": {},
+  "season_bindings": {},
+  "event_anchor": "(?i)(?:(?:revival_)?event_(?:banner|teaser|photo)|btn_circle_event(?:_tex)?|Atlas_event)_(1[0-9]{4})(?:_.*)?",
+  "event_identity": "seven_event(?:data|storytop)_(1[0-9]{4})",
+  "share_exclusions": {},
+  "event_scope": "seven_event*_{id}",
+  "source_precedence": [
+    ["Other/Alpha/Serif/*", "Texture/Sherif/*"]
+  ],
+  "secondary": ["Other/Alpha/*"],
+  "lifecycle": {
+    "seven_eventdata_*": "stable",
+    "seven_eventstorytop_*": "stable",
+    "invasion_invasion_logo_*": "stable",
+    "unit_chara_*": "stable",
+    "clanbattle_clanbattle_logo": "mutable",
+    "abyss_abyss_logo": "mutable",
+    "dungeon_spdungeon_logo": "mutable",
+    "icon_logo_secret_dungeon_teaser": "mutable",
+    "icon_logo_secret_dungeon_end": "mutable"
+  },
+  "discovery": {
+    "include": ["a/spine_gachaprize.unity3d", "a/spine_gachafestivalprize.unity3d"],
+    "exclude_manifest": ["manifest/storydata2_assetmanifest", "manifest/spine2_assetmanifest", "manifest/movie*_assetmanifest", "manifest/sound*_assetmanifest"],
+    "exclude_bundle": ["a/storydata_*", "a/movie_*", "a/sound_*", "a/voice_*"],
+    "likely": ["a/seven_event*", "a/icon_logo_*", "a/invasion_invasion_logo_*", "a/*_logo.unity3d"],
+    "manifest_bytes": 10485760,
+    "bundle_bytes": 12582912,
+    "probe_bytes": 2097152,
+    "seconds": 120
+  }
+}
