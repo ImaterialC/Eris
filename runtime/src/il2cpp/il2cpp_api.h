@@ -60,15 +60,20 @@ extern int32_t (*il2cpp_class_value_size)(Il2CppClass* klass, uint32_t* align);
 extern uint32_t (*il2cpp_class_instance_size)(Il2CppClass* klass);
 extern void* (*il2cpp_resolve_icall)(const char* name);
 extern Il2CppString* (*il2cpp_string_new)(const char* str);
+extern const Il2CppImage* (*il2cpp_get_corlib)();
+extern Il2CppThread* (*il2cpp_thread_current)();
 extern Il2CppThread* (*il2cpp_thread_attach)(Il2CppDomain* domain);
+extern void (*il2cpp_thread_detach)(Il2CppThread* thread);
 extern void* (*il2cpp_method_get_pointer)(const MethodInfo* method);
 extern const char* (*il2cpp_method_get_name)(const MethodInfo* method);
 extern uint32_t (*il2cpp_method_get_param_count)(const MethodInfo* method);
 extern const char* (*il2cpp_method_get_param_name)(const MethodInfo* method, uint32_t index);
 extern uint32_t (*il2cpp_method_get_flags)(const MethodInfo*, uint32_t*);
+extern bool (*il2cpp_method_is_generic)(const MethodInfo*);
 extern const void* (*il2cpp_method_get_param)(const MethodInfo*, uint32_t);
 extern const void* (*il2cpp_method_get_return_type)(const MethodInfo*);
 extern char* (*il2cpp_type_get_name)(const void*);
+extern int (*il2cpp_type_get_type)(const void*);
 extern void (*il2cpp_free)(void*);
 extern bool (*il2cpp_type_is_byref)(const void*);
 extern bool (*il2cpp_class_is_valuetype)(Il2CppClass*);
@@ -85,6 +90,26 @@ extern void* (*il2cpp_object_unbox)(Il2CppObject*);
 std::string TypeName(const void* type);
 const MethodInfo* Resolve(Il2CppClass* owner, const char* name, bool isStatic,
                           const char* result, std::initializer_list<const char*> args);
+// A name may be omitted only for an opaque, metadata-verified class reference.
+class Parameter {
+public:
+    constexpr Parameter(const char* name) : name_(name) {}
+    static constexpr Parameter ReferenceClass(const char* name = nullptr, const char* alias = nullptr) {
+        Parameter p(name);
+        p.alias_ = alias;
+        p.requireClass_ = true;
+        return p;
+    }
+    bool Matches(const void* type, std::string_view actual) const;
+
+private:
+    const char* name_;
+    const char* alias_ = nullptr;
+    bool requireClass_ = false;
+};
+// Unique, non-generic instance method on this owner, without parent fallback.
+const MethodInfo* ResolveDeclaredInstance(Il2CppClass* owner, const char* name,
+                                          const char* result, std::initializer_list<Parameter> args);
 // Returns the number of matching names, or -1 for an incomplete inventory.
 int Inventory(Il2CppClass* owner, const char* prefix);
 void Observed(const char* route, void* owner);
@@ -102,7 +127,8 @@ struct InitSummary {
 // Resolve required and optional exports via platform services.
 bool Init(void* libil2cppHandle);
 InitSummary GetInitSummary();
-void AttachCurrentThread();
+Il2CppThread* AttachCurrentThread();
+void DetachCurrentThread(Il2CppThread* thread);
 
 // Convenience helpers
 Il2CppClass* GetClass(const char* assemblyName, const char* namespaceName, const char* className);

@@ -1,7 +1,10 @@
 #include "core/text_utils.h"
 
+#include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace eris::text {
 
@@ -224,11 +227,173 @@ std::string FixLiteralEscapes(std::string_view input) {
                 ++i;
                 continue;
             }
+            if (next == '"') {
+                out.push_back('"');
+                ++i;
+                continue;
+            }
         }
         out.push_back(input[i]);
     }
     ReplaceAll(out, "{playername}", "{0}");
     return out;
+}
+
+std::string UnescapeLiteralQuotes(std::string_view input) {
+    if (input.find("\\\"") == std::string_view::npos) {
+        return std::string(input);
+    }
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '\\' && i + 1 < input.size() && input[i + 1] == '"') {
+            out.push_back('"');
+            ++i;
+            continue;
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
+namespace {
+
+bool IsCSharpPlaceholderKeyChar(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+bool IsPrintfFlagOrLenChar(char c) {
+    switch (c) {
+        case '-': case '+': case '0': case '1': case '2': case '3': case '4':
+        case '5': case '6': case '7': case '8': case '9': case '#': case '.':
+        case 'h': case 'l': case 'L':
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsPrintfSpecChar(char c) {
+    switch (c) {
+        case 'd': case 'i': case 'u': case 'o': case 'x': case 'X':
+        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G':
+        case 'c': case 's': case 'p':
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct ExtractedPlaceholders {
+    std::unordered_set<std::string> csharp;
+    std::unordered_map<std::string, size_t> printfCounts;
+};
+
+ExtractedPlaceholders ExtractPlaceholders(std::string_view text) {
+    ExtractedPlaceholders out;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '{') {
+            if (i + 1 < text.size() && text[i + 1] == '{') {
+                ++i;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < text.size() && IsCSharpPlaceholderKeyChar(text[j])) ++j;
+            if (j > i + 1 && j < text.size()) {
+                size_t close = j;
+                if (text[j] == ':') {
+                    close = text.find('}', j + 1);
+                }
+                if (close != std::string_view::npos && close < text.size() && text[close] == '}') {
+                    out.csharp.emplace(text.substr(i + 1, close - (i + 1)));
+                    i = close;
+                    continue;
+                }
+            }
+        } else if (text[i] == '%') {
+            if (i + 1 < text.size() && text[i + 1] == '%') {
+                ++i;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < text.size() && IsPrintfFlagOrLenChar(text[j])) ++j;
+            if (j < text.size() && IsPrintfSpecChar(text[j])) {
+                ++out.printfCounts[std::string(text.substr(i, j - i + 1))];
+                i = j;
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+bool HasIntroducedPlaceholder(std::string_view src, std::string_view dst) {
+    if (dst.find('{') == std::string_view::npos && dst.find('%') == std::string_view::npos) {
+        return false;
+    }
+    const auto dstPh = ExtractPlaceholders(dst);
+    if (dstPh.csharp.empty() && dstPh.printfCounts.empty()) {
+        return false;
+    }
+    const auto srcPh = ExtractPlaceholders(src);
+    for (const auto& tok : dstPh.csharp) {
+        if (srcPh.csharp.find(tok) == srcPh.csharp.end()) return true;
+    }
+    for (const auto& [spec, count] : dstPh.printfCounts) {
+        auto it = srcPh.printfCounts.find(spec);
+        if (it == srcPh.printfCounts.end() || count > it->second) return true;
+    }
+    return false;
+}
+
+bool PlaceholderParityOk(std::string_view src, std::string_view dst) {
+    const auto srcPh = ExtractPlaceholders(src);
+    const auto dstPh = ExtractPlaceholders(dst);
+    return srcPh.csharp == dstPh.csharp && srcPh.printfCounts == dstPh.printfCounts;
+}
+
+bool HasBalancedFormatBraces(std::string_view text) {
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '{') {
+            if (i + 1 < text.size() && text[i + 1] == '{') {
+                ++i;
+                continue;
+            }
+            // C# String.Format requires numeric index: {digits[,[-]digits][:format]}
+            size_t j = i + 1;
+            if (j >= text.size() || !std::isdigit(static_cast<unsigned char>(text[j]))) {
+                return false;
+            }
+            while (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j]))) ++j;
+            if (j < text.size() && text[j] == ',') {
+                ++j;
+                if (j < text.size() && text[j] == '-') ++j;
+                if (j >= text.size() || !std::isdigit(static_cast<unsigned char>(text[j]))) {
+                    return false;
+                }
+                while (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j]))) ++j;
+            }
+            if (j < text.size() && text[j] == ':') {
+                ++j;
+                while (j < text.size() && text[j] != '}') {
+                    if (text[j] == '{') return false;
+                    ++j;
+                }
+            }
+            if (j >= text.size() || text[j] != '}') {
+                return false;
+            }
+            i = j;
+        } else if (text[i] == '}') {
+            if (i + 1 < text.size() && text[i + 1] == '}') {
+                ++i;
+                continue;
+            }
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string NormalizeStoryNewlines(std::string_view input) {

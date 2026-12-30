@@ -13,10 +13,18 @@ std::string ExtractTableNameFromSql(std::string_view sql);
 // [b], [/b], [i], [/i], [u], [/u], [s], [/s], [c], [/c].
 std::string StripRubyAndTags(std::string_view input, std::string* outFirstColorPrefix = nullptr);
 
-// Normalizes CR/LF line endings and literal "\n", "\r", "\t" escapes,
+// Normalizes CR/LF line endings and literal "\n", "\r", "\t", "\"" escapes,
 // and converts "{playername}" -> "{0}".
 std::string NormalizeStoryNewlines(std::string_view input);
 std::string FixLiteralEscapes(std::string_view input);
+
+// Replaces only literal `\"` with `"` (preserves `\n`, `\r`, `\t`, and `\\`).
+std::string UnescapeLiteralQuotes(std::string_view input);
+
+// Format placeholder guards (C# `{0}`, `{0:F2}`, `{name}` and printf `%d`/`%s`).
+bool HasIntroducedPlaceholder(std::string_view src, std::string_view dst);
+bool PlaceholderParityOk(std::string_view src, std::string_view dst);
+bool HasBalancedFormatBraces(std::string_view text);
 
 // Inherits leading [RRGGBB] color tag from origText into transText (wrapping with [-])
 // if origText begins with a 6-hex-digit color tag and transText does not.

@@ -30,6 +30,7 @@ ChangeViewFn o_ViewManager_ChangeView = nullptr;
 
 std::atomic<bool> g_inBattle{false};
 std::atomic<int64_t> g_lastMaintainMs{0};
+std::atomic<bool> g_pendingInitialApply{false};
 
 constexpr int32_t kViewBattle = 29;
 constexpr int64_t kMaintainIntervalMs = 500;
@@ -74,6 +75,10 @@ void Apply() {
 }
 
 void MaintainMenuFps() {
+    if (g_pendingInitialApply.exchange(false, std::memory_order_acq_rel)) {
+        Apply();
+        return;
+    }
     if (g_inBattle.load(std::memory_order_acquire) || !p_set_targetFrameRate || !p_get_targetFrameRate) {
         return;
     }
@@ -94,7 +99,7 @@ void MaintainMenuFps() {
     }
 }
 
-bool Install() {
+bool Install(bool applyImmediately) {
     if (!api::il2cpp_resolve_icall) {
         log::Warn("[Graphics] il2cpp_resolve_icall unavailable; FPS control disabled.");
         return false;
@@ -114,7 +119,12 @@ bool Install() {
                   reinterpret_cast<void**>(&o_ViewManager_ChangeView),
                   "ViewManager.ChangeView");
 
-    Apply();
+    if (applyImmediately) {
+        Apply();
+    } else {
+        g_pendingInitialApply.store(true, std::memory_order_release);
+        log::Info("[Graphics] Deferred initial targetFrameRate apply to Unity main thread.");
+    }
     return true;
 }
 

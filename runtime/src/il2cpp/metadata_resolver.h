@@ -73,10 +73,7 @@ struct GameLayout {
     FieldOffset print_newNameStr;
     FieldOffset print_newTextStr;
 
-    // List<T> layout (resolved dynamically from storyCommandList's class if available)
-    FieldOffset list_items;
-    FieldOffset list_size;
-
+    // Story-specific layout validated together with CommandStruct.
     FieldOffset storyItems;
     FieldOffset storySize;
 
@@ -116,6 +113,7 @@ struct GameLayout {
     Il2CppClass* customUILabelClass = nullptr;
     Il2CppClass* fontClass = nullptr;
     Il2CppClass* texture2DClass = nullptr;
+    Il2CppClass* spriteDataClass = nullptr;
     Il2CppClass* byteClass = nullptr;
     Il2CppClass* assetBundleClass = nullptr;
 
@@ -146,9 +144,10 @@ FieldOffset ResolveField(Il2CppClass* klass, std::initializer_list<const char*> 
 bool IsUnityObjectAlive(const void* obj);
 void* GetUnityCachedPtr(const void* obj);
 
-// Helper: read/write managed List<T> header safely.
 bool ReadStoryListHeader(const void* list, void** items, int32_t* count);
-bool ReadListHeader(const void* listObj, void** outItemsArray, int32_t* outCount);
+// Read a live List<T>. Publish the array and count only after verifying T.
+bool ReadListHeader(const void* list, Il2CppClass* expectedElement, void** items,
+                    int32_t* count, const char** rejection = nullptr);
 
 // Helper: compute array element data pointer (`Il2CppArray + sizeof(Il2CppArray)` = 32 on 64-bit).
 inline void* ArrayData(void* arrayObj) {

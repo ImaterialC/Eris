@@ -1,6 +1,8 @@
 #include "modules/registry.h"
 #include "hooks/bundle_hook.h"
+#include "hooks/monster_probe.h"
 #include "il2cpp/il2cpp_api.h"
+#include "il2cpp/metadata_resolver.h"
 
 #include <cassert>
 #include <string>
@@ -45,10 +47,165 @@ void CopiedLists() {
     }
     assert(count == 2);
 }
+void ClosedListHeaders() {
+    using namespace il2cpp;
+    using metadata::ReadListHeader;
+    // The two classes intentionally disagree about field order. No open List exists.
+    struct Rows { Il2CppObject obj; Il2CppArray* items; int32_t size; };
+    struct Sizes { Il2CppObject obj; int32_t size; Il2CppArray* items; };
+    struct Layout { size_t items, size; uint32_t bytes; };
+    static Layout strings{offsetof(Rows, items), offsetof(Rows, size), sizeof(Rows)};
+    static Layout integers{offsetof(Sizes, items), offsetof(Sizes, size), sizeof(Sizes)};
+    api::il2cpp_class_get_field_from_name = [](Il2CppClass* c, const char* name) -> FieldInfo* {
+        auto layout = static_cast<Layout*>(c);
+        if (std::string_view(name) == "_items") return &layout->items;
+        if (std::string_view(name) == "_size") return &layout->size;
+        return nullptr;
+    };
+    api::il2cpp_field_get_offset = [](FieldInfo* f) { return *static_cast<size_t*>(f); };
+    api::il2cpp_class_instance_size = [](Il2CppClass* c) { return static_cast<Layout*>(c)->bytes; };
+    api::il2cpp_class_get_element_class = [](Il2CppClass* c) { return *static_cast<Il2CppClass**>(c); };
+
+    Il2CppClass* str = &strings, *i32 = &integers;
+    Il2CppArray lines{&str, nullptr, nullptr, 3}, heights{&i32, nullptr, nullptr, 1};
+    Rows rows{{&strings, nullptr}, &lines, 2};
+    Sizes sizes{{&integers, nullptr}, 1, &heights};
+    void* items = nullptr;
+    int32_t count = -1;
+    const char* reason = nullptr;
+    assert(ReadListHeader(&rows.obj, str, &items, &count) && items == &lines && count == 2);
+    assert(ReadListHeader(&sizes.obj, i32, &items, &count) && items == &heights && count == 1);
+    assert(!ReadListHeader(&rows.obj, i32, &items, &count, &reason));
+    assert(reason && std::string_view(reason) == "element-mismatch" && items == &heights && count == 1);
+    rows.size = 4;
+    assert(!ReadListHeader(&rows.obj, str, &items, &count, &reason));
+    assert(reason && std::string_view(reason) == "size-exceeds-capacity");
+    rows.size = 0;
+    assert(ReadListHeader(&rows.obj, str, &items, &count, &reason) && !reason && count == 0);
+
+    Layout bad = strings;
+    rows.obj.klass = &bad;
+    bad.items = bad.bytes;
+    assert(!ReadListHeader(&rows.obj, str, &items, &count, &reason));
+    assert(reason && std::string_view(reason) == "invalid-items-offset");
+    bad.items = strings.items + 1;
+    assert(!ReadListHeader(&rows.obj, str, &items, &count, &reason));
+    assert(reason && std::string_view(reason) == "invalid-items-offset");
+    bad.items = bad.size = strings.items;
+    assert(!ReadListHeader(&rows.obj, str, &items, &count, &reason));
+    assert(reason && std::string_view(reason) == "overlapping-fields");
+    api::il2cpp_class_get_field_from_name = nullptr;
+    api::il2cpp_field_get_offset = nullptr;
+    api::il2cpp_class_instance_size = nullptr;
+    api::il2cpp_class_get_element_class = nullptr;
+}
+
+void MonsterProbeParameters() {
+    using namespace il2cpp::api;
+    constexpr auto opaque = Parameter::ReferenceClass();
+    constexpr auto tag = Parameter::ReferenceClass("Elements.PartsEnemyTag.TagUnitInfo",
+                                                    "Elements.PartsEnemyTag+TagUnitInfo");
+    int type = 0x12;  // IL2CPP_TYPE_CLASS
+    assert(!opaque.Matches(&type, "Rotated.Name"));  // No metadata exports yet.
+    il2cpp_type_is_byref = [](const void*) { return false; };
+    il2cpp_type_get_type = [](const void* t) { return *static_cast<const int*>(t); };
+    il2cpp_class_from_type = [](const void* t) { return const_cast<void*>(t); };
+    il2cpp_class_is_valuetype = [](void*) { return false; };
+    assert(opaque.Matches(&type, "Rotated.Name"));
+    assert(tag.Matches(&type, "Elements.PartsEnemyTag.TagUnitInfo"));
+    assert(tag.Matches(&type, "Elements.PartsEnemyTag+TagUnitInfo"));
+    assert(!tag.Matches(&type, "Other.TagUnitInfo"));
+    assert(!Parameter("System.Int32").Matches(&type, "System.UInt32"));
+    type = 0x0f;  // IL2CPP_TYPE_PTR
+    assert(!opaque.Matches(&type, "Rotated.Name*"));
+    type = 0x12;
+    il2cpp_class_is_valuetype = [](void*) { return true; };
+    assert(!opaque.Matches(&type, "Rotated.Name"));
+    il2cpp_class_is_valuetype = [](void*) { return false; };
+    il2cpp_type_is_byref = [](const void*) { return true; };
+    assert(!opaque.Matches(&type, "Rotated.Name"));
+    il2cpp_type_is_byref = nullptr;
+    il2cpp_type_get_type = nullptr;
+    il2cpp_class_from_type = nullptr;
+    il2cpp_class_is_valuetype = nullptr;
+}
+
+void MonsterProbeHelpers() {
+    using namespace hooks::monster;
+
+    // 1. Empty / comment-only trace file -> wildcard mode (arbitrary bosses & shadows).
+    auto wild = ProbeFilter::Parse("# empty filter\n   \n");
+    assert(wild.wildcard);
+    assert(wild.AllowsDialog(602501, 900001));
+    assert(wild.AllowsDb(DbTable::UnitEnemyComment, 602501));
+    assert(wild.AllowsDb(DbTable::EnemyCommentOverride, 105790401));
+    assert(wild.AllowsDb(DbTable::SkillDescription, 1002002));
+
+    // 2. Targeted filter syntax: bare unit IDs + unit=/enemy=/skill= keys.
+    auto filtered = ProbeFilter::Parse(
+        "# targeted trace\n301803\nunit=600201, enemy=105790401; skill=1002002\ninvalid=abc\n");
+    assert(!filtered.wildcard);
+    assert(filtered.unitCount == 2 && filtered.enemyCount == 1 && filtered.skillCount == 1);
+    assert(filtered.AllowsDialog(301803, 0));
+    assert(filtered.AllowsDialog(600201, 0));
+    assert(filtered.AllowsDialog(999999, 105790401));
+    assert(!filtered.AllowsDialog(999999, 888888));
+    assert(filtered.AllowsDb(DbTable::SkillDescription, 1002002));
+    assert(!filtered.AllowsDb(DbTable::SkillDescription, 1002003));
+    assert(filtered.AllowsDb(DbTable::EnemyCommentOverride, 105790401));
+
+    // 3. Per-unit (2) and total distinct unit (16) budget caps.
+    OpenBudget budget;
+    int openNum = 0;
+    bool newlyTruncated = false;
+    assert(budget.TryAcquire(602501, openNum, newlyTruncated) && openNum == 1 && !newlyTruncated);
+    assert(budget.TryAcquire(602501, openNum, newlyTruncated) && openNum == 2 && !newlyTruncated);
+    assert(!budget.TryAcquire(602501, openNum, newlyTruncated) && !newlyTruncated);
+    for (int32_t u = 1; u < static_cast<int32_t>(OpenBudget::kMaxTrackedUnits); ++u) {
+        assert(budget.TryAcquire(300000 + u, openNum, newlyTruncated) && openNum == 1);
+    }
+    assert(!budget.TryAcquire(399999, openNum, newlyTruncated) && newlyTruncated);
+    assert(!budget.TryAcquire(399998, openNum, newlyTruncated) && !newlyTruncated);
+
+    // 4. DB ring-buffer correlation + newest-wins deduplication.
+    DbRingBuffer ring;
+    ring.Push(DbTable::UnitEnemyComment, 600201, 12, Return::Miss, Sample{0x1111u, 10, 1, "other"});
+    ring.Push(DbTable::UnitEnemyComment, 600201, 12, Return::Translated, Sample{0x2222u, 20, 2, "other"});
+    ring.Push(DbTable::EnemyCommentOverride, 105790401, 1, Return::Miss, Sample{0x3333u, 15, 0, "other"});
+    ring.Push(DbTable::SkillDescription, 1002002, 46, Return::Translated, Sample{0x4444u, 40, 0, "other"});
+    ring.Push(DbTable::SkillDescription, 9999999, 46, Return::Translated, Sample{0x5555u, 40, 0, "other"});
+    ring.Push(DbTable::SkillDescription, 8888888, 46, Return::Translated, Sample{0xaaaaU, 30, 0, "other"});
+
+    const uint32_t blockHashes[] = {0xaaaaU};
+    DbRecord matches[8]{};
+    const size_t n = ring.CollectMatches(600201, 105790401, 100201, blockHashes, 1, matches, 8);
+    assert(n == 4);
+    bool sawComment = false, sawOverride = false, sawShadowSkill = false, sawHashSkill = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (matches[i].table == DbTable::UnitEnemyComment && matches[i].id == 600201) {
+            assert(matches[i].outcome == Return::Translated && matches[i].sample.hash == 0x2222u);
+            sawComment = true;
+        } else if (matches[i].table == DbTable::EnemyCommentOverride && matches[i].id == 105790401) {
+            sawOverride = true;
+        } else if (matches[i].table == DbTable::SkillDescription && matches[i].id == 1002002) {
+            sawShadowSkill = true;
+        } else if (matches[i].table == DbTable::SkillDescription && matches[i].id == 8888888) {
+            sawHashSkill = true;
+        }
+    }
+    assert(sawComment && sawOverride && sawShadowSkill && sawHashSkill);
+    assert(ClassifyDbCell("enemy_comment_override", 1) == DbTable::EnemyCommentOverride);
+    assert(ClassifyDbCell("unit_enemy_data", 12) == DbTable::UnitEnemyComment);
+    assert(ClassifyDbCell("skill_data", 46) == DbTable::SkillDescription);
+    assert(ClassifyDbCell("unit_data", 1) == DbTable::Unknown);
+}
 }
 
 int main() {
     CopiedLists();
+    ClosedListHeaders();
+    MonsterProbeParameters();
+    MonsterProbeHelpers();
     // Synchronous continuation re-entry classification for StoryAuto.
     assert(ClassifyPrintReentry(false, false, false, 0, 0) == PrintReentry::Rotate);
     assert(ClassifyPrintReentry(true, true, false, 0, 1) == PrintReentry::PassThrough);

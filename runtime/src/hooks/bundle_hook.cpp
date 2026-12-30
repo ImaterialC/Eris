@@ -179,9 +179,8 @@ void DeleteNames(void* self, void* arg, Method m) {
     } else if (arg) {
         void* items = nullptr;
         int32_t count = 0;
-        if (metadata::ReadListHeader(arg,&items,&count) && api::il2cpp_class_get_element_class &&
-            api::il2cpp_class_get_element_class(static_cast<Il2CppArray*>(items)->klass) ==
-                api::GetClass("mscorlib.dll","System","String")) {
+        auto strings = api::GetClass("mscorlib.dll","System","String");
+        if (metadata::ReadListHeader(arg,strings,&items,&count)) {
             auto names = static_cast<Str*>(metadata::ArrayData(items));
             for (int32_t i = 0; i < count; ++i) {
                 if (Protected(names[i])) {

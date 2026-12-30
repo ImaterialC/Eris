@@ -383,7 +383,8 @@ void ApplyAtlasOverrides(void* atlasPtr, const std::string& atlasName) {
 
     void* itemsArr = nullptr;
     int32_t count = 0;
-    if (!metadata::ReadListHeader(listObj, &itemsArr, &count) || count <= 0 || count > 10000) {
+    if (!metadata::ReadListHeader(listObj, layout.spriteDataClass, &itemsArr, &count) ||
+        count <= 0 || count > 10000) {
         return;
     }
 
