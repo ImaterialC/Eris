@@ -107,7 +107,7 @@ public:
     bool WasTranslatedOutput(std::string_view candidate) const;
 
     // TextSettings
-    bool GetTextSetting(std::string_view hierarchyPath, TextSetting& outSetting) const;
+    bool GetTextSetting(std::string_view hierarchyPath, TextSetting& outSetting, std::string* matchedKey = nullptr) const;
     std::string GetGlobalFontName() const;
     bool HasTextSettings() const;
 

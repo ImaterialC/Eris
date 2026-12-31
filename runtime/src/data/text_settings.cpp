@@ -291,7 +291,44 @@ bool TextSettings::LoadFromFile(const std::string& filePath) {
     return true;
 }
 
-bool TextSettings::GetSetting(std::string_view hierarchyPath, TextSetting& outSetting) const {
+bool FitTranslatedLabel(TextSetting& s, std::string_view path, int width, int height,
+                        int overflow, int maxLines) {
+    if (s.hasOverflow || width <= 0 || height <= 0 || path.find("PartsMonsterDetailTextPlate/") != path.npos)
+        return false;
+    auto ends = [&](std::string_view suffix) {
+        return path.size() >= suffix.size() && path.substr(path.size() - suffix.size()) == suffix;
+    };
+    constexpr std::string_view talent = "/FilterTab/TabButton_Talent_";
+    auto pos = path.find(talent);
+    bool element = path.find("ViewUnitTop/") != path.npos && pos != path.npos &&
+                   path.size() == pos + talent.size() + 7 && ends("/Label") &&
+                   path[pos + talent.size()] >= '1' && path[pos + talent.size()] <= '5';
+    bool shop = path.find("ViewShop/") != path.npos && path.find("/TabPos/") != path.npos &&
+                path.find("/TabButton_") != path.npos &&
+                (ends("/State_Normal/Label") || ends("/State_Active/Label"));
+    bool title = path.find("PartsStoryPlate/") != path.npos &&
+                 (ends("/TitleObject/storyDetailLabel") || ends("/TitleObject/storyTitleLabel"));
+    bool narrow = overflow == 1 && s.hasFontSize && maxLines == 1 && width <= 96 && height <= 36;
+    if (!element && !shop && !(title && overflow == 1) && !narrow) return false;
+    s.hasOverflow = true;
+    s.overflow = 0; // ShrinkContent
+    if (!s.hasMaxLines && (element || shop)) {
+        s.hasMaxLines = true;
+        s.maxLines = 1;
+    }
+    if (!s.hasSpacingX && (element || shop)) {
+        s.hasSpacingX = true;
+        s.spacingX = -1;
+    }
+    if (!s.hasEllipsis) {
+        s.hasEllipsis = true;
+        s.ellipsis = false;
+    }
+    return true;
+}
+
+bool TextSettings::GetSetting(std::string_view hierarchyPath, TextSetting& outSetting, std::string* matchedKey) const {
+    if (matchedKey) *matchedKey = hasGlobal_ ? "global" : "";
     bool found = false;
     if (hasGlobal_) {
         outSetting = global_;
@@ -306,6 +343,7 @@ bool TextSettings::GetSetting(std::string_view hierarchyPath, TextSetting& outSe
     for (const auto& entry : entries_) {
         if (entry.kind == PatternKind::MultiWildcard && WildcardPathMatches(entry.pattern, hierarchyPath)) {
             OverlaySetting(entry.setting, outSetting);
+            if (matchedKey) *matchedKey = entry.pattern;
             found = true;
         }
     }
@@ -313,6 +351,7 @@ bool TextSettings::GetSetting(std::string_view hierarchyPath, TextSetting& outSe
     for (const auto& entry : entries_) {
         if (entry.kind == PatternKind::SingleWildcard && WildcardPathMatches(entry.pattern, hierarchyPath)) {
             OverlaySetting(entry.setting, outSetting);
+            if (matchedKey) *matchedKey = entry.pattern;
             found = true;
         }
     }
@@ -320,6 +359,7 @@ bool TextSettings::GetSetting(std::string_view hierarchyPath, TextSetting& outSe
     for (const auto& entry : entries_) {
         if (entry.kind == PatternKind::Exact && entry.pattern == hierarchyPath) {
             OverlaySetting(entry.setting, outSetting);
+            if (matchedKey) *matchedKey = entry.pattern;
             found = true;
         }
     }

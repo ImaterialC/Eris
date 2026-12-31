@@ -2,6 +2,11 @@ from __future__ import annotations
 
 import struct
 from pathlib import Path
+import hashlib
+import json
+import os
+
+import pytest
 
 from eris_compiler.builders.assets import build_bundles, build_fonts
 from eris_compiler.unityfs import is_font_bundle_compatible, parse_unityfs_header_bytes
@@ -80,7 +85,6 @@ def test_build_bundles_prefers_full_lipsync_over_partial(tmp_path: Path) -> None
 
 
 def test_only_verified_android_fonts_get_runtime_digest(tmp_path: Path, monkeypatch) -> None:
-    import hashlib
     from types import SimpleNamespace
 
     import UnityPy
@@ -102,3 +106,74 @@ def test_only_verified_android_fonts_get_runtime_digest(tmp_path: Path, monkeypa
     result = build_fonts(src.parent, out, target_unity_major=6000)
     assert not result.included_fonts and "19" in result.skipped_fonts[0]["reason"]
     assert not digest.exists() and not (out / "fonts" / "font_base.unity3d").exists()
+
+
+def test_unpinned_windows_font_is_never_converted() -> None:
+    from eris_compiler.builders.nunito import convert_nunito
+
+    with pytest.raises(ValueError, match="unrecognized"):
+        convert_nunito("font_base.unity3d", _make_unityfs("6000.0.62f1", 8))
+
+
+def test_shop_missing_state_respects_upstream(tmp_path: Path) -> None:
+    from eris_compiler.builders.assets import FontRegistry
+    from eris_compiler.builders.ui_and_const import build_text_settings
+    from eris_compiler.xunity_parser import ParsedCorpus
+
+    corpus = ParsedCorpus()
+    root = "_Game/UI Root/ViewsArea/View/ViewShop/Main/"
+    tab = "SlideRight/AnchorRight/TabPos/PartsShopTab04/ConnectShopTab/TabButton_8/State_"
+    for path in (root + tab + "Normal/Label", root + tab + "Active/Label", root + "WidgetOff/" + tab + "Normal/Label"):
+        corpus.ui_resizer_rules[path] = {"font_size": 13}
+    missing = root + "WidgetOff/" + tab + "Active/Label"
+    for expected in (13, 12):
+        if expected == 12:
+            corpus.ui_resizer_rules[missing] = {"font_size": 12}
+        build_text_settings(corpus, FontRegistry(), "", tmp_path)
+        assert json.loads((tmp_path / "text_settings.json").read_text())[missing]["font_size"] == expected
+
+
+def test_nunito_roundtrip_and_registration(tmp_path: Path, monkeypatch) -> None:
+    import UnityPy
+    from eris_compiler.builders.nunito import NUNITO, convert_nunito
+    from eris_compiler.builders.ui_and_const import build_text_settings
+    from eris_compiler.xunity_parser import ParsedCorpus
+
+    root = Path(os.environ.get("PRICONNE_TL_ROOT", "C:/[Gacha]/PriconneRe-TL"))
+    src = root / "src/BepInEx/Translation/en/Font"
+    if not src.is_dir() and "PRICONNE_TL_ROOT" not in os.environ:
+        pytest.skip("set PRICONNE_TL_ROOT to the audited upstream checkout")
+    local = tmp_path / "en/Font"
+    local.mkdir(parents=True)
+    for name in NUNITO:
+        (local / name).write_bytes((src / name).read_bytes())
+    out = tmp_path / "core"
+    result = build_fonts(local.parent, out)
+    assert result.included_fonts == list(NUNITO)
+    hashes = set()
+    for name, (_, _, expected) in NUNITO.items():
+        assert not (out / "fonts" / name).exists()
+        raw = (out / "fonts/glyph-v1" / name).read_bytes()
+        hashes.add(hashlib.sha256(raw).hexdigest())
+        env = UnityPy.load(raw)
+        asset, = env.assets
+        assert int(asset.target_platform) == 13
+        assert [e.path for e in asset.externals] == ["Library/unity default resources"]
+        trees = {o.type.name: o.read_typetree() for o in env.objects}
+        font, bundle = trees["Font"], trees["AssetBundle"]
+        assert hashlib.sha256(bytes(font["m_FontData"])).hexdigest() == expected
+        assert not font["m_FallbackFonts"] and not bundle["m_Dependencies"]
+        assert bundle["m_Name"] == bundle["m_AssetBundleName"] == name
+        assert len(bundle["m_PreloadTable"]) == 4
+        assert all(item["preloadSize"] == 4 for _, item in bundle["m_Container"])
+    assert set((out / "android_fonts.sha256").read_text().splitlines()) == hashes
+    corpus = ParsedCorpus()
+    corpus.ui_font_rules["Footer/**/Label"] = "font_nunitoextrabold"
+    build_text_settings(corpus, result.registry, "font_base", out)
+    settings = json.loads((out / "text_settings.json").read_text())
+    assert settings["global"]["font"] == "font_base.unity3d"
+    assert settings["Footer/**/Label"]["font"] == "font_nunitoextrabold.unity3d"
+    face, digest, _ = NUNITO[name]
+    monkeypatch.setitem(NUNITO, name, (face, digest, "0" * 64))
+    with pytest.raises(ValueError, match="TTF digest"):
+        convert_nunito(name, (local / name).read_bytes())

@@ -7,6 +7,7 @@
 #include "il2cpp/metadata_resolver.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <unordered_set>
 #include <cstdint>
@@ -25,58 +26,37 @@ namespace {
 
 using namespace il2cpp;
 
-using SetHideFlagsFn = void (*)(void* obj, int32_t flags, const void* method);
-using GetObjectNameFn = Il2CppString* (*)(void* obj, const void* method);
-using FontGetMaterialFn = void* (*)(void* font, const void* method);
-using AssetBundleLoadFromFileFn = void* (*)(Il2CppString* path, const void* method);
-using AssetBundleLoadAllAssetsFn = Il2CppArray* (*)(void* bundle, const void* method);
-using AssetBundleUnloadFn = void (*)(void* bundle, bool unloadAll, const void* method);
+const MethodInfo *setFlags = nullptr, *getName = nullptr, *getMaterial = nullptr;
+const MethodInfo *loadMethod = nullptr, *loadAssets = nullptr, *unload = nullptr;
+std::atomic<unsigned> g_generation{0};
+thread_local bool loading = false;
 
 std::mutex g_mutex;
 std::vector<uintptr_t> g_fontHandles;
 std::unordered_map<std::string, void*> g_loadedFonts;
 std::vector<std::string> g_availableNames;
+std::unordered_set<void*> g_guardedFaces;
 void* g_defaultFont = nullptr;
 std::string g_defaultFontName;
 std::atomic<bool> g_loaded{false};
 
-SetHideFlagsFn pSetHideFlags = nullptr;
-GetObjectNameFn pGetObjectName = nullptr;
-FontGetMaterialFn pFontGetMaterial = nullptr;
-const MethodInfo* loadMethod = nullptr;
-AssetBundleLoadFromFileFn pLoadFromFile = nullptr;
-AssetBundleLoadAllAssetsFn pLoadAllAssets = nullptr;
-AssetBundleUnloadFn pUnload = nullptr;
-
 void ResolveMethods() {
     const auto& layout = metadata::Layout();
-    if (!pSetHideFlags) {
-        pSetHideFlags = reinterpret_cast<SetHideFlagsFn>(
-            api::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "Object", "set_hideFlags", 1));
-    }
-    if (!pGetObjectName) {
-        pGetObjectName = reinterpret_cast<GetObjectNameFn>(
-            api::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "Object", "get_name", 0));
-    }
-    if (!pFontGetMaterial && layout.fontClass) {
-        pFontGetMaterial = reinterpret_cast<FontGetMaterialFn>(
-            api::GetMethodAddr(layout.fontClass, "get_material", 0));
-    }
-    if (layout.assetBundleClass) {
-        if (!pLoadFromFile) {
-            loadMethod = api::Resolve(layout.assetBundleClass, "LoadFromFile", true,
-                                      "UnityEngine.AssetBundle", {"System.String"});
-            pLoadFromFile = reinterpret_cast<AssetBundleLoadFromFileFn>(api::GetMethodPointer(loadMethod));
-        }
-        if (!pLoadAllAssets) {
-            pLoadAllAssets = reinterpret_cast<AssetBundleLoadAllAssetsFn>(
-                api::GetMethodAddr(layout.assetBundleClass, "LoadAllAssets", 0));
-        }
-        if (!pUnload) {
-            pUnload = reinterpret_cast<AssetBundleUnloadFn>(
-                api::GetMethodAddr(layout.assetBundleClass, "Unload", 1));
-        }
-    }
+    auto object = api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Object");
+    setFlags = api::Resolve(object, "set_hideFlags", false, "System.Void", {"UnityEngine.HideFlags"});
+    getName = api::Resolve(object, "get_name", false, "System.String", {});
+    getMaterial = api::Resolve(layout.fontClass, "get_material", false, "UnityEngine.Material", {});
+    auto bundle = layout.assetBundleClass;
+    loadMethod = api::Resolve(bundle, "LoadFromFile", true, "UnityEngine.AssetBundle", {"System.String"});
+    loadAssets = api::Resolve(bundle, "LoadAllAssets", false, "UnityEngine.Object[]", {});
+    unload = api::Resolve(bundle, "Unload", false, "System.Void", {"System.Boolean"});
+}
+
+Il2CppObject* Invoke(const MethodInfo* method, void* target, void** args = nullptr) {
+    Il2CppObject* error = nullptr;
+    auto result = api::il2cpp_runtime_invoke(method, target, args, &error);
+    if (error) log::Warn("[Font] Managed exception in %s", api::il2cpp_method_get_name(method));
+    return error ? nullptr : result;
 }
 
 bool IsFontExtension(const std::filesystem::path& p) {
@@ -93,6 +73,8 @@ bool IsFontClassOrSubclass(Il2CppClass* klass, Il2CppClass* fontClass) {
     return false;
 }
 
+}  // namespace
+
 void EnsureLoaded() {
     if (!metadata::VersionReady()) return;
     bool expected = false;
@@ -103,20 +85,22 @@ void EnsureLoaded() {
     }
 }
 
-}  // namespace
-
 void Init() {
     // Do NOT load AssetBundles during il2cpp_init; wait for main-thread UI access.
     g_loaded.store(false, std::memory_order_release);
 }
 
 void Reload() {
-    if (!metadata::VersionReady()) return;
+    if (loading || !metadata::VersionReady()) return;
+    loading = true;
+    struct LoadingScope { ~LoadingScope() { loading = false; } } scope;
+    ++g_generation;
     std::lock_guard<std::mutex> lock(g_mutex);
     for (auto handle : g_fontHandles) api::il2cpp_gchandle_free(handle);
     g_fontHandles.clear();
     g_loadedFonts.clear();
     g_availableNames.clear();
+    g_guardedFaces.clear();
     g_defaultFont = nullptr;
 
     const auto cfg = config::Snapshot();
@@ -126,7 +110,8 @@ void Reload() {
 
     ResolveMethods();
     const auto& layout = metadata::Layout();
-    if (!pLoadFromFile || !pLoadAllAssets || !layout.fontClass ||
+    if (!loadMethod || !loadAssets || !unload || !getMaterial || !layout.fontClass ||
+        !api::il2cpp_runtime_invoke || !api::il2cpp_object_unbox ||
         !api::il2cpp_gchandle_new || !api::il2cpp_gchandle_free) {
         log::Warn("[Font] AssetBundle or Font APIs unresolved; custom font loading disabled.");
         return;
@@ -145,8 +130,10 @@ void Reload() {
 
     const fs::path fontsDir = fs::path(transDir) / "fonts";
     std::error_code ec;
-    if (fs::is_directory(fontsDir, ec) && !ec) {
-        for (const auto& entry : fs::directory_iterator(fontsDir, ec)) {
+    // Only glyph-aware clients opt in to the compiler's guarded directory.
+    for (const auto& dir : {fontsDir, fontsDir / "glyph-v1"}) {
+        if (!fs::is_directory(dir, ec) || ec) continue;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
             if (ec) break;
             if (entry.is_regular_file(ec) && IsFontExtension(entry.path())) {
                 bundleFiles.push_back(entry.path());
@@ -200,13 +187,14 @@ void Reload() {
             log::Info("[Font] %s bytes=%zu sha256=%s Unity=%s runtime=%s", pathStr.c_str(),
                       bytes.size(), digest.c_str(), hdr.unity_version.c_str(), runtimeUnityVer.c_str());
         }
-        void* bundle = pLoadFromFile(sPath, loadMethod);
+        void* args[] = {sPath};
+        auto bundle = Invoke(loadMethod, nullptr, args);
         if (!metadata::IsUnityObjectAlive(bundle)) {
             log::Warn("[Font] AssetBundle.LoadFromFile returned null for '%s'.", baseName.c_str());
             continue;
         }
 
-        Il2CppArray* assets = pLoadAllAssets(bundle, nullptr);
+        auto assets = reinterpret_cast<Il2CppArray*>(Invoke(loadAssets, bundle));
         if (assets && assets->max_length > 0) {
             auto** items = reinterpret_cast<Il2CppObject**>(metadata::ArrayData(assets));
             for (uintptr_t i = 0; i < assets->max_length; ++i) {
@@ -215,8 +203,8 @@ void Reload() {
                 if (!IsFontClassOrSubclass(asset->klass, layout.fontClass)) continue;
 
                 std::string fontName;
-                if (pGetObjectName) {
-                    if (Il2CppString* sName = pGetObjectName(asset, nullptr)) {
+                if (getName) {
+                    if (auto sName = reinterpret_cast<Il2CppString*>(Invoke(getName, asset))) {
                         fontName = api::StringToUtf8(sName);
                     }
                 }
@@ -225,11 +213,16 @@ void Reload() {
                 auto handle = api::il2cpp_gchandle_new(asset, false);
                 if (!handle) continue;
                 g_fontHandles.push_back(handle);
-                if (pSetHideFlags) pSetHideFlags(asset, 61 /* HideAndDontSave */, nullptr);
+                if (setFlags) {
+                    int32_t flags = 61; // HideAndDontSave
+                    void* flagArgs[] = {&flags};
+                    Invoke(setFlags, asset, flagArgs);
+                }
 
                 g_loadedFonts[text::ToLowerAscii(fontName)] = asset;
                 g_loadedFonts[text::ToLowerAscii(baseName)] = asset;
                 g_loadedFonts[text::ToLowerAscii(path.stem().string())] = asset;
+                if (path.parent_path() == fontsDir / "glyph-v1") g_guardedFaces.insert(asset);
                 g_availableNames.push_back(fontName);
                 if (!g_defaultFont) {
                     g_defaultFont = asset;
@@ -242,9 +235,9 @@ void Reload() {
             }
         }
 
-        if (pUnload) {
-            pUnload(bundle, false, nullptr);
-        }
+        bool destroyAssets = false;
+        void* unloadArgs[] = {&destroyAssets};
+        Invoke(unload, bundle, unloadArgs);
     }
 
     if (!g_defaultFontName.empty()) {
@@ -263,12 +256,14 @@ void Reload() {
 }
 
 bool HasCustomFont() {
+    if (loading) return false;
     EnsureLoaded();
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_defaultFont != nullptr || !g_loadedFonts.empty();
 }
 
 void* GetDefaultFont() {
+    if (loading) return nullptr;
     EnsureLoaded();
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_defaultFont && metadata::IsUnityObjectAlive(g_defaultFont)) {
@@ -294,6 +289,7 @@ void* GetDefaultFont() {
 }
 
 void* GetFont(const std::string& fontNameOrFile) {
+    if (loading) return nullptr;
     EnsureLoaded();
     if (fontNameOrFile.empty()) return GetDefaultFont();
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -339,14 +335,38 @@ int Glyph(void* font, char16_t code) {
 }
 
 
+bool CoversLabel(void* font, std::string_view value) {
+    if (!metadata::IsUnityObjectAlive(font)) return false;
+    // Cache successful ASCII probes for the currently selected, rooted face.
+    // Missing or failed probes are retried when the label is recycled.
+    struct Cache {
+        void* font = nullptr;
+        unsigned generation = 0;
+        std::array<bool, 128> covered{};
+    };
+    thread_local Cache cache;
+    const auto generation = g_generation.load();
+    if (cache.font != font || cache.generation != generation) cache = {font, generation, {}};
+    bool guarded;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        guarded = g_guardedFaces.count(font) != 0;
+    }
+    return CoversRenderedText(value, [&](char16_t c) {
+        if (c < cache.covered.size() && cache.covered[c]) return 1;
+        const auto result = Glyph(font, c);
+        if (result == 1 && c < cache.covered.size()) cache.covered[c] = true;
+        return result;
+    }, guarded);
+}
+
 bool CurrentFontSupportsJapanese() {
     return Glyph(GetDefaultFont(), u'あ') == 1;
 }
 
 void* GetFontMaterial(void* font) {
     if (!font || !metadata::IsUnityObjectAlive(font)) return nullptr;
-    ResolveMethods();
-    return pFontGetMaterial ? pFontGetMaterial(font, nullptr) : nullptr;
+    return getMaterial ? Invoke(getMaterial, font) : nullptr;
 }
 
 }  // namespace eris::unity::fonts

@@ -911,9 +911,9 @@ bool TranslationStore::WasTranslatedOutput(std::string_view candidate) const {
     return provenanceSet_.find(hash) != provenanceSet_.end();
 }
 
-bool TranslationStore::GetTextSetting(std::string_view hierarchyPath, TextSetting& outSetting) const {
+bool TranslationStore::GetTextSetting(std::string_view hierarchyPath, TextSetting& outSetting, std::string* matchedKey) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    return textSettings_.GetSetting(hierarchyPath, outSetting);
+    return textSettings_.GetSetting(hierarchyPath, outSetting, matchedKey);
 }
 
 std::string TranslationStore::GetGlobalFontName() const {
