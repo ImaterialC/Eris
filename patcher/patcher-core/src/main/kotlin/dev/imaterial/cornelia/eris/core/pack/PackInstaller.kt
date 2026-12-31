@@ -152,16 +152,25 @@ object PackInstaller {
         }
         // Verify both archives before changing any installed files.
         val coreZip = core?.let { prepare(it, "core") }
-        if (coreZip != null && (manifest.capabilities?.texturesIndex == true || manifest.capabilities?.scopedTextures == true || manifest.counts.texturesIndex > 0)) {
-            ZipFile(coreZip).use { zip ->
+        if (coreZip != null) ZipFile(coreZip).use { zip ->
+            val caps = manifest.capabilities
+            val path = "stories/timelines.pack"
+            val entry = zip.getEntry(path)
+            require((entry != null) == (caps?.storyTimelinesPack == true) &&
+                (entry != null) == (caps?.storyTimelinesSha != null)) { "Story pack capability mismatch" }
+            val hashes by lazy {
                 val checksums = requireNotNull(zip.getEntry(tiers.core.checksumsFile))
-                val hashes = zip.getInputStream(checksums).bufferedReader().use {
-                    ChecksumPruner.parseChecksums(it.readText())
-                }
+                zip.getInputStream(checksums).bufferedReader().use { ChecksumPruner.parseChecksums(it.readText()) }
+            }
+            if (entry != null) {
+                require(entry.size in 24L..(256L shl 20)) { "Invalid story pack size" }
+                require(hashes.getValue(path) == caps?.storyTimelinesSha) { "Story pack checksum mismatch" }
+            }
+            if (caps?.texturesIndex == true || caps?.scopedTextures == true || manifest.counts.texturesIndex > 0) {
                 for (file in setOf(TextureSync.INDEX, TextureSync.index(manifest))) {
-                    val entry = requireNotNull(zip.getEntry(file)) { "Missing $file" }
-                    require(entry.size in 1L..(32L shl 20)) { "Invalid texture index size" }
-                    val raw = zip.getInputStream(entry).use(TextureSync::readIndex)
+                    val indexEntry = requireNotNull(zip.getEntry(file)) { "Missing $file" }
+                    require(indexEntry.size in 1L..(32L shl 20)) { "Invalid texture index size" }
+                    val raw = zip.getInputStream(indexEntry).use(TextureSync::readIndex)
                     TextureSync.verifiedPlan(manifest, raw, hashes.getValue(file), all = true, file = file)
                 }
             }

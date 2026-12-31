@@ -239,6 +239,7 @@ def build_pack(
             opts.effective_story_fallback_mode,
             core_dir,
             story_sources=story_sources,
+            format=opts.story_timelines_format,
         )
         ui_res = build_ui_and_const(
             effective_dumps,
@@ -320,6 +321,11 @@ def build_pack(
             "android_story_bundles": android_story_bundles,
             "full_stories": bool(opts.passthrough_story_bundles and android_story_bundles > 0),
         }
+        if opts.story_timelines_format == "pack":
+            capabilities.update(
+                story_timelines_pack=True,
+                story_timelines_sha256=_sha256_file(core_dir / "stories" / "timelines.pack"),
+            )
         if indexed:
             capabilities.update(texture_discovery_complete=scope_report["discovery"]["complete"],
                                 scoped_textures=True, scoped_texture_sha256=scope_report["sha256"],

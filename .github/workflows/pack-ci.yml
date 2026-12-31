@@ -81,12 +81,16 @@ jobs:
           python3 -m eris_compiler.contract_fixture \
             --out /tmp/eris-contract-pack \
             --schema docs/specs/eris-pack.schema.json
+          python3 -m eris_compiler.contract_fixture \
+            --out /tmp/eris-contract-indexed --story-timelines-format=pack \
+            --schema docs/specs/eris-pack.schema.json
 
       - name: Build & run eris_core C++ contract test against compiler output
         run: |
           cmake -S runtime -B build-contract -DCMAKE_BUILD_TYPE=Debug -DERIS_BUILD_TESTS=ON
           cmake --build build-contract --target test_translation_store --parallel
           ERIS_CONTRACT_FIXTURE_DIR=/tmp/eris-contract-pack/unpacked ./build-contract/test_translation_store
+          ERIS_CONTRACT_FIXTURE_DIR=/tmp/eris-contract-indexed/unpacked ./build-contract/test_translation_store
 
   check-pack-inputs:
     name: Resolve Pack Inputs & Smart-Skip Check
@@ -282,6 +286,7 @@ jobs:
             --retl-dir /tmp/PriconneRe-TL \
             --fetch-master-db \
             --fetch-const-text --truth-version "$TRUTH_VERSION" \
+            --story-timelines-format=loose \
             --compiler-sha "$COMPILER_SHA" \
             --cache-dir /tmp/eris-cache \
             --out dist/pack \

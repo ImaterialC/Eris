@@ -5,6 +5,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -158,6 +159,57 @@ int main() {
     assert(store.HasBundleOverride("a/lipsync_love_100101.unity3d", out));
     assert(store.HasBundleOverride("m/cutin_100101.usm", out));
     assert(store.IsCustomBundlePath(out));
+
+    // Build an independent little-endian fixture with a nonzero second payload offset.
+    {
+        const auto stories = transDir / "stories";
+        const auto pack = stories / "timelines.pack";
+        WriteFile(stories / "index.json", R"({"100101001":"Main/storytimeline_100101001.json"})");
+        const std::string first = R"({"story_id":7,"text_block_list":[{"trans_name":"","trans_text":"First"}]})";
+        const std::string second = R"({"story_id":100101001,"text_block_list":[{"trans_name":"Pecorine","trans_text":"Packed","choice_data_list":["Go"]}]})";
+        std::string bytes = "ERISST01";
+        const auto append = [&](uint64_t value, int width = 4) {
+            for (int i = 0; i < width; ++i) bytes.push_back(static_cast<char>((value >> (8 * i)) & 255));
+        };
+        append(1); append(2); append(0); append(0);
+        append(7); append(first.size()); append(56, 8);
+        append(100101001); append(second.size()); append(56 + first.size(), 8);
+        bytes += first + second;
+        WriteFile(pack, bytes);
+        TranslationStore packed;
+        packed.LoadAll(tmpDir.string());
+        assert(packed.IndexedStoryCount() == 2 && packed.HasStoryTimeline(7));
+        assert(!packed.HasStoryTimeline(8) && !packed.LoadStoryTimeline(8));
+        assert(!packed.GetActiveStoryBlock(100101001, 0, trText, trName));
+        assert(packed.LoadStoryTimeline(100101001));
+        assert(packed.GetActiveStoryBlock(100101001, 0, trText, trName) && trText == "Packed");
+        assert(packed.TranslateActiveStoryChoice(100101001, 0, 0, out) && out == "Go");
+        assert(packed.LoadStoryTimeline(7));
+        assert(packed.GetActiveStoryBlock(7, 0, trText, trName) && trText == "First");
+        packed.ClearActiveStory();
+        assert(!packed.GetActiveStoryBlock(7, 0, trText, trName));
+
+        const auto expectLoose = [&](const std::string& broken, bool validDirectory) {
+            WriteFile(pack, broken);
+            packed.LoadAll(tmpDir.string());
+            assert(packed.HasStoryTimeline(7) == validDirectory);
+            assert(packed.LoadStoryTimeline(100101001));
+            assert(packed.GetActiveStoryBlock(100101001, 0, trText, trName) && trText == "That's crazy!");
+        };
+        auto badId = bytes;
+        badId[bytes.find("100101001", 56)] = '2';
+        expectLoose(badId, true);
+        WriteFile(stories / "index.json", "{}");
+        expectLoose(badId, true);
+        WriteFile(stories / "index.json", R"({"100101001":"Main/storytimeline_100101001.json"})");
+        expectLoose(bytes.substr(0, bytes.size() - 1), false);
+        for (size_t pos : {0, 8, 12, 16, 20, 24, 31, 32, 55}) {
+            auto broken = bytes;
+            broken[pos] = static_cast<char>(0xff);
+            if (pos == 24) broken.replace(24, 4, bytes.substr(40, 4));  // duplicate ID
+            expectLoose(broken, false);
+        }
+    }
 
     // 8. Optional cross-layer Python <-> C++ contract verification (invoked by Pack CI)
     if (const char* fixtureDir = std::getenv("ERIS_CONTRACT_FIXTURE_DIR"); fixtureDir && fixtureDir[0] != '\0') {

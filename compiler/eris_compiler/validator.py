@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import re
 from eris_compiler.builders.dynamic import compile_rule
+from eris_compiler.builders.stories import (
+    MAX_STORIES, MAX_STORY_PACK_BYTES, MAX_TIMELINE_BYTES, STORY_ENTRY, STORY_HEADER,
+)
 from eris_compiler.builders.textures import raw_prefix
 import json
 import zipfile
@@ -82,6 +85,9 @@ def _validate_zip_paths_and_checksums(
     for rel, expected_sha in checksums.items():
         if rel not in name_set:
             errors.append(f"[{tier_name}] Checksum entry missing from archive: '{rel}'")
+            continue
+        if rel == "stories/timelines.pack" and zf.getinfo(rel).file_size > MAX_STORY_PACK_BYTES:
+            errors.append(f"[{tier_name}] Oversized timelines.pack")
             continue
         actual_sha = _sha256_bytes(zf.read(rel))
         if actual_sha != expected_sha:
@@ -194,6 +200,52 @@ def _validate_extensions(zf: zipfile.ZipFile, manifest: dict, errors: list[str])
             errors.append(f"[core] Invalid {file}: {exc}")
 
 
+def _validate_timeline(tl: Any, sid: int, label: str, errors: list[str]) -> None:
+    if not isinstance(tl, dict) or type(tl.get("story_id")) is not int or tl["story_id"] != sid:
+        errors.append(f"[core] Invalid story_id in '{label}'")
+        return
+    blocks = tl.get("text_block_list")
+    if not isinstance(blocks, list):
+        errors.append(f"[core] Missing text_block_list in '{label}'")
+        return
+    _check_backrefs_in_obj(tl.get("title", ""), f"{label}.title", errors)
+    for idx, blk in enumerate(blocks):
+        loc = f"{label}[{idx}]"
+        if not isinstance(blk, dict) or "orig_name" in blk or "orig_text" in blk:
+            errors.append(f"[core] Invalid or legacy block in {loc}")
+            continue
+        if not all(isinstance(blk.get(k), str) for k in ("trans_name", "trans_text")):
+            errors.append(f"[core] Missing or invalid trans_name/trans_text in {loc}")
+        if any(k in blk and not isinstance(blk[k], str) for k in ("name", "text")):
+            errors.append(f"[core] Invalid name/text in {loc}")
+        choices = blk.get("choice_data_list", [])
+        if not isinstance(choices, list) or not all(isinstance(c, str) for c in choices):
+            errors.append(f"[core] Invalid choice_data_list in {loc}")
+        for key in ("trans_name", "trans_text", "choice_data_list"):
+            _check_backrefs_in_obj(blk.get(key), f"{loc}.{key}", errors)
+
+
+def _validate_story_pack(raw: bytes, expected_count: int, errors: list[str]) -> None:
+    if not STORY_HEADER.size <= len(raw) <= MAX_STORY_PACK_BYTES:
+        raise ValueError("invalid file size")
+    magic, version, count, flags, reserved = STORY_HEADER.unpack_from(raw)
+    if (magic, version, flags, reserved) != (b"ERISST01", 1, 0, 0):
+        raise ValueError("invalid header")
+    start = STORY_HEADER.size + count * STORY_ENTRY.size
+    if type(expected_count) is not int or count != expected_count or count > MAX_STORIES or start > len(raw):
+        raise ValueError("invalid count or truncated directory")
+    previous = 0
+    for i in range(count):
+        sid, length, offset = STORY_ENTRY.unpack_from(raw, STORY_HEADER.size + i * STORY_ENTRY.size)
+        if sid <= previous or not 0 < length <= MAX_TIMELINE_BYTES or offset != start or offset + length > len(raw):
+            raise ValueError(f"invalid directory entry {i}")
+        previous, start = sid, offset + length
+        tl = json.loads(raw[offset:start].decode("utf-8"))
+        _validate_timeline(tl, sid, f"timelines.pack/{sid}", errors)
+    if start != len(raw):
+        raise ValueError("unexpected trailing payload")
+
+
 def _validate_core_contents(
     zf: zipfile.ZipFile,
     manifest: dict[str, Any],
@@ -253,19 +305,40 @@ def _validate_core_contents(
                 errors.append(f"[core] Font bundle '{name}' failed UnityPy load: {exc}")
 
     # 3. Stories index & timeline trans_name/trans_text contract.
-    if "stories/index.json" not in names:
+    packed = "stories/timelines.pack"
+    caps = manifest.get("capabilities", {})
+    if caps.get("story_timelines_pack") is True:
+        try:
+            if zf.namelist().count(packed) != 1 or zf.getinfo(packed).file_size > MAX_STORY_PACK_BYTES:
+                raise ValueError("missing, duplicated or oversized pack")
+            if "stories/index.json" in names and json.loads(zf.read("stories/index.json")) != {}:
+                raise ValueError("loose index must be empty in pack mode")
+            if any(n.startswith("stories/") and n.endswith(".json") and n != "stories/index.json" for n in names):
+                raise ValueError("unexpected loose story in pack mode")
+            raw = zf.read(packed)
+            if _sha256_bytes(raw) != caps.get("story_timelines_sha256"):
+                raise ValueError("story_timelines_sha256 mismatch")
+            _validate_story_pack(raw, manifest["counts"]["stories"], errors)
+        except (ValueError, KeyError, RecursionError) as exc:
+            errors.append(f"[core] Invalid timelines.pack: {exc}")
+    elif packed in names or "story_timelines_sha256" in caps:
+        errors.append("[core] Missing story_timelines_pack capability")
+    elif "stories/index.json" not in names:
         errors.append("[core] Missing stories/index.json")
     else:
         try:
             index_obj = json.loads(zf.read("stories/index.json").decode("utf-8"))
+            if index_obj is None:
+                raise ValueError("expected an object")
         except Exception as exc:
             errors.append(f"[core] Invalid stories/index.json: {exc}")
             index_obj = None
 
         if isinstance(index_obj, dict):
-            backref_errs: list[str] = []
+            if len(index_obj) != manifest.get("counts", {}).get("stories"):
+                errors.append("[core] stories/index.json count mismatch")
             for sid_str, rel in index_obj.items():
-                if not sid_str.isdigit() or int(sid_str) <= 0:
+                if not re.fullmatch(r"[0-9]{1,10}", sid_str) or not 0 < int(sid_str) <= 2147483647:
                     errors.append(f"[core] Invalid story_id key in stories/index.json: '{sid_str}'")
                     continue
                 if not isinstance(rel, str) or rel.startswith("/") or ".." in Path(rel).parts:
@@ -280,21 +353,9 @@ def _validate_core_contents(
                 except Exception as exc:
                     errors.append(f"[core] Invalid story timeline JSON '{full_entry}': {exc}")
                     continue
-                blocks = tl.get("text_block_list") if isinstance(tl, dict) else None
-                if not isinstance(blocks, list):
-                    errors.append(f"[core] Missing text_block_list in '{full_entry}'")
-                    continue
-                for idx, blk in enumerate(blocks):
-                    if not isinstance(blk, dict):
-                        continue
-                    if "orig_name" in blk or "orig_text" in blk:
-                        errors.append(f"[core] Legacy orig_name/orig_text field in '{full_entry}' block {idx}")
-                    if "trans_name" not in blk or "trans_text" not in blk:
-                        errors.append(f"[core] Missing trans_name/trans_text in '{full_entry}' block {idx}")
-                    _check_backrefs_in_obj(blk.get("trans_name", ""), f"{full_entry}[{idx}].trans_name", backref_errs)
-                    _check_backrefs_in_obj(blk.get("trans_text", ""), f"{full_entry}[{idx}].trans_text", backref_errs)
-                    _check_backrefs_in_obj(blk.get("choice_data_list", []), f"{full_entry}[{idx}].choices", backref_errs)
-            errors.extend(backref_errs)
+                _validate_timeline(tl, int(sid_str), full_entry, errors)
+        elif index_obj is not None:
+            errors.append("[core] Invalid stories/index.json object")
 
     # 4. text_settings.json zero empty overflow & valid font references.
     if "text_settings.json" in names:
