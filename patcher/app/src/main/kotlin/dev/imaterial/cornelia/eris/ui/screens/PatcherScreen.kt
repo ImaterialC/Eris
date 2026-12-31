@@ -34,10 +34,10 @@ internal fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Bo
         }
     }
     val overrides = listOf("libil2cpp.so", "libnative.so")
-    CollapsibleGradientCard("ARM64 libraries") {
+    CollapsibleGradientCard("ARM64 libraries", reveal = links.reveal(Section.LIBRARIES)) {
         Text(if (vm.senbei) "Senbei unpacks on device. Pick files below to override it."
             else "Supply both pre-unpacked game libraries.")
-        Text(if (vm.runtime) "Bundled runtime available" else "Choose a custom liberis.so")
+        Text(if (vm.runtime) "Bundled runtime available" else "Eris will download the runtime unless you choose a custom liberis.so.")
         (overrides + "liberis.so").forEach { name ->
             OutlinedButton(onClick = {
                 vm.libraryPicker = name
@@ -54,9 +54,8 @@ internal fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Bo
     if (signature != null && conflict) {
         FilledTonalCard("Different signing key", MaterialTheme.colorScheme.errorContainer) {
             Text(signature.guidance)
-            if (signature == SignaturePreflightCheck.StockCygamesJp) OutlinedButton(enabled = enabled, onClick = {
-                vm.attempt { context.startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$GAME"))) }
-            }) { Text("Open uninstall prompt") }
+            if (signature != SignaturePreflightCheck.TrackBMatch)
+                OutlinedButton(enabled = enabled, onClick = { vm.conflict = true }) { Text("Review recovery options") }
         }
     }
     CollapsibleGradientCard("Patch options") {
@@ -75,7 +74,7 @@ internal fun PatcherScreen(vm: ErisAppViewModel, job: PatchJobState, enabled: Bo
         if (!permission) TextButton(onClick = settings) { Text("Set up ${vm.delivery.label} in Advanced") }
         val ready = enabled && job.stage == Stage.Ready && permission &&
             (!installing || (!conflict && vm.signature != null)) &&
-            (vm.runtime || "liberis.so" in vm.libraries) && (vm.senbei || overrides.all { it in vm.libraries })
+            (vm.senbei || overrides.all { it in vm.libraries })
         GradientPillButton("Patch · ${vm.delivery.label}", Modifier.fillMaxWidth(), ready) {
             if (vm.delivery == Delivery.SAVE) save.launch(PatchingService.exportName(job.single)) else vm.patch()
         }

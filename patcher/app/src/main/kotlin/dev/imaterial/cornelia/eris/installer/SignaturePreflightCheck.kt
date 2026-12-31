@@ -19,9 +19,9 @@ enum class SignaturePreflightCheck {
 
     val guidance get() = when (this) {
         StockCygamesJp -> "Open stock Priconne JP, link your Cygames ID and verify account recovery before uninstalling manually. Uninstalling deletes local game data."
-        IncompatibleOther -> "Unknown signing key. Restore the matching .p12 in Advanced or use the original distributor. Keep your installed game."
+        IncompatibleOther -> "Priconne JP needs its original signing key. Check your recovery options before removing the game."
         TrackBMatch -> "Use Install / Update All to keep the pre-patched game signing key."
-        TrackAMatch -> "Updates keep your personal signing key. Back up your .p12 in Advanced."
+        TrackAMatch -> "Eris can update Priconne JP with your personal signing key."
         NotInstalled -> "Eris patches Priconne JP locally and creates a personal signing key if needed."
     }
 
@@ -38,8 +38,12 @@ enum class SignaturePreflightCheck {
             KeystoreManager(context).existingMaterial()?.primaryCertSha256
         }.getOrNull().orEmpty())
 
+        fun inspect(context: Context, activeSha: String) =
+            classify(installedSha(context), activeSha, BuildConfig.TRACK_B_SIGNER_SHA256)
+
+        // Null means absent. An unreadable or multi-signer identity must never look like a fresh install.
         @Suppress("DEPRECATION")
-        fun inspect(context: Context, activeSha: String): SignaturePreflightCheck {
+        internal fun installedSha(context: Context): String? {
             val pm = context.packageManager
             val signatures = try {
                 if (Build.VERSION.SDK_INT >= 28) {
@@ -47,12 +51,11 @@ enum class SignaturePreflightCheck {
                         .signingInfo?.apkContentsSigners
                 } else pm.getPackageInfo(GAME, PackageManager.GET_SIGNATURES).signatures
             } catch (_: PackageManager.NameNotFoundException) {
-                return NotInstalled
+                return null
             }
-            val cert = signatures?.singleOrNull() ?: return IncompatibleOther
-            val sha = MessageDigest.getInstance("SHA-256").digest(cert.toByteArray())
+            val cert = signatures?.singleOrNull() ?: return ""
+            return MessageDigest.getInstance("SHA-256").digest(cert.toByteArray())
                 .joinToString("") { "%02x".format(it) }
-            return classify(sha, activeSha, BuildConfig.TRACK_B_SIGNER_SHA256)
         }
     }
 }

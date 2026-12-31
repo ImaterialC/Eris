@@ -16,7 +16,8 @@ class GameSetupTest {
     private val installed = PackCapabilities(state, pack.counts, 2, "1")
 
     @Test fun indexedCoreNeedsItsFileAndMatchingStoriesWithoutLegacyFlag() {
-        for (indexed in listOf(pack.copy(capabilities = full.copy(texturesIndex = true)),
+        for (indexed in listOf(pack.copy(capabilities = full.copy(scopedTextures = true)),
+            pack.copy(capabilities = full.copy(texturesIndex = true)),
             pack.copy(counts = PackCounts(texturesIndex = 3725)))) {
             val result = installed.copy(counts = indexed.counts)
             assertTrue(indexed.completeEnglish())

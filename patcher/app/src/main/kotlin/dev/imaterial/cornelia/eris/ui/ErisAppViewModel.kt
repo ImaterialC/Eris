@@ -7,7 +7,8 @@ import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.imaterial.cornelia.eris.BuildConfig
-import dev.imaterial.cornelia.eris.core.apk.Elf16KbValidator
+import dev.imaterial.cornelia.eris.service.RuntimeTarget
+import dev.imaterial.cornelia.eris.service.officialRelease
 import dev.imaterial.cornelia.eris.core.pack.*
 import dev.imaterial.cornelia.eris.core.release.ErisReleaseClient
 import dev.imaterial.cornelia.eris.core.release.UpdateChannel
@@ -28,7 +29,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import rikka.shizuku.Shizuku
-import java.io.File
 
 class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     private val prefs = AppPreferences(app)
@@ -83,6 +83,10 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     fun toggleAutoCheck(value: Boolean) { autoCheck = value; prefs.autoCheckPackUpdates = value }
     fun chooseUpdateChannel(value: UpdateChannel) {
         if (updateChannel == value) return
+        updateCheckJob?.cancel()
+        showSuccess = false
+        checkedRelease = null
+        dismissResume()
         updateChannel = value
         prefs.updateChannel = value
         updates = null
@@ -109,7 +113,56 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     var preview by mutableStateOf<PackManifest?>(null)
     private var pack by mutableStateOf<PackCapabilities?>(null)
     val installed get() = pack?.state
-    var canInstall by mutableStateOf(false)
+    private fun installAllowed() = Build.VERSION.SDK_INT < 26 || app.packageManager.canRequestPackageInstalls()
+    var canInstall by mutableStateOf(installAllowed())
+    var filePermission by mutableStateOf(storage.hasFilePermission())
+    var wizard by mutableStateOf(!prefs.permissionWizardSkipped && !(canInstall && filePermission))
+    var resolving by mutableStateOf(true)
+    var conflict by mutableStateOf(false)
+    var resume by mutableStateOf(prefs.pendingUpdate())
+    var showSuccess by mutableStateOf(false)
+    var setupError by mutableStateOf<String?>(null)
+    private var backedUp: Pair<StorageMode, String>? = null
+    private var checkedRelease by mutableStateOf<ErisReleaseClient.RemoteReleaseDescriptor?>(null)
+
+    fun dismissResume() {
+        resume = null
+        prefs.clearUpdate()
+    }
+
+    fun closeWizard(skip: Boolean) {
+        prefs.permissionWizardSkipped = skip
+        wizard = false
+    }
+
+    fun needsPermissions(): Boolean {
+        canInstall = installAllowed()
+        filePermission = storage.hasFilePermission()
+        return !(canInstall && filePermission)
+    }
+
+    private suspend fun resolveKey() {
+        val restored = withContext(Dispatchers.IO) { runCatching { keys.resolve(storage) }.getOrDefault(false) }
+        if (restored) message = "Signing key automatically restored from the Priconne JP folder."
+        signer = withContext(Dispatchers.IO) {
+            runCatching { keys.existingMaterial()?.primaryCertSha256 }.getOrNull().orEmpty()
+        }
+        fallback = keys.usesFallback
+        val previous = signature
+        signature = SignaturePreflightCheck.inspect(app, signer)
+        if (signature == SignaturePreflightCheck.IncompatibleOther) {
+            if (signature != previous) conflict = true
+        } else if (signature != SignaturePreflightCheck.StockCygamesJp || signature != previous) {
+            conflict = false
+        }
+        val identity = mode to signer
+        if (signature == SignaturePreflightCheck.TrackAMatch && backedUp != identity && game?.mode == mode) {
+            val saved = withContext(Dispatchers.IO) { runCatching { keys.backup(storage) }.getOrDefault(false) }
+            if (saved) backedUp = identity
+            else message = "Automatic backup unavailable. Export your signing key in Advanced."
+        }
+    }
+
     var hasStorage by mutableStateOf(false)
     var shizuku by mutableStateOf(ShizukuInstaller.status())
     var signer by mutableStateOf("")
@@ -135,9 +188,9 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
             signature = signature,
             bundledRuntimeSha = bundledRuntimeSha,
             bundledRuntimeVersion = BuildConfig.ERIS_RUNTIME_VERSION,
-            appStatus = updates?.app ?: AppUpdateStatus.Unknown,
-            release = (updates?.app as? AppUpdateStatus.UpdateAvailable)?.release
-                ?: (updates?.runtime as? RuntimeUpdateStatus.DownloadAndRepatch)?.release,
+            appStatus = UpdateEvaluator.evaluateApp(updateChannel, checkedRelease, null,
+                BuildConfig.VERSION_CODE, BuildConfig.GIT_SHA, BuildConfig.INCLUDE_SENBEI),
+            release = checkedRelease,
         )
     }
     internal val updateBadge by derivedStateOf {
@@ -193,12 +246,14 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun refresh() {
-        if (PatchingService.state.value.let { it.guided && it.busy }) return
+        showSuccess = false
+        if (needsPermissions() && !prefs.permissionWizardSkipped) wizard = true
+        if (PatchingService.state.value.busy || busy) return
+        resolving = true
         textures = prefs.textures
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             game = withContext(Dispatchers.IO) { InstalledGame.inspect(app.packageManager, game) }
-            canInstall = Build.VERSION.SDK_INT < 26 || app.packageManager.canRequestPackageInstalls()
             shizuku = ShizukuInstaller.status()
             senbei = withContext(Dispatchers.IO) { SenbeiJniUnpacker.isAvailable }
             if (bundledRuntimeSha == null) {
@@ -208,17 +263,14 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                 runCatching { app.assets.open(PatchingService.RUNTIME).close() }.isSuccess
             }
             try {
-                signer = withContext(Dispatchers.IO) {
-                    runCatching { keys.existingMaterial()?.primaryCertSha256 }.getOrNull().orEmpty()
-                }
-                fallback = keys.usesFallback
-                signature = SignaturePreflightCheck.inspect(app, signer)
+                resolveKey()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 signature = null
                 message = e.message ?: "Could not check signing key"
             }
+            resolving = false
             try {
                 hasStorage = withContext(Dispatchers.IO) { storage.hasAccess() }
                 configLock.withLock { loadConfig() }
@@ -244,6 +296,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun checkAllUpdates(automatic: Boolean = false) {
         if (checkingUpdates) return
+        if (!automatic) showSuccess = false
         updateCheckJob?.cancel()
         checkingUpdates = true
         val targetChannel = updateChannel
@@ -260,7 +313,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                 val (releaseResult, packResult) = withContext(Dispatchers.IO) {
                     coroutineScope {
                         val relDeferred = async {
-                            runCatching { ErisReleaseClient().fetchLatest(targetChannel) }
+                            runCatching { officialRelease(targetChannel) }
                         }
                         val packDeferred = async {
                             if (repo.isBlank()) null
@@ -270,6 +323,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                 }
 
+                releaseResult.getOrNull()?.let { checkedRelease = it }
                 val appStatus = UpdateEvaluator.evaluateApp(
                     channel = targetChannel,
                     release = releaseResult.getOrNull(),
@@ -277,7 +331,6 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                     localVersionCode = BuildConfig.VERSION_CODE,
                     localGitSha = BuildConfig.GIT_SHA,
                     includeSenbei = BuildConfig.INCLUDE_SENBEI,
-                    bundledRuntimeSha = currentBundledSha,
                 )
                 val runtimeStatus = UpdateEvaluator.evaluateRuntime(
                     game = currentGame,
@@ -289,11 +342,12 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
                 )
                 val packStatus = UpdateEvaluator.evaluatePack(
                     selectedRepo = repo,
-                    installed = pack,
+                    installed = withContext(Dispatchers.IO) { storage.installed() },
                     remoteManifest = packResult?.getOrNull(),
                     error = packResult?.exceptionOrNull(),
                     texturesWanted = textures,
-                    activeRuntimeVersion = BuildConfig.ERIS_RUNTIME_VERSION,
+                    activeRuntimeVersion = (runtimeStatus as? RuntimeUpdateStatus.UpToDate)?.version
+                        ?: BuildConfig.ERIS_RUNTIME_VERSION,
                 )
 
                 updates = UnifiedUpdateSummary(
@@ -328,42 +382,33 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     internal fun repatchInstalledGame(
         remoteRuntimeRelease: ErisReleaseClient.RemoteReleaseDescriptor? = null,
         dest: Uri? = null,
+        oneTap: Boolean = false,
     ) {
-        val installedGame = game
-        val gameMode = installedGame?.mode
-        if (installedGame == null || gameMode == null) {
-            message = "Patch Priconne JP from the Patcher tab first."
+        val gameMode = game?.mode ?: return
+        if (oneTap && needsPermissions()) {
+            wizard = true
             return
         }
-        val preserveInternal = gameMode == StorageMode.INTERNAL_PROVIDER
-        if (remoteRuntimeRelease == null) {
-            attempt {
-                PatchingService.repatchInstalled(app, delivery, preserveInternal, null, dest)
-            }
-            return
-        }
-        work("Downloading liberis.so", refreshAfter = false) {
-            val runtimeAsset = remoteRuntimeRelease.manifest.runtime.arm64V8a
-            val runtimeFile = withContext(Dispatchers.IO) {
-                val target = File(File(app.cacheDir, "updates"), runtimeAsset.asset)
-                val title = "Updating Priconne runtime"
-                val download = PackProgress(title, 1, 2, "Downloading liberis.so",
-                    detailTotal = runtimeAsset.sizeBytes, detailUnit = PackProgressUnit.BYTES)
-                progressEvents.value = download
-                ErisReleaseClient().downloadVerifiedAsset(
-                    release = remoteRuntimeRelease,
-                    assetName = runtimeAsset.asset,
-                    expectedSizeBytes = runtimeAsset.sizeBytes,
-                    expectedSha256 = runtimeAsset.sha256,
-                    destFile = target,
-                ) { done, total ->
-                    progressEvents.value = download.copy(detailCurrent = done, detailTotal = total)
+        work("Preparing Priconne JP update", refreshAfter = false) {
+            setupError = null
+            try {
+                val release = remoteRuntimeRelease ?: if (bundledRuntimeSha == null) {
+                    withContext(Dispatchers.IO) { officialRelease(updateChannel) }
+                } else null
+                if (release != null) checkedRelease = release
+                val file = withContext(Dispatchers.IO) {
+                    val target = RuntimeTarget.forApp(app, release)
+                    if (target.download == null) null else target.prepare(app, app.cacheDir) { done, total ->
+                        progressEvents.value = PackProgress("Updating Priconne JP", 1, 2, "Downloading liberis.so",
+                            detailCurrent = done, detailTotal = total, detailUnit = PackProgressUnit.BYTES)
+                    }
                 }
-                progressEvents.value = PackProgress(title, 2, 2, "Verifying 16 KB ELF alignment")
-                Elf16KbValidator.requireAarch6416Kb(target, "liberis.so")
-                target
+                PatchingService.repatchInstalled(app, if (oneTap) Delivery.SESSION else delivery,
+                    gameMode == StorageMode.INTERNAL_PROVIDER, file, dest)
+            } catch (e: Exception) {
+                setupError = "Priconne JP runtime pending. ${e.message}"
+                throw e
             }
-            PatchingService.repatchInstalled(app, delivery, preserveInternal, runtimeFile, dest)
         }
     }
 
@@ -500,6 +545,7 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun work(label: String, refreshAfter: Boolean = true, block: suspend () -> Unit) {
         if (busy || PatchingService.state.value.busy) return
+        showSuccess = false
         busy = true
         progress = label
         viewModelScope.launch {
@@ -547,12 +593,63 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (uris.isNotEmpty()) attempt { PatchingService.inspect(app, uris) }
     }
 
-    fun setup(prepatched: Boolean, original: Uri?, englishOnly: Boolean) = attempt {
-        check(!busy && !PatchingService.state.value.busy) { "Wait for the current task" }
-        refreshJob?.cancel()
-        updateCheckJob?.cancel()
-        updates = null
-        PatchingService.setup(app, prepatched, original, englishOnly)
+    fun setup(prepatched: Boolean, original: Uri?, englishOnly: Boolean) {
+        val automatic = original == null && !englishOnly
+        if (automatic && needsPermissions()) {
+            wizard = true
+            return
+        }
+        work("Checking permissions and signing key", refreshAfter = false) {
+            refreshJob?.cancel()
+            resolving = false
+            updateCheckJob?.cancel()
+            updates = null
+            setupError = null
+            dismissResume()
+            if (automatic) {
+                resolveKey()
+                val route = signature
+                if (route?.localInstallAllowed != true && route != SignaturePreflightCheck.TrackBMatch) {
+                    conflict = true
+                    return@work
+                }
+                if (!withContext(Dispatchers.IO) { storage.hasAccess() }) {
+                    setupError = "Grant access to the Priconne JP folder. Eris, game and English updates pending."
+                    return@work
+                }
+                progress = "Checking Eris for updates"
+                try {
+                    val release = withContext(Dispatchers.IO) { officialRelease(updateChannel) }
+                    checkedRelease = release
+                    val status = UpdateEvaluator.evaluateApp(updateChannel, release, null,
+                        BuildConfig.VERSION_CODE, BuildConfig.GIT_SHA, BuildConfig.INCLUDE_SENBEI)
+                    if (status is AppUpdateStatus.UpdateAvailable) {
+                        val result = withContext(Dispatchers.IO) {
+                            AppSelfUpdater.downloadAndInstall(app, release, beforeCommit = { session ->
+                                prefs.markUpdate(session, release.manifest.app.versionCode, release.manifest.commitSha,
+                                    release.manifest.channel, prepatched)
+                            }) { progressEvents.value = it }
+                        }
+                        when (result) {
+                            AppSelfUpdater.Result.Installed ->
+                                message = "Reopen Eris to continue updating Priconne JP and English."
+                            is AppSelfUpdater.Result.SignatureMismatch -> {
+                                prefs.clearUpdate()
+                                selfUpdateMismatch = result
+                                setupError = "Eris update blocked by a different signature. Game and English pending."
+                            }
+                        }
+                        return@work
+                    }
+                    check(status is AppUpdateStatus.UpToDate || status is AppUpdateStatus.InstalledNewerThanChannel)
+                } catch (e: Exception) {
+                    prefs.clearUpdate()
+                    setupError = "Eris update incomplete. ${e.message} Priconne JP and English pending."
+                    throw e
+                }
+            }
+            PatchingService.setup(app, prepatched, original, englishOnly)
+        }
     }
 
     fun patch(dest: Uri? = null) = attempt {
@@ -669,8 +766,12 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun importKey(uri: Uri, password: String, alias: String, keyPass: String) = work("Importing signer") {
-        withContext(Dispatchers.IO) { keys.importKey(uri, password, alias.ifBlank { null }, keyPass) }
-        message = "Signing key imported"
+        val saved = withContext(Dispatchers.IO) {
+            keys.importKey(uri, password, alias.ifBlank { null }, keyPass)
+            runCatching { keys.backup(storage) }.getOrDefault(false)
+        }
+        message = if (saved) "Signing key imported and backed up."
+            else "Key imported. Automatic backup unavailable or protected. Keep your original file."
     }
 
     fun exportKey(uri: Uri, password: String) = work("Saving backup") {
@@ -704,7 +805,7 @@ internal class SystemHealth(
     val swapRequested = config != null && Store.flag(config, "enable_story_bundle_swap")
     val riskyFonts = config != null && Store.flag(config, "allow_legacy_font_bundles")
     val missingTextures = config != null && Store.flag(config, "enable_texture_replacement") &&
-        pack?.state?.texturesEnabled == false && (pack?.counts?.texturesIndex ?: 0) == 0
+        pack?.state?.texturesEnabled == false && (pack.counts?.texturesIndex ?: 0) == 0
     val missingFonts = config != null && Store.flag(config, "enable_custom_font") &&
         !riskyFonts && pack?.counts?.fonts == 0
 }

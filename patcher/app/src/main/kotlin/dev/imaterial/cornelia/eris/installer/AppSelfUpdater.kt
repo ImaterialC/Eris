@@ -53,6 +53,7 @@ internal object AppSelfUpdater {
         context: Context,
         release: ErisReleaseClient.RemoteReleaseDescriptor,
         client: ErisReleaseClient = ErisReleaseClient(),
+        beforeCommit: (Int) -> Unit = {},
         onProgress: (PackProgress) -> Unit,
     ): Result {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -117,7 +118,8 @@ internal object AppSelfUpdater {
         }
 
         val currentSigner = currentAppSignerSha256(context)
-        if (currentSigner != null && !currentSigner.equals(incomingSigner, ignoreCase = true)) {
+        checkNotNull(currentSigner) { "Could not verify the installed Eris certificate" }
+        if (!currentSigner.equals(incomingSigner, ignoreCase = true)) {
             return Result.SignatureMismatch(
                 currentSha256 = currentSigner,
                 incomingSha256 = incomingSigner,
@@ -129,7 +131,8 @@ internal object AppSelfUpdater {
         onProgress(PackProgress(title, 3, 3, "Starting Android installer"))
         // Android terminates the Eris process once in-place self-update commits; stale APKs
         // are pruned on next startup via cleanupStaleUpdates().
-        SessionPackageInstaller.install(context, listOf(apkFile), targetPackage = context.packageName)
+        SessionPackageInstaller.install(context, listOf(apkFile), targetPackage = context.packageName,
+            beforeCommit = beforeCommit)
         return Result.Installed
     }
 }

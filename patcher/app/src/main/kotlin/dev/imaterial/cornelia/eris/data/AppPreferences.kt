@@ -34,6 +34,34 @@ class AppPreferences(context: Context) {
         migrateLegacyDefaultRepo()
     }
 
+    var permissionWizardSkipped: Boolean
+        get() = prefs.getBoolean("permissionWizardSkipped", false)
+        set(value) { prefs.edit().putBoolean("permissionWizardSkipped", value).apply() }
+
+    internal fun markUpdate(session: Int, code: Int, commit: String, channel: String, prepatched: Boolean) {
+        check(prefs.edit().putLong("pendingUpdateAllAtMs", System.currentTimeMillis())
+            .putInt("pendingSession", session).putInt("pendingCode", code)
+            .putString("pendingCommit", commit).putString("pendingChannel", channel)
+            .putBoolean("pendingPrepatched", prepatched).commit()) { "Cannot save update progress" }
+    }
+
+    internal fun clearUpdate(session: Int? = null) {
+        if (session == null || prefs.getInt("pendingSession", -1) == session)
+            prefs.edit().remove("pendingUpdateAllAtMs").remove("pendingSession").remove("pendingCode")
+                .remove("pendingCommit").remove("pendingChannel").remove("pendingPrepatched").commit()
+    }
+
+    internal fun pendingUpdate(): Boolean? {
+        val at = prefs.getLong("pendingUpdateAllAtMs", 0)
+        if (at == 0L) return null
+        if (resumeMatches(at, System.currentTimeMillis(), prefs.getInt("pendingCode", -1),
+                prefs.getString("pendingCommit", null), prefs.getString("pendingChannel", null),
+                BuildConfig.VERSION_CODE, BuildConfig.GIT_SHA, updateChannel.id))
+            return prefs.getBoolean("pendingPrepatched", false)
+        clearUpdate()
+        return null
+    }
+
     private fun migrateLegacyDefaultRepo() {
         if (prefs.getBoolean(KEY_MIGRATED_DEFAULT_REPO, false)) return
         val selectedRepo = prefs.getString("selected", null)
@@ -125,3 +153,8 @@ class AppPreferences(context: Context) {
             }
     }
 }
+
+internal fun resumeMatches(at: Long, now: Long, code: Int, commit: String?, channel: String?,
+    installed: Int, git: String, active: String): Boolean =
+    at > 0 && now >= at && now - at <= 15 * 60_000L && code == installed &&
+        commit.equals(git, true) && channel == active

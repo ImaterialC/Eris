@@ -55,8 +55,15 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         internal -> resolver.persistedUriPermissions.any {
             it.uri == prefs.tree && it.isReadPermission && it.isWritePermission
         } && root().canWrite()
-        Build.VERSION.SDK_INT >= 30 -> Environment.isExternalStorageManager()
-        else -> context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        else -> hasFilePermission()
+    }
+
+    fun hasFilePermission() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    internal fun recovery(): RecoveryFolder? {
+        if (!hasAccess()) return null
+        return if (internal) RecoveryFolder.Provider(resolver, root()) else RecoveryFolder.Media(media)
     }
 
     private fun root() = requireNotNull(DocumentFile.fromTreeUri(context, requireNotNull(prefs.tree)))
@@ -157,6 +164,30 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         return size > 0 && digest.digest().joinToString("") { "%02x".format(it) } == expected
     }
 
+    internal fun verifyCore(manifest: PackManifest) {
+        val core = requireNotNull(manifest.tiers).core
+        require(ZipSafeExtractor.isSafeRelativePath(core.checksumsFile))
+        val checksums = checkNotNull(packFile(core.checksumsFile)) { "Missing core checksums" }
+            .bufferedReader().use { ChecksumPruner.parseChecksums(it.readText()) }
+        // The embedded manifest and checksum list itself are excluded by the packager.
+        check(checksums.isNotEmpty() && checksums.size + 2 == core.fileCount) { "Incomplete core checksums" }
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(65536)
+        for ((path, sha) in checksums) {
+            require(ZipSafeExtractor.isSafeRelativePath(path))
+            checkNotNull(packFile(path)) { "Missing English file $path" }.use { input ->
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    digest.update(buffer, 0, n)
+                }
+            }
+            check(digest.digest().joinToString("") { "%02x".format(it) }.equals(sha, true)) {
+                "English file failed verification: $path"
+            }
+        }
+    }
+
     internal fun installed(): PackCapabilities? {
         if (!hasAccess()) return null
         val state = packFile(PackInstaller.INSTALLED_STATE_NAME)?.bufferedReader()?.use {
@@ -239,6 +270,7 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         validateManifest: (PackManifest) -> Unit = {},
         includeTextures: Boolean = prefs.textures,
         runtimeVersion: String = BuildConfig.ERIS_RUNTIME_VERSION,
+        forceReinstall: Boolean = false,
         log: (String) -> Unit,
     ): PackInstaller.InstallResult {
         check(hasAccess()) { "Grant storage access in Advanced" }
@@ -271,7 +303,7 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
             }
             val result = if (local.isEmpty()) {
                 PackInstaller.installFromRemote(repo, target, source, runtimeVersion, includeTextures,
-                    bearerToken = token, onProgress = ::report, validateManifest = validateManifest, logger = log)
+                    forceReinstall = forceReinstall, bearerToken = token, onProgress = ::report, validateManifest = validateManifest, logger = log)
             } else {
                 PackInstaller.installFromLocalDir(source, target, runtimeVersion, includeTextures,
                     onProgress = ::report, logger = log)

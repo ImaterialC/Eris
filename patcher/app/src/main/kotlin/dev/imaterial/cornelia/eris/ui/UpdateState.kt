@@ -10,6 +10,7 @@ import dev.imaterial.cornelia.eris.data.StorageMode
 import dev.imaterial.cornelia.eris.installer.InstalledGame
 import dev.imaterial.cornelia.eris.installer.SignaturePreflightCheck
 import dev.imaterial.cornelia.eris.storage.PackCapabilities
+import dev.imaterial.cornelia.eris.service.RuntimeTarget
 
 internal sealed interface AppUpdateStatus {
     data object Unknown : AppUpdateStatus
@@ -73,6 +74,14 @@ internal data class UnifiedUpdateSummary(
     val pack: PackUpdateStatus,
     val checkedAtMs: Long,
 ) {
+    val remaining: List<String> get() = buildList {
+        if (app !is AppUpdateStatus.UpToDate && app !is AppUpdateStatus.InstalledNewerThanChannel)
+            add("Eris" + ((app as? AppUpdateStatus.Error)?.let { " (${it.message})" } ?: ""))
+        if (runtime !is RuntimeUpdateStatus.UpToDate) add("Priconne JP runtime or bridge")
+        if (pack !is PackUpdateStatus.UpToDate)
+            add("Translation Pack" + ((pack as? PackUpdateStatus.Error)?.let { " (${it.message})" } ?: ""))
+    }
+
     val actionableCount: Int
         get() = listOf(
             app is AppUpdateStatus.UpdateAvailable,
@@ -97,7 +106,6 @@ internal object UpdateEvaluator {
         localVersionCode: Int,
         localGitSha: String,
         includeSenbei: Boolean,
-        bundledRuntimeSha: String?,
     ): AppUpdateStatus {
         if (error is NoReleasePublishedException) return AppUpdateStatus.ChannelEmpty(channel)
         if (error != null) return AppUpdateStatus.Error(error.message ?: error.javaClass.simpleName)
@@ -123,9 +131,8 @@ internal object UpdateEvaluator {
                 val commitDiffers = localGitSha.isNotBlank() &&
                     !localGitSha.equals("local", ignoreCase = true) &&
                     !localGitSha.equals(manifest.commitSha, ignoreCase = true)
-                val runtimeDiffers = bundledRuntimeSha != null &&
-                    !bundledRuntimeSha.equals(manifest.runtime.arm64V8a.sha256, ignoreCase = true)
-                if (commitDiffers || runtimeDiffers) {
+                // A standalone runtime refresh must not force a reinstall of the same APK.
+                if (commitDiffers) {
                     AppUpdateStatus.UpdateAvailable(
                         release = release,
                         flavor = flavor,
@@ -154,53 +161,15 @@ internal object UpdateEvaluator {
         }
 
         val installedSha = game.runtimeSha256
-        // An older channel cannot supply a runtime upgrade or describe the bundled version.
-        val remoteRuntime = release?.takeUnless { appStatus is AppUpdateStatus.InstalledNewerThanChannel }
-            ?.manifest?.runtime
-        val remoteSha = remoteRuntime?.arm64V8a?.sha256
-
-        // Prioritize updating the signed Eris app first when remote has a newer runtime AND newer app.
-        if (release != null &&
-            remoteRuntime != null &&
-            remoteSha != null &&
-            bundledRuntimeSha != null &&
-            !remoteSha.equals(bundledRuntimeSha, ignoreCase = true) &&
-            (installedSha == null || !remoteSha.equals(installedSha, ignoreCase = true))
-        ) {
-            if (appStatus is AppUpdateStatus.UpdateAvailable) {
-                return RuntimeUpdateStatus.UpdateAppFirst(
-                    installedSha = installedSha,
-                    remoteSha = remoteSha,
-                    remoteVersion = remoteRuntime.version,
-                )
-            }
-            return RuntimeUpdateStatus.DownloadAndRepatch(
-                release = release,
-                installedSha = installedSha,
-                remoteSha = remoteSha,
-                remoteVersion = remoteRuntime.version,
-                gameMode = gameMode,
-            )
-        }
-
-        // Bundled runtime inside Eris is newer than the runtime embedded in installed Priconne JP.
-        if (bundledRuntimeSha != null &&
-            (installedSha == null || !bundledRuntimeSha.equals(installedSha, ignoreCase = true))
-        ) {
-            return RuntimeUpdateStatus.RepatchWithBundled(
-                installedSha = installedSha,
-                bundledSha = bundledRuntimeSha,
-                gameMode = gameMode,
-            )
-        }
-
-        if (installedSha != null) {
-            return RuntimeUpdateStatus.UpToDate(
-                sha256 = installedSha,
-                version = remoteRuntime?.version ?: bundledRuntimeVersion,
-            )
-        }
-        return RuntimeUpdateStatus.Unknown
+        val target = RuntimeTarget.select(bundledRuntimeSha, bundledRuntimeVersion, release,
+            appStatus is AppUpdateStatus.InstalledNewerThanChannel) ?: return RuntimeUpdateStatus.Unknown
+        if (installedSha.equals(target.sha, true) && game.bridgeCurrent)
+            return RuntimeUpdateStatus.UpToDate(target.sha, target.version)
+        if (appStatus is AppUpdateStatus.UpdateAvailable && target.download != null)
+            return RuntimeUpdateStatus.UpdateAppFirst(installedSha, target.sha, target.version)
+        if (target.download != null)
+            return RuntimeUpdateStatus.DownloadAndRepatch(target.download, installedSha, target.sha, target.version, gameMode)
+        return RuntimeUpdateStatus.RepatchWithBundled(installedSha, target.sha, gameMode)
     }
 
     fun evaluatePack(
@@ -219,15 +188,17 @@ internal object UpdateEvaluator {
         val state = installed?.state
         val texTier = tiers.textures
         val samePack = state != null && state.packId == remoteManifest.id
-        val coreUpToDate = samePack && state != null && state.coreSha256.equals(tiers.core.sha256, ignoreCase = true)
+        val coreUpToDate = samePack && state.coreSha256.equals(tiers.core.sha256, ignoreCase = true)
         val texturesUpToDate = when {
-            !samePack || state == null -> false
+            !samePack -> false
             texturesWanted && texTier != null -> state.texturesEnabled &&
                 state.texturesSha256?.equals(texTier.sha256, ignoreCase = true) == true
             else -> !state.texturesEnabled
         }
 
-        if (coreUpToDate && texturesUpToDate) return PackUpdateStatus.UpToDate
+        if (coreUpToDate && texturesUpToDate && state.version == remoteManifest.version &&
+            installed.counts != null && PackManifestParser.isRuntimeVersionCompatible(
+                activeRuntimeVersion, remoteManifest.minRuntimeVersion)) return PackUpdateStatus.UpToDate
 
         val downgradeToLean = (installed?.androidStoryBundles ?: 0) > 0 &&
             remoteManifest.capabilities?.fullStories == false
