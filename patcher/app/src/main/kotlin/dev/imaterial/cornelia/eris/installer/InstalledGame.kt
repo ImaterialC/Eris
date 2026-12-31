@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.graphics.drawable.toBitmap
+import dev.imaterial.cornelia.eris.core.dex.DexInjector
 import dev.imaterial.cornelia.eris.core.manifest.PriconneManifestPatcher
 import dev.imaterial.cornelia.eris.data.RuntimeConfigStore
 import dev.imaterial.cornelia.eris.data.StorageMode
@@ -22,6 +23,7 @@ internal data class InstalledGame(
     val versionName: String?,
     val versionCode: Long,
     private val updatedAt: Long,
+    val bridgeCurrent: Boolean = false,
 ) {
     private data class RuntimeScan(val storyModuleDetected: Boolean, val sha256: String)
 
@@ -74,6 +76,8 @@ internal data class InstalledGame(
                 versionName = info.versionName,
                 versionCode = versionCode,
                 updatedAt = info.lastUpdateTime,
+                bridgeCurrent = if (cacheHit) previous.bridgeCurrent else mode != null &&
+                    runCatching { hasBridge(sourcePaths, bundledBridge) }.getOrDefault(false),
             )
         }
 
@@ -89,6 +93,20 @@ internal data class InstalledGame(
             }
             digest.digest().joinToString("") { "%02x".format(it) }
         }.getOrNull()
+
+        private fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+        val bundledBridge by lazy { sha(DexInjector.loadEmbeddedBridgeDex()) }
+
+        fun hasBridge(paths: List<String>, expected: String) = paths.any { path ->
+            ZipFile(path).use { apk ->
+                apk.entries().asSequence().any { entry ->
+                    entry.size in 1..262144L && entry.name.matches(Regex("classes[0-9]+[.]dex")) &&
+                        apk.getInputStream(entry).use { sha(it.readBytes()).equals(expected, true) }
+                }
+            }
+        }
 
         fun runtimeDigest(paths: List<String>): String? = scanRuntime(paths)?.sha256
 

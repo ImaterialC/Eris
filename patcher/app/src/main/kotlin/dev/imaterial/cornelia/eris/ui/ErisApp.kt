@@ -45,7 +45,7 @@ private enum class Tab(val icon: Int) {
     About(R.drawable.avatar_eris), Home(R.drawable.home), Patcher(R.drawable.packs), Advanced(R.drawable.settings)
 }
 
-internal enum class Section { GAME, STORAGE, PACKS, DEBUG, CONFIG, UPDATES }
+internal enum class Section { GAME, LIBRARIES, STORAGE, PACKS, DEBUG, CONFIG, UPDATES }
 
 internal class SectionLinks(
     private val target: Section?,
@@ -69,7 +69,7 @@ fun ErisApp(vm: ErisAppViewModel) {
     val links = SectionLinks(target, { section ->
         target = section
         tab = when (section) {
-            Section.GAME -> Tab.Patcher
+            Section.GAME, Section.LIBRARIES -> Tab.Patcher
             Section.STORAGE, Section.DEBUG -> Tab.Advanced
             Section.PACKS, Section.CONFIG, Section.UPDATES -> Tab.Home
             null -> tab
@@ -87,10 +87,13 @@ fun ErisApp(vm: ErisAppViewModel) {
     val snack = remember { SnackbarHostState() }
     LifecycleResumeEffect(Unit) {
         vm.refresh()
-        onPauseOrDispose {}
+        onPauseOrDispose { vm.showSuccess = false }
     }
     LaunchedEffect(job.stage) {
-        if (job.stage == Stage.Finished || (job.guided && !job.busy)) vm.refresh()
+        if (!job.busy && job.stage != Stage.Idle) {
+            vm.refresh()
+            vm.showSuccess = PatchingService.consumeVerified(job)
+        }
     }
     val enabled = !job.busy && !vm.busy
     val task by vm.taskProgress.collectAsStateWithLifecycle()
@@ -102,8 +105,8 @@ fun ErisApp(vm: ErisAppViewModel) {
             vm.finishUndo(undo, result == SnackbarResult.ActionPerformed)
         }
     }
-    LaunchedEffect(vm.message, undo) {
-        if (undo == null) vm.message?.let { snack.showSnackbar(it); vm.message = null }
+    LaunchedEffect(vm.message, undo, vm.wizard) {
+        if (!vm.wizard && undo == null) vm.message?.let { snack.showSnackbar(it); vm.message = null }
     }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     Scaffold(topBar = {
@@ -159,7 +162,20 @@ fun ErisApp(vm: ErisAppViewModel) {
                 }
             }
         }
-        if (!intro) vm.preview?.let { TranslationUpdateDialog(vm, it, enabled) }
+        if (!intro) when {
+            vm.wizard -> PermissionWizardDialog(vm) { tab = Tab.Home }
+            vm.importUri != null || vm.exportUri != null -> KeyFileDialog(vm, enabled)
+            vm.conflict && enabled -> KeyConflictDialog(vm)
+            vm.resume != null && enabled && !vm.resolving -> AlertDialog(
+                onDismissRequest = vm::dismissResume, title = { Text("Eris updated") },
+                text = { Text("Continue with Priconne JP and the English translation pack?") },
+                confirmButton = { Button(onClick = {
+                    tab = Tab.Home
+                    vm.setup(vm.resume == true, null, false)
+                }) { Text("Resume Install / Update All") } },
+                dismissButton = { TextButton(onClick = vm::dismissResume) { Text("Later") } })
+            else -> vm.preview?.let { TranslationUpdateDialog(vm, it, enabled) }
+        }
     }
     if (intro) SplashOverlay { intro = false }
 }
@@ -195,7 +211,7 @@ private fun StatusHeader(vm: ErisAppViewModel, links: SectionLinks) {
         TrackAMatch -> "Personal key"
         TrackBMatch -> "Pre-patched"
         StockCygamesJp -> "Stock JP"
-        IncompatibleOther -> "Key conflict"
+        IncompatibleOther -> "Recovery needed"
         NotInstalled -> "No game"
         null -> "Checking key"
     }
@@ -224,7 +240,7 @@ private fun StatusHeader(vm: ErisAppViewModel, links: SectionLinks) {
                 listOf(signature, if (vm.runtime) "liberis.so" else "Runtime needed",
                     if (vm.hasStorage) "${vm.mode.label} access" else "No access",
                     if (BuildConfig.INCLUDE_SENBEI) "Senbei · On-device" else "AGPL-free").forEach { status ->
-                    Surface(shape = CircleShape, color = if (status == "Key conflict")
+                    Surface(shape = CircleShape, color = if (status == "Recovery needed")
                         MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer) {
                         Text(status, Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                             style = MaterialTheme.typography.labelSmall)

@@ -18,6 +18,8 @@ import dev.imaterial.cornelia.eris.core.apk.ZipSafeExtractor
 import dev.imaterial.cornelia.eris.core.pack.PackProgress
 import dev.imaterial.cornelia.eris.core.pipeline.ErisPatchPipeline
 import dev.imaterial.cornelia.eris.crypto.KeystoreManager
+import dev.imaterial.cornelia.eris.data.AppPreferences
+import dev.imaterial.cornelia.eris.storage.StorageAccessManager
 import dev.imaterial.cornelia.eris.data.Delivery
 import dev.imaterial.cornelia.eris.data.StorageMode
 import dev.imaterial.cornelia.eris.installer.*
@@ -38,6 +40,8 @@ data class PatchJobState(
     val log: List<String> = emptyList(),
     val share: File? = null,
     val guided: Boolean = false,
+    val verifiedAll: Boolean = false,
+    val repatch: Boolean = false,
     val progress: PackProgress? = null,
     val englishPending: Boolean = false,
 ) {
@@ -85,7 +89,7 @@ class PatchingService : Service() {
         startForeground(7, notification(initial))
         mutable.value = PatchJobState(
             stage = if (inspect) Stage.Inspecting else Stage.Patching,
-            guided = guided,
+            guided = guided, repatch = repatchInstalled,
             splits = if (guided || inspect || repatchInstalled) emptyList() else mutable.value.splits,
             log = listOf(initial),
         )
@@ -113,8 +117,10 @@ class PatchingService : Service() {
                             mutable.update { it.copy(progress = progress, englishPending = pending) }
                         }.run(intent.getBooleanExtra("prepatched", false), intent.data,
                             intent.getBooleanExtra("english", false))
-                        logger("Priconne JP and complete English are ready")
-                        mutable.value.copy(stage = Stage.Finished, progress = null, englishPending = false)
+                        val automatic = intent.data == null && !intent.getBooleanExtra("english", false)
+                        logger(if (automatic) "Verified Eris, Priconne JP and English" else "English setup finished")
+                        mutable.value.copy(stage = Stage.Finished, progress = null, englishPending = false,
+                            verifiedAll = automatic)
                     }
                     inspect -> {
                         val splits = inspectInputs(intent, dir, logger)
@@ -135,8 +141,15 @@ class PatchingService : Service() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                result = mutable.value.copy(stage = Stage.Failed, splits = emptyList(),
-                    log = mutable.value.log + (e.message ?: e.javaClass.simpleName))
+                val current = mutable.value
+                val pending = when {
+                    current.englishPending -> "Translation Pack pending. "
+                    guided && (current.progress?.stageIndex ?: 0) <= 5 -> "Priconne JP and Translation Pack pending. "
+                    repatchInstalled -> "Priconne JP runtime pending. "
+                    else -> ""
+                }
+                result = current.copy(stage = Stage.Failed, splits = emptyList(),
+                    log = current.log + (pending + (e.message ?: e.javaClass.simpleName)))
             } finally {
                 if (result?.stage != Stage.Ready || !current.isActive) workspace?.deleteRecursively()
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
@@ -174,6 +187,18 @@ class PatchingService : Service() {
         return splits
     }
 
+    private fun backupPersonalKey(keys: KeystoreManager, log: (String) -> Unit) {
+        val storage = StorageAccessManager(this, AppPreferences(this))
+        if (!runCatching { keys.backup(storage) }.getOrDefault(false))
+            log("Automatic key backup unavailable or protected. Export your key in Advanced.")
+    }
+
+    private fun defaultRuntime(dir: File): File {
+        val remote = if (InstalledGame.computeBundledRuntimeSha256(this) == null)
+            officialRelease(AppPreferences(this).updateChannel) else null
+        return RuntimeTarget.forApp(this, remote).prepare(this, dir)
+    }
+
     private suspend fun repatchFromInstalled(intent: Intent, dir: File, log: (String) -> Unit): File? {
         val delivery = Delivery.valueOf(requireNotNull(intent.getStringExtra("delivery")))
         check(SignaturePreflightCheck.inspect(this) == SignaturePreflightCheck.TrackAMatch) {
@@ -208,10 +233,9 @@ class PatchingService : Service() {
                 Elf16KbValidator.requireAarch6416Kb(it, "liberis.so")
             }
         } else {
-            File(dir, "liberis.so").also { dest ->
-                assets.open(RUNTIME).use { input -> dest.outputStream().use { input.copyTo(it, 256 * 1024) } }
-            }
+            defaultRuntime(dir)
         }
+        backupPersonalKey(KeystoreManager(this), log)
 
         // Preserve the installed game's active storage mode during routine runtime repatches.
         val preserveInternal = intent.getBooleanExtra("internal", game.mode == StorageMode.INTERNAL_PROVIDER)
@@ -228,7 +252,17 @@ class PatchingService : Service() {
             enableInternalStorageMode = preserveInternal,
             logger = log,
         ))
-        return deliver(delivery, result, out, intent, log)
+        val expected = dev.imaterial.cornelia.eris.core.pack.TierDownloader.sha256File(runtime)
+        val share = deliver(delivery, result, out, intent, log)
+        if (!export) {
+            val actual = InstalledGame.inspect(packageManager, null)
+            check(actual != null && actual.matchesGame(game.versionCode, game.versionName, game.mode) &&
+                actual.bridgeCurrent && actual.runtimeSha256 == expected &&
+                SignaturePreflightCheck.inspect(this) == SignaturePreflightCheck.TrackAMatch) {
+                "Could not verify the Priconne JP runtime and bridge. Retry the update."
+            }
+        }
+        return share
     }
 
     private suspend fun patch(intent: Intent, dir: File, log: (String) -> Unit): File? {
@@ -254,9 +288,9 @@ class PatchingService : Service() {
             copyDocument(Uri.parse(uri), file) { current.ensureActive() }
             overrides[name] = file
         }
-        val runtime = overrides.remove("liberis.so") ?: File(dir, "liberis.so").also { dest ->
-            assets.open(RUNTIME).use { input -> dest.outputStream().use { input.copyTo(it, 256 * 1024) } }
-        }
+        val runtime = overrides.remove("liberis.so") ?: defaultRuntime(dir)
+        Elf16KbValidator.requireAarch6416Kb(runtime, "liberis.so")
+        backupPersonalKey(keys, log)
         check(overrides.size == 2 || SenbeiJniUnpacker.isAvailable) { "Choose both pre-unpacked libraries" }
         val export = delivery == Delivery.SAVE || delivery == Delivery.SHARE
         val out = if (export) File(dir, exportName(selected.size == 1)) else File(dir, "result")
@@ -318,6 +352,10 @@ class PatchingService : Service() {
         private const val REPATCH_INSTALLED = "repatch_installed"
         private val mutable = MutableStateFlow(PatchJobState())
         val state = mutable.asStateFlow()
+
+        internal fun consumeVerified(result: PatchJobState): Boolean =
+            result.stage == Stage.Finished && result.verifiedAll &&
+                mutable.compareAndSet(result, result.copy(verifiedAll = false))
         fun exportName(single: Boolean) = if (single) "Eris-Priconne.apk" else "Eris-Priconne.xapk"
 
         fun setup(context: Context, prepatched: Boolean, original: Uri?, englishOnly: Boolean) {

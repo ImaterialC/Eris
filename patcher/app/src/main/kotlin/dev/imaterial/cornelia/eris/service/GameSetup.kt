@@ -3,7 +3,9 @@ package dev.imaterial.cornelia.eris.service
 import android.content.Context
 import android.net.Uri
 import dev.imaterial.cornelia.eris.BuildConfig
-import dev.imaterial.cornelia.eris.core.dex.DexInjector
+import androidx.core.content.pm.PackageInfoCompat
+import dev.imaterial.cornelia.eris.core.pack.GitHubReleaseClient
+import dev.imaterial.cornelia.eris.ui.*
 import dev.imaterial.cornelia.eris.core.pack.PackManifest
 import dev.imaterial.cornelia.eris.core.pack.PackProgress
 import dev.imaterial.cornelia.eris.core.pack.PackProgressUnit
@@ -22,11 +24,9 @@ import dev.imaterial.cornelia.eris.storage.StorageAccessManager
 import dev.imaterial.cornelia.eris.storage.copyDocument
 import dev.imaterial.cornelia.eris.unpack.SenbeiJniUnpacker
 import java.io.File
-import java.security.MessageDigest
-import java.util.zip.ZipFile
 
 private val PackManifest.indexedTextures: Boolean
-    get() = capabilities?.texturesIndex == true || counts.texturesIndex > 0
+    get() = capabilities?.scopedTextures == true || capabilities?.texturesIndex == true || counts.texturesIndex > 0
 
 internal fun PackManifest.completeEnglish() =
     language.equals("en", ignoreCase = true) && capabilities?.fullStories == true &&
@@ -40,9 +40,13 @@ internal fun PackManifest.confirmEnglish(installed: PackCapabilities?, indexVali
     val expected = capabilities?.androidStoryBundles
     if (stories <= 0 || (expected != null && stories != expected)) return false
     val legacy = packTiers.textures
-    return (legacy != null && state.texturesEnabled && state.texturesSha256 == legacy.sha256) ||
-        (indexedTextures && indexValid(packTiers.core.checksumsFile))
+    if (indexedTextures && !indexValid(packTiers.core.checksumsFile)) return false
+    return if (legacy == null) indexedTextures
+        else state.texturesEnabled && state.texturesSha256 == legacy.sha256
 }
+
+internal fun InstalledGame.matchesGame(code: Long?, version: String?, storage: StorageMode) =
+    code != null && version != null && versionCode == code && versionName == version && mode == storage
 
 internal class GameSetup(
     private val context: Context,
@@ -69,6 +73,8 @@ internal class GameSetup(
 
     suspend fun run(prepatched: Boolean, original: Uri?, englishOnly: Boolean) {
         step(1, "Checking installed game and signing key")
+        val keys = KeystoreManager(context)
+        runCatching { keys.resolve(storage) }
         val before = Signature.inspect(context)
         check(before.localInstallAllowed || before == Signature.TrackBMatch) { before.guidance }
         val installed = InstalledGame.inspect(context.packageManager, null)
@@ -106,18 +112,24 @@ internal class GameSetup(
         val stock = if (!trackB && original == null) source.fetchLatestMetadata() else null
         val code = release?.code ?: stock?.code
         val version = release?.version ?: stock?.version
-        val runtime = release?.runtimeSha256 ?: checkNotNull(InstalledGame.computeBundledRuntimeSha256(context)) {
-            "Bundled runtime unavailable"
+        val channel = prefs.updateChannel
+        val target = if (trackB) null else {
+            val remote = if (original == null || InstalledGame.computeBundledRuntimeSha256(context) == null)
+                officialRelease(channel) else null
+            RuntimeTarget.forApp(context, remote)
         }
-        val bridge = release?.bridgeSha256 ?: sha(DexInjector.loadEmbeddedBridgeDex())
+        val runtime = release?.runtimeSha256 ?: checkNotNull(target).sha
+        val bridge = release?.bridgeSha256 ?: InstalledGame.bundledBridge
         val previousCode = installed?.versionCode ?: 0L
         if (code != null) check(code >= previousCode) { "A newer game is installed. Downgrade blocked." }
         if (release != null && installed != null) {
             check(release.revision >= receipts.getLong("revision", 0L)) { "Older Track B release blocked" }
         }
-        val current = installed != null && installed.versionCode == code && installed.versionName == version &&
-            installed.mode == mode && installed.runtimeSha256 == runtime && hasBridge(installed.sourceApkPaths, bridge)
+        val sameGame = installed?.matchesGame(code, version, mode) == true
+        val current = sameGame && installed.runtimeSha256 == runtime &&
+            InstalledGame.hasBridge(installed.sourceApkPaths, bridge)
         var targetCode = code
+        var targetVersion = version
         if (!current) {
             val files: List<File>
             if (release != null) {
@@ -126,35 +138,46 @@ internal class GameSetup(
                 val splits = GameApks.verify(archive, File(dir, "signed"), release.code, release.version, pin)
                 files = splits.map { it.file }
                 val paths = files.map { it.absolutePath }
-                check(InstalledGame.runtimeDigest(paths) == runtime && hasBridge(paths, bridge)) {
+                check(InstalledGame.runtimeDigest(paths) == runtime && InstalledGame.hasBridge(paths, bridge)) {
                     "Track B runtime or bridge differs from the release manifest"
                 }
                 step(4, "Keeping original Track B signatures")
             } else {
-                check(SenbeiJniUnpacker.isAvailable) { "Local patching requires the Senbei edition of Eris" }
-                if (original != null) {
-                    val reading = step(2, "Reading original XAPK")
-                    context.copyDocument(original, archive) { report(reading, false) }
+                val inputs = if (sameGame && before == Signature.TrackAMatch) {
+                    step(3, "Updating the installed game without downloading it again")
+                    checkNotNull(installed).sourceApkPaths.map(::File).also { paths ->
+                        check(paths.isNotEmpty() && paths.all { it.isFile && it.canRead() }) {
+                            "Cannot read installed game files. Choose the original XAPK."
+                        }
+                    }
                 } else {
-                    source.download(checkNotNull(stock), archive, downloadProgress(step(2, "Downloading stock Priconne JP")))
+                    check(SenbeiJniUnpacker.isAvailable) { "Local patching requires the Senbei edition of Eris" }
+                    if (original != null) {
+                        val reading = step(2, "Reading original XAPK")
+                        context.copyDocument(original, archive) { report(reading, false) }
+                    } else {
+                        source.download(checkNotNull(stock), archive,
+                            downloadProgress(step(2, "Downloading stock Priconne JP")))
+                    }
+                    step(3, "Verifying Cygames JP signatures and splits")
+                    val splits = GameApks.verify(archive, File(dir, "stock"), code, version)
+                    val base = splits.single { it.splitName == null }
+                    targetCode = requireNotNull(base.versionCode)
+                    targetVersion = requireNotNull(base.versionName)
+                    check(targetCode >= previousCode) { "Older game files cannot replace the installed version" }
+                    splits.map { it.file }
                 }
-                step(3, "Verifying Cygames JP signatures and splits")
-                val splits = GameApks.verify(archive, File(dir, "stock"), code, version)
-                targetCode = requireNotNull(splits.first().versionCode)
-                check(targetCode >= previousCode) { "Older game files cannot replace the installed version" }
+                val library = checkNotNull(target).prepare(context, dir,
+                    downloadProgress(step(4, "Preparing Priconne JP runtime")))
                 val patch = step(4, "Patching and signing with your personal key")
                 check(Signature.inspect(context) == before) { "Game signing key changed" }
-                val keys = KeystoreManager(context)
                 val key = if (before == Signature.NotInstalled) keys.material() else checkNotNull(keys.existingMaterial())
                 check(Signature.classify(key.primaryCertSha256, key.primaryCertSha256, pin) == Signature.TrackAMatch) {
                     "Choose a personal signing key distinct from the game distribution keys"
                 }
-                val library = File(dir, "liberis.so")
-                context.assets.open(PatchingService.RUNTIME).use { input ->
-                    library.outputStream().use { input.copyTo(it) }
-                }
+                check(keys.backup(storage, key)) { "Could not safely back up the Priconne JP key" }
                 files = ErisPatchPipeline.run(ErisPatchPipeline.PatchOptions(
-                    inputs = splits.map { it.file }, liberisArm64 = library,
+                    inputs = inputs, liberisArm64 = library,
                     outputTarget = File(dir, "result"), workDir = File(dir, "pipeline"),
                     signingMaterial = key, unpacker = SenbeiJniUnpacker,
                     enableInternalStorageMode = mode == StorageMode.INTERNAL_PROVIDER,
@@ -171,7 +194,8 @@ internal class GameSetup(
         }
         val game = checkNotNull(InstalledGame.inspect(context.packageManager, null))
         check(Signature.inspect(context) == expected && game.mode == mode &&
-            game.versionCode == targetCode && game.runtimeSha256 == runtime && hasBridge(game.sourceApkPaths, bridge)) {
+            game.matchesGame(targetCode, targetVersion, mode) && game.runtimeSha256 == runtime &&
+            InstalledGame.hasBridge(game.sourceApkPaths, bridge)) {
             "Could not verify installed Eris game and runtime"
         }
         if (release != null) {
@@ -179,7 +203,37 @@ internal class GameSetup(
                 .putString("version", release.runtimeVersion).apply()
         }
         dir.deleteRecursively()
-        english(release?.runtimeVersion ?: BuildConfig.ERIS_RUNTIME_VERSION, 5)
+        val runtimeVersion = release?.runtimeVersion ?: checkNotNull(target).version
+        english(runtimeVersion, 5)
+        if (original != null) return
+
+        step(11, "Verifying Eris, Priconne JP and the Translation Pack")
+        check(channel == prefs.updateChannel) { "Eris channel changed. Retry Install / Update All." }
+        val latest = runCatching { officialRelease(channel) }
+        val remotePack = runCatching {
+            GitHubReleaseClient().fetchLatestManifest(AppPreferences.DEFAULT_REPO, null).manifest
+        }
+        val appInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+        val appStatus = UpdateEvaluator.evaluateApp(channel, latest.getOrNull(), latest.exceptionOrNull(),
+            PackageInfoCompat.getLongVersionCode(appInfo).toInt(), BuildConfig.GIT_SHA, BuildConfig.INCLUDE_SENBEI)
+        val actual = InstalledGame.inspect(context.packageManager, null)
+        val signature = Signature.inspect(context)
+        val runtimeStatus = when {
+            actual == null || !actual.matchesGame(targetCode, targetVersion, mode) || signature != expected ||
+                actual.runtimeSha256 != runtime || !InstalledGame.hasBridge(actual.sourceApkPaths, bridge) ->
+                RuntimeUpdateStatus.NeedsInitialPatch("Priconne JP changed")
+            trackB -> RuntimeUpdateStatus.UpToDate(runtime, runtimeVersion)
+            else -> UpdateEvaluator.evaluateRuntime(actual, signature, InstalledGame.computeBundledRuntimeSha256(context),
+                BuildConfig.ERIS_RUNTIME_VERSION, appStatus, latest.getOrNull())
+        }
+        val installedPack = storage.installed()
+        val packStatus = UpdateEvaluator.evaluatePack(AppPreferences.DEFAULT_REPO, installedPack,
+            remotePack.getOrNull(), remotePack.exceptionOrNull(), true, runtimeVersion)
+        val confirmed = if (packStatus == PackUpdateStatus.UpToDate &&
+            remotePack.getOrThrow().confirmEnglish(installedPack, storage::validTextureIndex).not())
+            PackUpdateStatus.Error("English stories or textures incomplete") else packStatus
+        val summary = UnifiedUpdateSummary(channel, appStatus, runtimeStatus, confirmed, System.currentTimeMillis())
+        check(summary.remaining.isEmpty()) { "Still pending: " + summary.remaining.joinToString() }
     }
 
     private fun english(runtime: String, offset: Int) {
@@ -189,7 +243,7 @@ internal class GameSetup(
         val previous = storage.installed()?.state
         var expected: PackManifest? = null
         storage.install(AppPreferences.DEFAULT_REPO, null, emptyList(), includeTextures = true,
-            runtimeVersion = runtime,
+            runtimeVersion = runtime, forceReinstall = receipts.getBoolean("repairEnglish", false),
             onProgress = { p ->
                 report(p.copy(title = title, stageIndex = offset + p.stageIndex,
                     stageTotal = offset + (p.stageTotal.takeIf { it > 0 } ?: 6)), true)
@@ -202,21 +256,13 @@ internal class GameSetup(
                 }
                 expected = pack
             }, log = log)
-        check(expected?.confirmEnglish(storage.installed(), storage::validTextureIndex) == true) {
+        receipts.edit().putBoolean("repairEnglish", true).apply()
+        log("Verifying Translation Pack files")
+        storage.verifyCore(checkNotNull(expected))
+        check(expected.confirmEnglish(storage.installed(), storage::validTextureIndex)) {
             "Could not confirm full stories and textures"
         }
+        receipts.edit().remove("repairEnglish").apply()
         prefs.textures = true
-    }
-
-    private fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
-        .joinToString("") { "%02x".format(it) }
-
-    private fun hasBridge(paths: List<String>, expected: String) = paths.any { path ->
-        ZipFile(path).use { apk ->
-            apk.entries().asSequence().any { entry ->
-                entry.size in 1..262144L && entry.name.matches(Regex("classes[0-9]+[.]dex")) &&
-                    apk.getInputStream(entry).use { sha(it.readBytes()) == expected }
-            }
-        }
     }
 }

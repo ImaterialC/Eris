@@ -19,7 +19,8 @@ object SessionPackageInstaller {
     val confirmation = userAction.asStateFlow()
     internal val pending = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
 
-    suspend fun install(context: Context, files: List<File>, targetPackage: String = GAME) {
+    suspend fun install(context: Context, files: List<File>, targetPackage: String = GAME,
+                        beforeCommit: (Int) -> Unit = {}) {
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(targetPackage)
@@ -45,6 +46,7 @@ object SessionPackageInstaller {
                     .putExtra("eris.session", id)
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                     (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                beforeCommit(id)
                 session.commit(PendingIntent.getBroadcast(context, id, callback, flags).intentSender)
             }
             withTimeoutOrNull(600000) { done.await() } ?: error("Android installation timed out")

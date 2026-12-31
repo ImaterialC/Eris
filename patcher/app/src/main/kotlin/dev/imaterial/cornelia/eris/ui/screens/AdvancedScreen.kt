@@ -161,6 +161,11 @@ private fun SignerPanel(vm: ErisAppViewModel, enabled: Boolean) {
         text = { Text(warning) }, confirmButton = {
             TextButton(onClick = { regenerate = false; vm.regenerate() }) { Text("Replace key") }
         }, dismissButton = { TextButton(onClick = { regenerate = false }) { Text("Cancel") } })
+}
+
+@Composable
+internal fun KeyFileDialog(vm: ErisAppViewModel, enabled: Boolean) {
+    val warning = "Replacing your key prevents updates to games signed with the previous key. Export a backup first."
     val incoming = vm.importUri
     val export = vm.exportUri
     if (incoming != null || export != null) {

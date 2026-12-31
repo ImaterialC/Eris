@@ -23,7 +23,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLinks, job: PatchJobState) {
     val health = vm.health
-    GameSetupActions(vm, enabled, job)
+    GameSetupActions(vm, enabled, job, links)
     if (vm.initialRefreshDone && !health.ready && health.patched) SetupReadiness(vm, links)
     FontRisk(vm, enabled)
     ConfigNotice(vm, enabled)

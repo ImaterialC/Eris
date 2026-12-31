@@ -10,10 +10,10 @@ import dev.imaterial.cornelia.eris.core.apk.ApkSigningService
 import dev.imaterial.cornelia.eris.core.apk.ApkSigningService.KeystoreConfig
 import dev.imaterial.cornelia.eris.core.apk.ApkSigningService.SigningMaterial
 import java.io.File
-import java.io.OutputStream
 import java.security.KeyStore
 import java.security.SecureRandom
-import java.security.Signature
+import dev.imaterial.cornelia.eris.installer.SignaturePreflightCheck
+import dev.imaterial.cornelia.eris.storage.StorageAccessManager
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -104,24 +104,11 @@ class KeystoreManager(private val context: Context) {
     }
 
     private fun replace(material: SigningMaterial) {
-        val algorithm = when (material.privateKey.algorithm) {
-            "RSA" -> "SHA256withRSA"
-            "EC", "ECDSA" -> "SHA256withECDSA"
-            "DSA" -> "SHA256withDSA"
-            else -> error("Unsupported signing key")
-        }
-        val challenge = ByteArray(32).also(SecureRandom()::nextBytes)
-        val signature = Signature.getInstance(algorithm)
-        signature.initSign(material.privateKey)
-        signature.update(challenge)
-        val proof = signature.sign()
-        signature.initVerify(material.certificates.first())
-        signature.update(challenge)
-        require(signature.verify(proof)) { "Key does not match certificate" }
+        SigningRecovery.verify(material)
         val pass = password()
         val stream = active.startWrite()
         try {
-            store(material, pass, stream)
+            SigningRecovery.store(material, pass, stream)
             active.finishWrite(stream)
         } catch (error: Throwable) {
             active.failWrite(stream)
@@ -129,18 +116,27 @@ class KeystoreManager(private val context: Context) {
         }
     }
 
-    private fun store(material: SigningMaterial, password: String, output: OutputStream) {
-        val pass = password.toCharArray()
-        val store = KeyStore.getInstance("PKCS12")
-        store.load(null, pass)
-        store.setKeyEntry("eris", material.privateKey, pass, material.certificates.toTypedArray())
-        store.store(output, pass)
+    internal fun resolve(storage: StorageAccessManager): Boolean = synchronized(lock) {
+        if (SignaturePreflightCheck.inspect(context) != SignaturePreflightCheck.IncompatibleOther) return false
+        val sha = SignaturePreflightCheck.installedSha(context) ?: return false
+        val folder = storage.recovery() ?: return false
+        val key = SigningRecovery.match(folder, sha) ?: return false
+        if (SignaturePreflightCheck.inspect(context, key.primaryCertSha256) != SignaturePreflightCheck.TrackAMatch)
+            return false
+        replace(key)
+        SignaturePreflightCheck.inspect(context) == SignaturePreflightCheck.TrackAMatch
     }
+
+    internal fun backup(storage: StorageAccessManager, key: SigningMaterial = checkNotNull(existingMaterial())): Boolean =
+        synchronized(lock) {
+            val folder = storage.recovery() ?: return@synchronized false
+            SigningRecovery.save(folder, key) { SignaturePreflightCheck.installedSha(context) }
+        }
 
     fun export(uri: Uri, backupPassword: String) = synchronized(lock) {
         require(backupPassword.isNotBlank()) { "Enter a backup password" }
         val key = checkNotNull(existingMaterial()) { "No personal signing key to export" }
-        requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { store(key, backupPassword, it) }
+        requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { SigningRecovery.store(key, backupPassword, it) }
     }
 
     private companion object { val lock = Any() }
