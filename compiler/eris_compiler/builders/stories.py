@@ -11,6 +11,8 @@ from typing import Any, Optional
 from eris_compiler.guards import (
     has_introduced_placeholders,
     has_unexpanded_backreferences,
+    is_dynamic_ui_entry,
+    is_short_or_kana_row,
     normalize_newlines,
     normalize_playername,
     normalize_story_newlines,
@@ -115,7 +117,7 @@ def _match_dumped_timeline(
 
     orig_title = str(dumped_tl.get("title", ""))
     tr_title = (
-        corpus.lookup(orig_title, primary_map=corpus.story_event_map, regex_matcher=regex_matcher)
+        corpus.lookup(orig_title, regex_matcher=regex_matcher)
         if orig_title
         else None
     )
@@ -132,7 +134,7 @@ def _match_dumped_timeline(
         jp_choices = blk.get("choice_data_list") if isinstance(blk.get("choice_data_list"), list) else []
 
         tr_text = (
-            corpus.lookup(jp_text, primary_map=corpus.story_event_map, regex_matcher=regex_matcher)
+            corpus.lookup(jp_text, regex_matcher=regex_matcher)
             if jp_text
             else None
         )
@@ -156,7 +158,7 @@ def _match_dumped_timeline(
         for ch in jp_choices:
             jp_ch = unescape_story_quotes(normalize_story_newlines(normalize_playername(str(ch))))
             tr_ch = (
-                corpus.lookup(jp_ch, primary_map=corpus.story_event_map, regex_matcher=regex_matcher)
+                corpus.lookup(jp_ch, regex_matcher=regex_matcher)
                 if jp_ch
                 else None
             )
@@ -225,6 +227,7 @@ def build_stories(
     story_fallback_mode: str,
     out_dir: Path,
     story_sources: Optional[dict[str, Path]] = None,
+    wildcard_keys: Optional[set[str]] = None,
     format: str = "loose",
 ) -> StoryBuildResult:
     """Compile the same timelines into loose files or a single indexed container."""
@@ -316,32 +319,23 @@ def build_stories(
         encoding="utf-8",
     )
 
-    # Lean single-key story.json fallback dictionary (zero 4x variant duplication).
+    # Deduplicate against actual emitted keys (including dumped overrides).
+    eager = {normalize_newlines(normalize_playername(k)) for k in wildcard_keys or ()}
     story_dict: dict[str, str] = {}
-    for k, v in corpus.home_guild_map.items():
-        if (
-            k
-            and v
-            and v.strip()
-            and not has_unexpanded_backreferences(v)
-            and not has_introduced_placeholders(k, v)
-        ):
-            story_dict[k] = v
-
+    sources = [corpus.home_guild_map]
     if story_fallback_mode in ("uncovered", "full"):
-        for k, v in corpus.story_event_map.items():
-            if (
-                not k
-                or not v
-                or not v.strip()
-                or has_unexpanded_backreferences(v)
-                or has_introduced_placeholders(k, v)
+        sources.append(corpus.story_event_map)
+    for source in sources:
+        for key, fallback in source.items():
+            if key in eager or key in story_dict or is_short_or_kana_row(key) or is_dynamic_ui_entry("*", key):
+                continue
+            if story_fallback_mode == "uncovered" and (
+                key in covered_jp or normalize_story_newlines(key) in covered_jp
             ):
                 continue
-            if story_fallback_mode == "uncovered":
-                if normalize_story_newlines(k) in covered_jp or normalize_newlines(k) in covered_jp:
-                    continue
-            story_dict.setdefault(k, v)
+            value = corpus.global_map.get(key, fallback)
+            if value.strip() and not has_unexpanded_backreferences(value) and not has_introduced_placeholders(key, value):
+                story_dict[key] = value
 
     (out_dir / "story.json").write_text(
         json.dumps(story_dict, ensure_ascii=False, separators=(",", ":")),

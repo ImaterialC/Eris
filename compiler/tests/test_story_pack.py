@@ -23,11 +23,18 @@ def test_packed_contract_preserves_loose_payload(tmp_path: Path) -> None:
     assert loose["counts"]["stories"] == packed["counts"]["stories"] == 1
     assert "story_timelines_pack" not in loose["capabilities"]
     with zipfile.ZipFile(tmp_path / "loose/pack" / loose["tiers"]["core"]["archive"]) as core:
+        wildcard = json.loads(core.read("ui_paths.json"))["*"]
+        fallback = json.loads(core.read("story.json"))
+        assert wildcard["こんにちは"] == "Hello!"
+        assert wildcard["やばいですね☆"] == "That's crazy!"
+        assert wildcard.keys().isdisjoint(fallback)
         filename = json.loads(core.read("stories/index.json"))["1001001"]
         payload = core.read("stories/" + filename)
         assert "stories/timelines.pack" not in core.namelist()
 
     with zipfile.ZipFile(tmp_path / "packed/pack" / packed["tiers"]["core"]["archive"]) as core:
+        assert json.loads(core.read("ui_paths.json"))["*"] == wildcard
+        assert json.loads(core.read("story.json")) == fallback
         assert core.read("stories/index.json") == b"{}"
         assert "stories/" + filename not in core.namelist()
         raw = core.read("stories/timelines.pack")

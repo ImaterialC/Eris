@@ -65,8 +65,10 @@ int main() {
     })");
     WriteFile(transDir / "ui_paths.json", R"({
         "UI Root/Menu/Title": { "メニュー": "Menu", "■ご注意■": "Scoped Override" },
-        "*": { "■ご注意■": "Priconne TL Team" }
+        "*": { "■ご注意■": "Priconne TL Team", "キャンセル": "Cancel", " 表示 ": " Show ",
+               "開始\n終了": "Start\nEnd", "決定": "[ABCDEF]OK[-]" }
     })");
+    WriteFile(transDir / "story.json", R"({"キャンセル":"Duplicate","物語":"Story"," 物語 ":"Padded"," 表示":"Duplicate"})");
     WriteFile(transDir / "stories/Main/storytimeline_100101001.json", R"({
         "story_id": 100101001,
         "text_block_list": [
@@ -107,6 +109,21 @@ int main() {
     assert(store.TranslateUIPath("UI Root/Menu/Title", u8"■ご注意■", out) && out == "Scoped Override");
     assert(store.TranslateUIPath("Any/Unknown/Path", u8"■ご注意■", out) && out == "Priconne TL Team");
     assert(!store.TranslateUIPath("Any/Unknown/Path", "", out));
+
+    assert(store.TranslateUIPath("*", " 表示 ", out) && out == " Show ");
+    assert(store.TranslateUIPath("*", "表示", out) && out == "Show");
+    assert(!store.TranslateStoryFallback("表示", out));
+    assert(store.TranslateUIPath("*", "開始\\n終了", out) && out == "Start\nEnd");
+    assert(store.TranslateUIPath("*", "　キャンセル\t\r\n", out) && out == "　Cancel\t\r\n");
+    assert(store.TranslateUIPath("*", "開始\r\n終了", out) && out == "Start\nEnd");
+    assert(store.TranslateUIPath("*", "[aBc123]キャンセル[-]", out) && out == "[aBc123]Cancel[-]");
+    assert(store.TranslateUIPath("*", " [000000,FFFFFF] キャンセル　[-]\t", out) &&
+           out == " [000000,FFFFFF] Cancel　[-]\t");
+    assert(store.TranslateUIPath("*", "[123456]決定[-]", out) && out == "[ABCDEF]OK[-]");
+    assert(store.TranslateUIPath("*", "[rub:よみ]キャン[/rub][dot]セル[/dot]", out) && out == "Cancel");
+    assert(!store.TranslateUIPath("*", "[zz0000]キャンセル[-]", out));
+    assert(!store.TranslateStoryFallback("キャンセル", out));
+    assert(store.TranslateStoryFallback("物語", out) && out == "Story");
 
     // 4. Lazy story timeline indexing & on-demand load/clear
     assert(store.IndexedStoryCount() == 1);

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from eris_compiler.guards import (
     has_unexpanded_backreferences,
@@ -16,46 +15,8 @@ from eris_compiler.guards import (
 )
 
 
-# Also rendered as standalone labels without a ConstText ID or hierarchy path.
-SHARED_UI_LABELS = frozenset({"閉じる", "オープニング"})
-
-MASTER_CATEGORIES = frozenset({
-    "Character",
-    "Item",
-    "Ex Equip",
-    "Enemy",
-    "PrincessKnight",
-    "Adventure",
-    "Album",
-})
-
-DUAL_MASTER_UI_CATEGORIES = frozenset({
-    "Mission",
-    "DawnLabyrinth",
-    "Caravan",
-    "Dimension",
-    "Abyss Battle",
-})
-
-DUAL_MASTER_UI_FILES = frozenset({
-    "en_story_titles.txt",
-    "World names.txt",
-    "Title.txt",
-    "Quest.txt",
-    "QuestSP.txt",
-    "Synthesis.txt",
-    "Status.txt",
-    "ProfileTemplateName.txt",
-})
-
-DUAL_STORY_MASTER_UI_FILES = frozenset({
-    "TitleCards_MainStories.txt",
-    "TitleCards_2.txt",
-    "StorySum_Card.txt",
-})
-
+ENTITY_DIRS = {"Character", "Item", "Ex Equip", "Enemy", "PrincessKnight", "Adventure", "Album"}
 HOME_GUILD_CATEGORIES = frozenset({"Home Screen", "GuildHouse"})
-STORY_EVENT_CATEGORIES = frozenset({"Story", "Event"})
 
 CREDIT_FILENAMES = frozenset({"caution splash screen.txt"})
 VERSION_FILENAMES = frozenset({"version.txt"})
@@ -83,10 +44,7 @@ def split_unescaped_equals(line: str) -> Optional[tuple[str, str]]:
 
 
 def unescape_xunity(raw: str) -> str:
-    s = raw
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        s = s[1:-1]
-    s = s.replace(r"\=", "=").replace(r'\"', '"')
+    s = raw.replace(r"\=", "=").replace(r'\"', '"')
     s = s.replace(r"\n", "\n").replace(r"\r", "\r").replace(r"\t", "\t")
     s = _RE_RICH_TAG_PCT3D.sub(r"\1=", s)
     return s
@@ -317,12 +275,14 @@ class CompiledRegexRule:
     replacement: str
     is_splitter: bool
     prefilter: str
+    source: str = ""
 
 
 class RegexMatcher:
     """Fast offline XUnity r:/sr: matcher using 2-char mandatory-literal prefilter index."""
 
-    def __init__(self, rules: list[CompiledRegexRule]) -> None:
+    def __init__(self, rules: list[CompiledRegexRule], literals: dict[str, str]) -> None:
+        self._literals = literals
         self._rules = rules
         self._gram_index: dict[str, list[CompiledRegexRule]] = defaultdict(list)
         self._unindexed: list[CompiledRegexRule] = []
@@ -361,13 +321,13 @@ class RegexMatcher:
             m = rule.regex.search(text)
             if not m:
                 continue
-            rendered = _render_backrefs(rule.replacement, m)
+            rendered = _render_backrefs(rule.replacement, m, self._literals if rule.is_splitter else None)
             if not rendered or not rendered.strip():
                 continue
             if has_unexpanded_backreferences(rendered):
                 continue
             if rule.is_splitter:
-                res = rule.regex.sub(lambda mm, rep=rule.replacement: _render_backrefs(rep, mm), text)
+                res = rule.regex.sub(lambda mm, rep=rule.replacement: _render_backrefs(rep, mm, self._literals), text)
             else:
                 res = rendered
             res = normalize_newlines(normalize_playername(res))
@@ -380,7 +340,7 @@ class RegexMatcher:
         return None
 
 
-def _render_backrefs(template: str, match: re.Match[str]) -> str:
+def _render_backrefs(template: str, match: re.Match[str], literals: Optional[dict[str, str]]) -> str:
     if "$" not in template:
         return template
 
@@ -390,8 +350,9 @@ def _render_backrefs(template: str, match: re.Match[str]) -> str:
             idx = int(idx_str)
             if idx == 0:
                 return match.group(0)
-            if 1 <= idx <= (match.lastindex or 0):
-                return match.group(idx) or ""
+            if 1 <= idx <= match.re.groups:
+                value = match.group(idx) or ""
+                return literals.get(value, value) if literals else value
             return bm.group(0)
         if bm.group(3) is not None:
             return "$"
@@ -411,6 +372,7 @@ class ParsedCorpus:
     home_guild_map: dict[str, str] = field(default_factory=dict)
     story_event_map: dict[str, str] = field(default_factory=dict)
     global_map: dict[str, str] = field(default_factory=dict)
+    padded_map: dict[str, str] = field(default_factory=dict)
     stripped_map: dict[str, str] = field(default_factory=dict)
     regex_rules: list[CompiledRegexRule] = field(default_factory=list)
     ui_font_rules: dict[str, str] = field(default_factory=dict)
@@ -418,17 +380,19 @@ class ParsedCorpus:
     text_id_overrides: dict[str, str] = field(default_factory=dict)
     skipped_files: list[str] = field(default_factory=list)
     regex_compile_errors: list[str] = field(default_factory=list)
-    # Separate from the shared maps. None marks conflicting literal translations.
-    masterdb_literals: dict[str, Optional[str]] = field(default_factory=dict)
+    conflicts: Counter[tuple[str, str, str]] = field(default_factory=Counter)
+    regex_files: Counter[str] = field(default_factory=Counter)
+    regex_drops: Counter[str] = field(default_factory=Counter)
+    regex_examples: dict[str, list[str]] = field(default_factory=dict)
 
-    def preferred_master_literal(self, src: str) -> Optional[str]:
-        key = normalize_newlines(normalize_playername(src))
-        if key in self.masterdb_literals:
-            return self.masterdb_literals[key]
-        return self.masterdb_literals.get(key.strip())
+    def drop_regex(self, reason: str, source: str) -> None:
+        self.regex_drops[reason] += 1
+        examples = self.regex_examples.setdefault(reason, [])
+        if len(examples) < 3:
+            examples.append(source)
 
     def build_regex_matcher(self) -> RegexMatcher:
-        return RegexMatcher(self.regex_rules)
+        return RegexMatcher(self.regex_rules, self.global_map)
 
     def lookup(
         self,
@@ -448,9 +412,12 @@ class ParsedCorpus:
                 if val and val.strip():
                     return val
 
+        padded = self.padded_map.get(norm.strip())
+        if padded:
+            return padded
         stripped = strip_ruby_and_tags(norm)
         if stripped:
-            val = self.stripped_map.get(stripped)
+            val = self.stripped_map.get(stripped) or self.stripped_map.get(stripped.strip())
             if val and val.strip():
                 return val
 
@@ -459,35 +426,55 @@ class ParsedCorpus:
         return None
 
 
+def _tier(path: Path) -> int:
+    top = path.parts[0]
+    if path.name.lower() in CREDIT_FILENAMES:
+        return 1
+    if top == "0_MasterDB":
+        return 3
+    if top in ENTITY_DIRS:
+        return 4
+    if top in HOME_GUILD_CATEGORIES or top == "Story" or (top == "Event" and len(path.parts) > 2):
+        return 5
+    return 2
+
+
 def _register_pair(
-    corpus: ParsedCorpus,
-    target_map: dict[str, str],
-    raw_key: str,
-    raw_val: str,
-    *,
-    is_credit: bool = False,
-    prefer_master: bool = False,
+    corpus: ParsedCorpus, owners: dict[str, str], tier: int, path: str, top: str,
+    raw_key: str, raw_val: str,
 ) -> None:
     key = normalize_newlines(normalize_playername(raw_key))
     val = normalize_newlines(normalize_playername(raw_val))
-    if not key or not val or not val.strip():
-        return
-    if has_unexpanded_backreferences(val):
+    if not key.strip() or not val.strip() or has_unexpanded_backreferences(val):
         return
 
-    if prefer_master and corpus.masterdb_literals.setdefault(key, val) != val:
-        corpus.masterdb_literals[key] = None
-    target_map[key] = val
-    corpus.global_map.setdefault(key, val)
-
-    stripped_key = strip_ruby_and_tags(key)
-    if stripped_key and stripped_key != key:
-        stripped_val = strip_ruby_and_tags(val) or val
-        corpus.stripped_map.setdefault(stripped_key, stripped_val)
-
-    if is_credit:
+    # Files arrive in (tier, POSIX path, line) order. A bad placeholder must
+    # not shadow a later safe literal. Story fallback permits dropped tokens.
+    if tier == 5:
+        story = corpus.home_guild_map if top in HOME_GUILD_CATEGORIES else corpus.story_event_map
+        story.setdefault(key, val)
+    if tier != 1 and not validate_placeholder_parity(key, val):
+        return
+    if tier == 3 and key != val:
+        corpus.master_map.setdefault(key, val)
+    if key in owners:
+        if corpus.global_map[key] != val:
+            corpus.conflicts[key, owners[key], path] += 1
+        return
+    owners[key] = path
+    corpus.global_map[key] = val
+    if tier < 5 or ("\n" not in key and len(key) <= 40):
+        corpus.ui_map[key] = val
+    if tier == 1:
         corpus.credit_keys.add(key)
         corpus.credit_entries[key] = val
+    # Some upstream assignments include padding before the delimiter.
+    # Keep authored whitespace verbatim and resolve bare sources only on miss.
+    if key != key.strip():
+        corpus.padded_map.setdefault(key.strip(), val.strip())
+    stripped_key = strip_ruby_and_tags(key)
+    if stripped_key and stripped_key != key:
+        corpus.stripped_map.setdefault(stripped_key, strip_ruby_and_tags(val) or val)
 
 
 def _parse_resizer_file(file_path: Path, corpus: ParsedCorpus) -> None:
@@ -545,38 +532,6 @@ def _parse_text_id_file(file_path: Path, corpus: ParsedCorpus) -> None:
             corpus.text_id_overrides[k] = normalize_newlines(v)
 
 
-def _route_pair(
-    corpus: ParsedCorpus,
-    top_cat: str,
-    filename: str,
-    key: str,
-    val: str,
-    register: Callable[[dict[str, str], str, str, bool], None],
-) -> None:
-    is_credit = filename.lower() in CREDIT_FILENAMES
-    if top_cat in MASTER_CATEGORIES:
-        register(corpus.master_map, key, val, is_credit)
-        if filename.lower().startswith("1_names") or key in SHARED_UI_LABELS:
-            register(corpus.ui_map, key, val, is_credit)
-        return
-    if top_cat in DUAL_MASTER_UI_CATEGORIES or filename in DUAL_MASTER_UI_FILES:
-        register(corpus.master_map, key, val, is_credit)
-        register(corpus.ui_map, key, val, is_credit)
-        return
-    if filename in DUAL_STORY_MASTER_UI_FILES:
-        register(corpus.story_event_map, key, val, is_credit)
-        register(corpus.master_map, key, val, is_credit)
-        register(corpus.ui_map, key, val, is_credit)
-        return
-    if top_cat in HOME_GUILD_CATEGORIES:
-        register(corpus.home_guild_map, key, val, is_credit)
-        return
-    if top_cat in STORY_EVENT_CATEGORIES:
-        register(corpus.story_event_map, key, val, is_credit)
-        return
-    register(corpus.ui_map, key, val, is_credit)
-
-
 def parse_translation_corpus(
     en_root: Path,
     exclude_text_dirs: Optional[list[str]] = None,
@@ -589,124 +544,117 @@ def parse_translation_corpus(
 
     seen_regex: set[tuple[str, bool]] = set()
 
-    if text_dir.is_dir():
-        for dirpath, dirnames, filenames in os.walk(text_dir):
-            dirnames.sort()
-            filenames.sort()
+    owners: dict[str, str] = {}
+    paths = []
+    for file in text_dir.rglob("*"):
+        rel = file.relative_to(text_dir)
+        if any(part.lower() in excluded_lower for part in rel.parts[:-1]):
+            continue
+        if file.is_dir():
+            if file.name.lower() in excluded_lower:
+                corpus.skipped_files.append(f"Text/{rel.as_posix()}/ (excluded dir)")
+            continue
+        paths.append((_tier(rel), rel.as_posix()))
 
-            rel_dir = os.path.relpath(dirpath, text_dir)
-            parts = [] if rel_dir == "." else rel_dir.split(os.sep)
+    for tier, relative in sorted(paths):
+        fpath = text_dir / relative
+        rel_posix = f"Text/{relative}"
+        fn_lower = fpath.name.lower()
+        top_cat = relative.partition("/")[0]
+        if fn_lower.endswith(".resizer.txt"):
+            _parse_resizer_file(fpath, corpus)
+            continue
+        if fn_lower.endswith(".font.txt"):
+            _parse_font_file(fpath, corpus)
+            continue
+        if not fn_lower.endswith(".txt"):
+            corpus.skipped_files.append(rel_posix)
+            continue
 
-            # Prune excluded legacy directories (e.g., OLD_MasterDB).
-            kept_dirs: list[str] = []
-            for d in dirnames:
-                if d.lower() in excluded_lower:
-                    corpus.skipped_files.append(f"Text/{'/'.join(parts + [d])}/ (excluded dir)")
-                else:
-                    kept_dirs.append(d)
-            dirnames[:] = kept_dirs
+        is_version_file = fn_lower in VERSION_FILENAMES
+        lines = fpath.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        idx = 0
+        while idx < len(lines):
+            raw_line = lines[idx].rstrip("\r\n")
+            line = raw_line.strip()
+            idx += 1
+            if not line or line.startswith("//") or line.startswith("#"):
+                continue
+            if line.startswith("---") and line.endswith("---"):
+                continue
 
-            top_cat = parts[0] if parts else "<root>"
-
-            for fn in filenames:
-                fpath = Path(dirpath) / fn
-                rel_posix = f"Text/{'/'.join(parts + [fn])}" if parts else f"Text/{fn}"
-                fn_lower = fn.lower()
-
-                if fn_lower.endswith(".resizer.txt"):
-                    _parse_resizer_file(fpath, corpus)
+            if line.startswith("r:") or line.startswith("sr:"):
+                corpus.regex_files[rel_posix] += 1
+                source = f"{rel_posix}:{idx}"
+                if is_version_file:
+                    corpus.drop_regex("version", source)
+                    corpus.skipped_files.append(f"{rel_posix}:{idx} (Version.txt regex)")
                     continue
-                if fn_lower.endswith(".font.txt"):
-                    _parse_font_file(fpath, corpus)
+                is_sr = line.startswith("sr:")
+                rest = line[3 if is_sr else 2 :].strip()
+
+                if rest.startswith('"') and split_quoted_assignment(rest) is None:
+                    combined = rest
+                    lookahead = idx
+                    while lookahead < len(lines) and lookahead < idx + 8:
+                        combined += "\n" + lines[lookahead].strip()
+                        lookahead += 1
+                        if split_quoted_assignment(combined) is not None:
+                            rest = combined
+                            idx = lookahead
+                            break
+
+                parsed_rx = split_quoted_assignment(rest)
+                if parsed_rx is None:
+                    corpus.drop_regex("assignment", source)
                     continue
-                if not fn_lower.endswith(".txt"):
-                    corpus.skipped_files.append(rel_posix)
+                pat, repl = parsed_rx
+                repl = unescape_xunity(repl)
+                norm_pat, norm_repl = normalize_dotnet_named_groups(pat, repl)
+                sig = (norm_pat, is_sr)
+                if sig in seen_regex:
+                    corpus.drop_regex("duplicate", source)
                     continue
-
-                is_version_file = fn_lower in VERSION_FILENAMES
-                lines = fpath.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-                idx = 0
-                while idx < len(lines):
-                    raw_line = lines[idx].rstrip("\r\n")
-                    line = raw_line.strip()
-                    idx += 1
-                    if not line or line.startswith("//") or line.startswith("#"):
-                        continue
-                    if line.startswith("---") and line.endswith("---"):
-                        continue
-
-                    if line.startswith("r:") or line.startswith("sr:"):
-                        if is_version_file:
-                            corpus.skipped_files.append(f"{rel_posix}:{idx} (Version.txt regex)")
-                            continue
-                        is_sr = line.startswith("sr:")
-                        rest = line[3 if is_sr else 2 :].strip()
-
-                        if rest.startswith('"') and split_quoted_assignment(rest) is None:
-                            combined = rest
-                            lookahead = idx
-                            while lookahead < len(lines) and lookahead < idx + 8:
-                                combined += "\n" + lines[lookahead].strip()
-                                lookahead += 1
-                                if split_quoted_assignment(combined) is not None:
-                                    rest = combined
-                                    idx = lookahead
-                                    break
-
-                        parsed_rx = split_quoted_assignment(rest)
-                        if parsed_rx is None:
-                            continue
-                        pat, repl = parsed_rx
-                        repl = unescape_xunity(repl)
-                        norm_pat, norm_repl = normalize_dotnet_named_groups(pat, repl)
-                        sig = (norm_pat, is_sr)
-                        if sig in seen_regex:
-                            continue
-                        seen_regex.add(sig)
-                        try:
-                            compiled = re.compile(norm_pat)
-                        except re.error as exc:
-                            corpus.regex_compile_errors.append(f"{rel_posix}:{idx}: {exc}")
-                            continue
-                        corpus.regex_rules.append(
-                            CompiledRegexRule(
-                                pattern_str=norm_pat,
-                                regex=compiled,
-                                replacement=norm_repl,
-                                is_splitter=is_sr,
-                                prefilter=extract_mandatory_prefilter(norm_pat),
-                            )
-                        )
-                        continue
-
-                    eq_split = split_unescaped_equals(raw_line)
-                    if eq_split is None:
-                        continue
-                    raw_k = eq_split[0].strip()
-                    raw_v = eq_split[1].strip()
-                    if not raw_k or not raw_v:
-                        continue
-                    if raw_k.startswith("/") and "changefontsize" in raw_v.lower():
-                        norm_p = normalize_hierarchy_path(raw_k)
-                        m_sz = _RE_CHANGE_FONT_SIZE.search(raw_v)
-                        if norm_p and m_sz:
-                            corpus.ui_resizer_rules.setdefault(norm_p, {})["font_size"] = int(m_sz.group(1))
-                        continue
-
-                    key = unescape_xunity(raw_k)
-                    val = unescape_xunity(raw_v)
-                    if not key or not val or not val.strip():
-                        continue
-                    _route_pair(
-                        corpus,
-                        top_cat,
-                        fn,
-                        key,
-                        val,
-                        lambda tgt, k, v, credit, prefer=top_cat == "0_MasterDB": _register_pair(
-                            corpus, tgt, k, v, is_credit=credit, prefer_master=prefer,
-                        ),
+                seen_regex.add(sig)
+                try:
+                    compiled = re.compile(norm_pat)
+                except (re.error, OverflowError, RecursionError) as exc:
+                    corpus.drop_regex("invalid_pattern", source)
+                    corpus.regex_compile_errors.append(f"{rel_posix}:{idx}: {exc}")
+                    continue
+                corpus.regex_rules.append(
+                    CompiledRegexRule(
+                        pattern_str=norm_pat,
+                        source=source,
+                        regex=compiled,
+                        replacement=norm_repl,
+                        is_splitter=is_sr,
+                        prefilter=extract_mandatory_prefilter(norm_pat),
                     )
+                )
+                continue
+
+            eq_split = split_unescaped_equals(raw_line)
+            if eq_split is None:
+                continue
+            raw_k, raw_v = eq_split
+            if not raw_k or not raw_v:
+                continue
+            if raw_k.startswith("/") and "changefontsize" in raw_v.lower():
+                norm_p = normalize_hierarchy_path(raw_k)
+                m_sz = _RE_CHANGE_FONT_SIZE.search(raw_v)
+                if norm_p and m_sz:
+                    corpus.ui_resizer_rules.setdefault(norm_p, {})["font_size"] = int(m_sz.group(1))
+                continue
+
+            key = unescape_xunity(raw_k)
+            val = unescape_xunity(raw_v)
+            if not key or not val or not val.strip():
+                continue
+            _register_pair(corpus, owners, tier, rel_posix, top_cat, key, val)
+
+    for key, value in corpus.global_map.items():
+        corpus.master_map.setdefault(key, value)
 
     text_id_path = other_dir / "text_id.txt"
     if text_id_path.is_file():

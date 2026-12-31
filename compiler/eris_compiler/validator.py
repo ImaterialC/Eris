@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from eris_compiler import master_deobfuscator as master
-from eris_compiler.guards import has_unexpanded_backreferences
+from eris_compiler.guards import has_unexpanded_backreferences, normalize_newlines, normalize_playername
 from eris_compiler.unityfs import is_font_bundle_compatible, parse_unityfs_header_bytes
 
 
@@ -391,6 +391,12 @@ def _validate_core_contents(
             continue
         if dict_file == "ui_paths.json" and isinstance(parsed, dict):
             ui_obj = parsed
+        if dict_file == "story.json" and isinstance(parsed, dict) and ui_obj:
+            wildcard = ui_obj.get("*", {})
+            if isinstance(wildcard, dict):
+                eager = {normalize_newlines(normalize_playername(k)) for k in wildcard}
+                if any(normalize_newlines(normalize_playername(k)) in eager for k in parsed):
+                    errors.append("[core] Duplicate wildcard UI and story fallback keys")
         _check_backrefs_in_obj(parsed, dict_file, backref_errors)
     errors.extend(backref_errors)
 
