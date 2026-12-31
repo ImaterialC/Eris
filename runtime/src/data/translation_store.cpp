@@ -301,6 +301,49 @@ bool TranslationStore::LoadConstTextJson(std::string_view jsonText, std::string*
     return true;
 }
 
+namespace {
+using View = std::string_view;
+
+View TrimLabel(View s) {
+    constexpr View wide = u8"\u3000";
+    while (!s.empty()) {
+        if (View(" \t\r\n").find(s.front()) != View::npos) s.remove_prefix(1);
+        else if (s.substr(0, wide.size()) == wide) s.remove_prefix(wide.size());
+        else break;
+    }
+    while (!s.empty()) {
+        if (View(" \t\r\n").find(s.back()) != View::npos) s.remove_suffix(1);
+        else if (s.size() >= wide.size() && s.substr(s.size() - wide.size()) == wide)
+            s.remove_suffix(wide.size());
+        else break;
+    }
+    return s;
+}
+
+size_t ColorPrefix(View s) {
+    constexpr View hex = "0123456789abcdefABCDEF";
+    if (s.size() < 8 || s[0] != '[' || s.substr(1, 6).find_first_not_of(hex) != View::npos) return 0;
+    if (s[7] == ']') return 8;
+    return s.size() >= 15 && s[7] == ',' && s[14] == ']' &&
+           s.substr(8, 6).find_first_not_of(hex) == View::npos ? 15 : 0;
+}
+
+std::string LabelNewlines(View s) {
+    std::string result;
+    result.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == 'n') {
+            ++i;
+            result += '\n';
+        } else if (s[i] == '\r') {
+            if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+            result += '\n';
+        } else result += s[i];
+    }
+    return result;
+}
+}  // namespace
+
 bool TranslationStore::LoadUIPathsJson(std::string_view jsonText, std::string* outError) {
     yyjson_doc* doc = ReadJson(jsonText, outError);
     if (!doc) return false;
@@ -340,6 +383,18 @@ bool TranslationStore::LoadUIPathsJson(std::string_view jsonText, std::string* o
                     std::string_view(yyjson_get_str(trVal), yyjson_get_len(trVal)));
                 if (origJp.empty() || tr.empty()) continue;
 
+                if (uiPath == "*") {
+                    // Some files pad the left side of '='. Explicit keys always
+                    // replace these aliases, independent of JSON member order.
+                    const View bare = TrimLabel(origJp);
+                    if (!bare.empty() && bare.size() != origJp.size()) {
+                        std::string alias(bare);
+                        if (!storyFallback_.empty()) storyFallback_.erase(alias);
+                        if (pathMap.try_emplace(std::move(alias), TrimLabel(tr)).second)
+                            ++uiPathEntryCount_;
+                    }
+                    if (!storyFallback_.empty()) storyFallback_.erase(origJp);
+                }
                 auto [_, inserted] = pathMap.insert_or_assign(std::move(origJp), std::move(tr));
                 if (inserted) ++uiPathEntryCount_;
             }
@@ -361,6 +416,10 @@ bool TranslationStore::LoadStoryDictJson(std::string_view jsonText, std::string*
     }
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    const auto wildcard = uiPaths_.find("*");
+    auto inUI = [&](const std::string& key) {
+        return wildcard != uiPaths_.end() && wildcard->second.count(key);
+    };
     yyjson_obj_iter it = yyjson_obj_iter_with(root);
     yyjson_val* key = nullptr;
     while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
@@ -373,10 +432,15 @@ bool TranslationStore::LoadStoryDictJson(std::string_view jsonText, std::string*
             std::string_view(yyjson_get_str(val), yyjson_get_len(val)));
         if (origJp.empty() || tr.empty()) continue;
 
-        storyFallback_[origJp] = tr;
+        if (!inUI(origJp)) storyFallback_[origJp] = tr;
+        const View bare = TrimLabel(origJp);
+        if (!bare.empty() && bare.size() != origJp.size()) {
+            std::string alias(bare);
+            if (!inUI(alias)) storyFallback_.try_emplace(std::move(alias), TrimLabel(tr));
+        }
         std::string stripped = text::StripRubyAndTags(origJp);
-        if (!stripped.empty() && stripped != origJp) {
-            storyFallback_[std::move(stripped)] = std::move(tr);
+        if (!stripped.empty() && stripped != origJp && !inUI(stripped)) {
+            storyFallback_.try_emplace(std::move(stripped), std::move(tr));
         }
     }
 
@@ -716,40 +780,57 @@ size_t TranslationStore::ConstTextCount() const {
 bool TranslationStore::TranslateUIPath(const std::string& hierarchyPath,
                                        const std::string& origJp,
                                        std::string& outTranslated) const {
-    if (hierarchyPath.empty() && origJp.empty()) return false;
     std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto lookup = [&](const auto& dict, const std::string& key) {
+        auto it = dict.find(key);
+        if (it == dict.end() || it->second.empty()) return false;
+        outTranslated = it->second;
+        return true;
+    };
+    auto exact = [&](const auto& dict, const std::string& key) {
+        return !key.empty() && (lookup(dict, key) ||
+            ((key.find('\r') != key.npos || key.find("\\n") != key.npos) &&
+             lookup(dict, LabelNewlines(key))));
+    };
+    if (!hierarchyPath.empty() && hierarchyPath != "*") {
+        auto path = uiPaths_.find(hierarchyPath);
+        if (path != uiPaths_.end() && (exact(path->second, origJp) || lookup(path->second, "")))
+            return true;
+    }
+    auto wildcard = uiPaths_.find("*");
+    if (origJp.empty() || wildcard == uiPaths_.end()) return false;
+    const auto& dict = wildcard->second;
+    if (exact(dict, origJp)) return true;
 
-    if (!hierarchyPath.empty()) {
-        auto pIt = uiPaths_.find(hierarchyPath);
-        if (pIt != uiPaths_.end()) {
-            if (!origJp.empty()) {
-                auto jIt = pIt->second.find(origJp);
-                if (jIt != pIt->second.end() && !jIt->second.empty()) {
-                    outTranslated = jIt->second;
-                    return true;
-                }
-            }
-            auto dIt = pIt->second.find("");
-            if (dIt != pIt->second.end() && !dIt->second.empty()) {
-                outTranslated = dIt->second;
-                return true;
-            }
-        }
+    View original(origJp);
+    View core = TrimLabel(original);
+    if (core.empty()) return false;
+    auto restore = [&](View whole, View middle) {
+        const size_t offset = middle.data() - whole.data();
+        outTranslated.insert(0, whole.substr(0, offset));
+        outTranslated.append(whole.substr(offset + middle.size()));
+    };
+    if (core.size() != original.size() && exact(dict, std::string(core))) {
+        restore(original, core);
+        return true;
     }
 
-    // Global wildcard "*" UI fallback (strictly keyed by origJp; never default "").
-    if (!origJp.empty()) {
-        auto wIt = uiPaths_.find("*");
-        if (wIt != uiPaths_.end()) {
-            auto jIt = wIt->second.find(origJp);
-            if (jIt != wIt->second.end() && !jIt->second.empty()) {
-                outTranslated = jIt->second;
-                return true;
-            }
-        }
+    const size_t prefix = ColorPrefix(core);
+    const bool wrapped = prefix && core.size() >= prefix + 3 && core.find("[-]") == core.size() - 3;
+    View inner = wrapped ? core.substr(prefix, core.size() - prefix - 3) : core;
+    View bare = TrimLabel(inner);
+    if (bare.empty()) return false;
+    bool found = wrapped && exact(dict, std::string(inner));
+    if (!found) {
+        found = wrapped && bare.size() != inner.size() && exact(dict, std::string(bare));
+        if (!found && (bare.find("[rub:") != View::npos || bare.find("[dot]") != View::npos))
+            found = exact(dict, text::StripRubyAndTags(bare));
+        if (!found) return false;
+        restore(inner, bare);
     }
-
-    return false;
+    if (wrapped && !ColorPrefix(TrimLabel(outTranslated))) restore(core, inner);
+    restore(original, core);
+    return true;
 }
 
 size_t TranslationStore::UIPathEntryCount() const {

@@ -232,7 +232,9 @@ bool Apply(const std::vector<Page>& pages, const config::RuntimeConfig& cfg) {
     std::vector<Edit> staged;
     std::unordered_set<Str*> destinations;
     auto translate = [&](const std::string& input, std::string output) {
-        if (output.empty()) store.TranslateStoryFallback(input,output);
+        // Short story keys live only in the common wildcard dictionary.
+        if (output.empty() && !store.TranslateUIPath("*", input, output))
+            store.TranslateStoryFallback(input, output);
         return output;
     };
     auto stage = [&](const Slot& slot, std::string out) {

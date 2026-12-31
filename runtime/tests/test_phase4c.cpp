@@ -115,6 +115,36 @@ int main() {
     regex.enabled = false;
     assert(!regex.Translate("あと12日有効", out));
 
+    modules::UiRegex splitter;
+    assert(splitter.Load(R"json([
+        {"literals":["「","」のEX装備"],"captures":[[".","+",false]],"prefilter":"」の",
+         "start":true,"end":true,"is_splitter":true,"replacement":"Ex Equipment of \"$1\""},
+        {"literals":["エリア「","」に挑戦しますか？"],"captures":[[".","+",false]],"prefilter":"エリ",
+         "start":true,"end":true,"is_splitter":true,"replacement":"Challenge $1?"},
+        {"literals":["名前",""],"captures":[["u:30423093","{2,3}",false]],"prefilter":"名前",
+         "start":true,"end":true,"replacement":"Name $1"},
+        {"literals":["衣装",""],"captures":[[".","{1,}",false,"（","）"]],"prefilter":"衣装",
+         "start":true,"end":true,"replacement":"Costume $1"},
+        {"literals":["無効",""],"captures":[["u:ffff0000","{1,65}",false]],"prefilter":"無効",
+         "start":true,"end":true,"replacement":"bad"}
+    ])json"));
+    auto lookup=[](const std::string& jp,std::string& en) {
+        if (jp=="ペコリーヌ") en="Pecorine";
+        else if (jp=="不正") en="Extra {0}";
+        else if (jp=="あい") en="AI";
+        else return false;
+        return true;
+    };
+    assert(splitter.Translate("「ペコリーヌ」のEX装備",out,lookup) && out=="Ex Equipment of \"Pecorine\"");
+    assert(splitter.Translate("エリア「「ペコリーヌ」のEX装備」に挑戦しますか？",out,lookup) &&
+           out=="Challenge Ex Equipment of \"Pecorine\"?");
+    assert(splitter.Translate("エリア「不正」に挑戦しますか？",out,lookup) && out=="Challenge 不正?");
+    assert(splitter.Translate("名前あい",out,lookup) && out=="Name あい");
+    assert(!splitter.Translate("名前あ",out) && !splitter.Translate("名前あいうえ",out));
+    assert(!splitter.Translate("名前アイ",out) && !splitter.Translate("無効あ",out));
+    assert(splitter.Translate("衣装（夏）",out) && out=="Costume （夏）");
+    assert(!splitter.Translate("衣装夏",out));
+
     modules::UnitSearchAlias aliases;
     assert(aliases.Load(R"({"コッコロ":["Kokkoro","Mama"],"別":["mama"]})"));
     assert(aliases.Matches("コッコロ","KOK") && aliases.Matches("別","Mama"));

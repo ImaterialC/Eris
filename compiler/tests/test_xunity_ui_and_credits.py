@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from eris_compiler.builders.assets import FontRegistry
+from eris_compiler.builders.stories import build_stories
 from eris_compiler.builders.ui_and_const import build_const_text, build_text_settings, build_ui_paths
 from eris_compiler.guards import has_unexpanded_backreferences, validate_placeholder_parity
 from eris_compiler.xunity_parser import (
@@ -14,20 +15,54 @@ from eris_compiler.xunity_parser import (
 )
 
 
-def test_shared_labels_keep_const_and_wildcard_routes(tmp_path: Path) -> None:
+def test_all_labels_keep_const_and_wildcard_routes(tmp_path: Path) -> None:
     text = tmp_path / "Text"
     (text / "Item").mkdir(parents=True)
     (text / "Item/Growsphere.txt").write_text("閉じる=Close\n装備品=Equipment\n", encoding="utf-8")
     (text / "en_story_titles.txt").write_text("オープニング=Opening\nあ=A\n物語=Story\n", encoding="utf-8")
+    (text / "Opening Screen menu.txt").write_text("キャンセル=Cancel\n", encoding="utf-8")
     corpus = parse_translation_corpus(tmp_path)
     matcher = corpus.build_regex_matcher()
-    src = {"1755012092": "閉じる", "2005664118": "オープニング", "99999": "物語"}
+    src = {"1755012092": "閉じる", "2005664118": "オープニング", "99999": "物語", "99998": "キャンセル"}
     _, matched, _ = build_const_text(src, None, corpus, matcher, tmp_path)
     build_ui_paths(None, matched, corpus, matcher, tmp_path)
     assert corpus.master_map["閉じる"] == "Close"
     assert matched == set(src.values())
     wildcard = json.loads((tmp_path / "ui_paths.json").read_text(encoding="utf-8"))["*"]
-    assert wildcard == {"閉じる": "Close", "オープニング": "Opening"}
+    assert wildcard == {
+        "閉じる": "Close", "オープニング": "Opening", "キャンセル": "Cancel", "装備品": "Equipment", "物語": "Story",
+    }
+
+
+def test_global_priority_and_lazy_story_dedup(tmp_path: Path) -> None:
+    long_line = "長い物語" * 12
+    files = {
+        "Event/8/dialogue.txt": f"はい=Yes\n{long_line}=Long story\n",
+        "Item/item.txt": "装備品=Gear\n",
+        "0_MasterDB/items.txt": "装備品=Equipment\n",
+        "Event/menu.txt": '装備品=Equip\n 全段階合計[-]= Total Score: \n引用="Quoted"\n',
+    }
+    for filename, content in files.items():
+        path = tmp_path / "Text" / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    corpus = parse_translation_corpus(tmp_path)
+    assert corpus.master_map["装備品"] == "Equipment"
+    assert corpus.ui_map["装備品"] == "Equip" and sum(corpus.conflicts.values()) == 2
+    assert corpus.ui_map["引用"] == '"Quoted"'
+    assert corpus.ui_map[" 全段階合計[-]"] == " Total Score: "
+    assert corpus.lookup("全段階合計[-]") == "Total Score:"
+    matcher = corpus.build_regex_matcher()
+    keys: set[str] = set()
+    build_ui_paths(None, set(), corpus, matcher, tmp_path, keys)
+    assert "はい" in keys and long_line not in keys
+    build_stories(tmp_path, None, corpus, matcher, [], "uncovered", tmp_path, wildcard_keys=keys)
+    assert json.loads((tmp_path / "story.json").read_bytes()) == {long_line: "Long story"}
+    dump = tmp_path / "dumped_stories/storytimeline_100101001.json"
+    dump.parent.mkdir()
+    dump.write_text(json.dumps({"text_block_list": [{"text": long_line}]}), encoding="utf-8")
+    result = build_stories(tmp_path, tmp_path, corpus, matcher, [], "uncovered", tmp_path, wildcard_keys=keys)
+    assert result.covered_jp_lines == 1 and result.story_dict_count == 0
 
 
 def test_credits_preserved_and_legacy_files_skipped(tmp_path: Path) -> None:
@@ -46,7 +81,7 @@ def test_credits_preserved_and_legacy_files_skipped(tmp_path: Path) -> None:
 
     corpus = parse_translation_corpus(en_root)
     assert "■ご注意■" in corpus.credit_keys
-    assert corpus.ui_map["■ご注意■"] == "Priconne TL Team"
+    assert corpus.ui_map["■ご注意■"] == " Priconne TL Team"
     assert "Cornelia" in corpus.ui_map["■未成年（１８歳未満）の方へ■"]
     assert "ヒヨリ" not in corpus.global_map
     assert any("OLD_MasterDB" in s for s in corpus.skipped_files)

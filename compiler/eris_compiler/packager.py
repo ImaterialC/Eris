@@ -230,16 +230,6 @@ def build_pack(
         master_res = build_master(
             extraction.dumped_master, extraction.resolved_hashes, baseline_hashes, corpus, regex_matcher, core_dir
         )
-        story_res = build_stories(
-            en_root,
-            effective_dumps,
-            corpus,
-            regex_matcher,
-            fonts_res.rerouted_story_bundles,
-            opts.effective_story_fallback_mode,
-            core_dir,
-            story_sources=story_sources,
-        )
         ui_res = build_ui_and_const(
             effective_dumps,
             corpus,
@@ -249,13 +239,26 @@ def build_pack(
             core_dir,
         )
 
+        story_res = build_stories(
+            en_root,
+            effective_dumps,
+            corpus,
+            regex_matcher,
+            fonts_res.rerouted_story_bundles,
+            opts.effective_story_fallback_mode,
+            core_dir,
+            story_sources=story_sources,
+            wildcard_keys=ui_res.wildcard_keys,
+        )
+
         # 5. Optional Textures tier.
         tex_counts = {"atlas_pngs": 0, "atlas_jsons": 0, "texture2d": 0}
         tex_dedup: list[dict[str, Any]] = []
         tex_quarantined: list[dict[str, Any]] = []
         tex_skipped: list[str] = []
         has_textures_tier = False
-        dynamic = build_dynamic(en_root, core_dir, corpus)
+        regex_audit: dict[str, Any] = {}
+        dynamic = build_dynamic(en_root, core_dir, corpus, regex_audit)
         scope_report = {}
         indexed = not opts.skip_textures and upstream_commit != "unknown" and not opts.effective_texture_test_mode
         if indexed:
@@ -474,6 +477,11 @@ def build_pack(
             "quarantined_ambiguous_textures": tex_quarantined,
             "skipped_text_files": corpus.skipped_files,
             "skipped_texture_files_count": len(tex_skipped),
+            "ui_regex_audit": regex_audit,
+            "literal_conflicts": [
+                dict(jp_key=key, winner_file=winner, loser_file=loser, count=count)
+                for (key, winner, loser), count in sorted(corpus.conflicts.items())
+            ],
             "regex_rules_loaded": len(corpus.regex_rules),
             "regex_compile_errors": corpus.regex_compile_errors,
         }

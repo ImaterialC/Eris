@@ -577,6 +577,12 @@ void ApplyStoryLabelSettings(Il2CppObject* lbl, const char* settingTag) {
     ApplyTextSettingsToLabel(lbl, info, !info.lastAppliedText.empty());
 }
 
+static bool LookupCapture(const std::string& value, std::string& translated) {
+    auto& store = data::TranslationStore::Instance();
+    return store.TranslateUIPath("*", value, translated) ||
+           store.TranslateStoryFallback(value, translated);
+}
+
 Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool isFromSetText) {
     if (!self || !inValue || inValue->length <= 0 || IsStoryLabel(self)) {
         return nullptr;
@@ -715,12 +721,12 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
             source = "const-id";
             targetText = std::move(cand);
             shouldTranslate = true;
-        } else if (hasJp && cfg.ui_regex && modules::Builtins().Regex().Translate(currentStr,cand) &&
+        } else if (hasJp && cfg.ui_regex && modules::Builtins().Regex().Translate(currentStr, cand, LookupCapture) &&
                    acceptCandidate(cand)) {
             source = "regex";
             targetText = std::move(cand);
             shouldTranslate = true;
-        } else if (hasJp && cfg.enable_story_translation && story::AllowUiFallback() &&
+        } else if (hasJp && story::AllowUiFallback() &&
                    store.TranslateStoryFallback(currentStr, cand) && acceptCandidate(cand)) {
             source = "story";
             targetText = std::move(cand);
@@ -996,8 +1002,8 @@ void Hook_UIText_set_text(Il2CppObject* self, Il2CppString* value, const void* m
             std::string translated;
             if (cfg.enable_ui_translation &&
                 (store.TranslateUIPath(path, orig, translated) ||
-                 (cfg.ui_regex && modules::Builtins().Regex().Translate(orig, translated)) ||
-                 (cfg.enable_story_translation && story::AllowUiFallback() && store.TranslateStoryFallback(orig, translated))) &&
+                 (cfg.ui_regex && modules::Builtins().Regex().Translate(orig, translated, LookupCapture)) ||
+                 (story::AllowUiFallback() && store.TranslateStoryFallback(orig, translated))) &&
                 !text::HasIntroducedPlaceholder(orig, translated)) {
                 store.RecordTranslatedOutput(translated);
                 if (translated != orig) {

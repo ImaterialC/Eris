@@ -5,9 +5,10 @@ from types import SimpleNamespace
 from PIL import Image
 
 from eris_compiler import cdn_texture_catalog as cdn
-from eris_compiler.builders.dynamic import compile_rule, compile_rules
+from eris_compiler.builders.dynamic import build_dynamic, compile_rule, compile_rules
 from eris_compiler.builders.textures import build_texture_index
 from eris_compiler.config import PackProfile
+from eris_compiler.xunity_parser import parse_translation_corpus
 
 
 def test_index_preserves_variants_and_only_packages_uv_by_default(tmp_path):
@@ -116,3 +117,25 @@ def test_event_regex_subset() -> None:
     assert all(r == compile_rule(r["pattern"], r["replacement"], False) for r in rows)
     assert not compile_rules("^(?:甲乙|丙丁){2}$", "x", False)
     assert not compile_rules("^(?:甲乙|丙丁|戊己)(?:一|二|三)$", "x", False)
+
+
+def test_splitter_ranges_and_audit(tmp_path):
+    rows = compile_rules(r"^名前([べ-ヺー＆＝]{2,11})(（.+）)?$", "$1$2", True)
+    assert len(rows) == 2 and rows[0]["captures"][0][0].startswith("u:")
+    assert rows[0]["captures"][0][1] == "{2,11}"
+    assert rows[0]["captures"][1] == [".", "{1,}", False, "（", "）"]
+    assert rows[1]["captures"][1] == [".", "{0}", False]
+    assert compile_rule(r"^名前([あ-ん]*)$", "$1", False)["captures"][0][1] == "{0,}"
+    assert not compile_rules(r"^名前([あ-ん]{1,65})$", "$1", False)
+    assert not compile_rules(r"^名前(（.+）)?(（.+）)?(（.+）)?(（.+）)?$", "$1", False)
+
+    text = tmp_path / "Text"
+    text.mkdir()
+    rule = 'sr:"^「(.+)」のEX装備$"=Ex Equipment of "$1"\n'
+    (text / "UI.txt").write_text(rule * 2 + 'r:"^名前(.*)+$"=$1\n', encoding="utf-8")
+    (text / "Version.txt").write_text(rule, encoding="utf-8")
+    audit = {}
+    build_dynamic(tmp_path, tmp_path, parse_translation_corpus(tmp_path), audit)
+    assert audit["total_parsed"] == 4 and audit["compiled_count"] == 1
+    assert audit["dropped_count"] == 3
+    assert audit["drop_reasons"] == {"duplicate": 1, "version": 1, "unsupported_structure": 1}
