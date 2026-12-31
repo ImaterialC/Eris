@@ -39,6 +39,8 @@ data class PackManifestCapabilities(
     @SerialName("scoped_textures") val scopedTextures: Boolean = false,
     @SerialName("scoped_texture_sha256") val scopedTextureSha: String? = null,
     @SerialName("scoped_texture_count") val scopedTextureCount: Int = 0,
+    @SerialName("story_timelines_pack") val storyTimelinesPack: Boolean = false,
+    @SerialName("story_timelines_sha256") val storyTimelinesSha: String? = null,
 )
 
 @Serializable

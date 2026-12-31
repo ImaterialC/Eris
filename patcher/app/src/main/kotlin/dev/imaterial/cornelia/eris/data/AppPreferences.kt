@@ -118,6 +118,9 @@ class AppPreferences(context: Context) {
     var delivery: Delivery
         get() = Delivery.valueOf(prefs.getString("delivery", null) ?: Delivery.SESSION.name)
         set(value) { prefs.edit().putString("delivery", value.name).apply() }
+    var useReleaseBundleForBulkTextures: Boolean
+        get() = prefs.getBoolean("useReleaseBundleForBulkTextures", true)
+        set(value) { prefs.edit().putBoolean("useReleaseBundleForBulkTextures", value).apply() }
     var textures: Boolean
         get() = prefs.getBoolean("textures", true)
         set(value) { prefs.edit().putBoolean("textures", value).apply() }

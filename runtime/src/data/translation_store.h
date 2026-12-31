@@ -140,6 +140,14 @@ public:
                                        std::string* outError = nullptr);
 
 private:
+    struct StoryPackEntry {
+        int32_t id;
+        uint32_t length;
+        uint64_t offset;
+    };
+    bool IndexStoryPack(const std::string& path);
+    const StoryPackEntry* FindPackedStory(int32_t id) const;  // Caller holds mutex_.
+    void IndexLooseStories(const std::string& storiesDir);
     void IndexStoriesDirectory(const std::string& storiesDir);
     void EnsureDumpThreadStarted();
     void DumpLoop();
@@ -162,6 +170,8 @@ private:
     std::unordered_map<std::string, std::string> storyFallback_;
 
     std::unordered_map<int32_t, std::string> storyPathIndex_;
+    std::string storyPackPath_;
+    std::vector<StoryPackEntry> storyPackEntries_;
     StoryTimeline activeStory_;
 
     TextSettings textSettings_;

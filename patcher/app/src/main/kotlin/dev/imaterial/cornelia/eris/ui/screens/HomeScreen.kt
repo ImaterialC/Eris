@@ -70,6 +70,9 @@ internal fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLi
     CollapsibleGradientCard("Texture downloads", initiallyExpanded = false) {
         ConfigFlag(vm, editable, "Fetch missing textures in game", Store.REMOTE)
         Text("Downloads use GitHub. Cached files remain available offline.")
+        Toggle("Use PriconneRe-TL release bundle for bulk downloads (> 1,000 files)",
+            vm.useReleaseBundleForBulkTextures, enabled) { vm.preferReleaseBundle(it) }
+        Text("Sets the default in the download dialog. Up to 1,000 missing files download in parallel automatically.")
         ResetFooter(Store.isCategoryCustomized(config, setOf(Store.REMOTE)), editable, vm::resetRemote)
         val indexed = (health.pack?.counts?.texturesIndex ?: 0) > 0
         val sync = enabled && vm.hasStorage && indexed

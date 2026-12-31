@@ -24,6 +24,7 @@ dependencies {
     implementation(libs.apksig)
     implementation(libs.bcprov)
     implementation(libs.bcpkix)
+    implementation(libs.coroutines.core)
     implementation(libs.okhttp)
     implementation(libs.okhttpDoh)
 

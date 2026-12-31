@@ -4,7 +4,9 @@
 #include "core/text_utils.h"
 #include "core/utf.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -122,6 +124,8 @@ void TranslationStore::Reset() {
         uiPathEntryCount_ = 0;
         storyFallback_.clear();
         storyPathIndex_.clear();
+        storyPackPath_.clear();
+        storyPackEntries_.clear();
         activeStory_ = StoryTimeline{};
         textSettings_.Clear();
         bundleIndex_.Clear();
@@ -553,20 +557,81 @@ bool TranslationStore::ParseStoryTimelineJson(std::string_view jsonText,
     return true;
 }
 
+static uint32_t ReadLE32(const unsigned char* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+bool TranslationStore::IndexStoryPack(const std::string& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = in.tellg();
+    if (size < 24 || size > (256 << 20)) return false;
+    unsigned char header[24];
+    if (!in.seekg(0).read(reinterpret_cast<char*>(header), sizeof(header)) ||
+        std::memcmp(header, "ERISST01", 8) != 0 || ReadLE32(header + 8) != 1 ||
+        ReadLE32(header + 16) != 0 || ReadLE32(header + 20) != 0) return false;
+    const uint32_t count = ReadLE32(header + 12);
+    const uint64_t dataStart = 24 + 16ULL * count;
+    if (count > 100000 || dataStart > static_cast<uint64_t>(size)) return false;
+    std::vector<unsigned char> table(16 * count);
+    if (count && !in.read(reinterpret_cast<char*>(table.data()), table.size())) return false;
+    std::vector<StoryPackEntry> entries;
+    entries.reserve(count);
+    uint32_t previous = 0;
+    uint64_t next = dataStart;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto* row = table.data() + 16 * i;
+        const uint32_t id = ReadLE32(row);
+        const uint32_t length = ReadLE32(row + 4);
+        const uint64_t offset = ReadLE32(row + 8) | (uint64_t(ReadLE32(row + 12)) << 32);
+        if (id <= previous || id > INT32_MAX || !length || length > (16U << 20) ||
+            offset != next || length > static_cast<uint64_t>(size) - offset) return false;
+        entries.push_back({static_cast<int32_t>(id), length, offset});
+        previous = id;
+        next += length;
+    }
+    if (next != static_cast<uint64_t>(size)) return false;
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    storyPackPath_ = path;
+    storyPackEntries_ = std::move(entries);
+    log::Info("[Store] Indexed %zu stories from stories/timelines.pack (lazy).", storyPackEntries_.size());
+    return true;
+}
+
+const TranslationStore::StoryPackEntry* TranslationStore::FindPackedStory(int32_t id) const {
+    const auto it = std::lower_bound(storyPackEntries_.begin(), storyPackEntries_.end(), id,
+        [](const StoryPackEntry& entry, int32_t key) { return entry.id < key; });
+    return it != storyPackEntries_.end() && it->id == id ? &*it : nullptr;
+}
+
 void TranslationStore::IndexStoriesDirectory(const std::string& storiesDir) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::is_directory(storiesDir, ec) || ec) return;
 
+    const auto pack = storiesDir + "/timelines.pack";
+    if (fs::exists(pack, ec)) {
+        if (fs::is_regular_file(pack, ec) && IndexStoryPack(pack)) return;
+        log::Warn("[Store] Invalid stories/timelines.pack directory. Trying loose stories.");
+    }
+    IndexLooseStories(storiesDir);
+}
+
+void TranslationStore::IndexLooseStories(const std::string& storiesDir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
     const std::string indexFile = storiesDir + "/index.json";
     if (fs::is_regular_file(indexFile, ec) && !ec) {
         std::string content = ReadWholeFile(indexFile);
         std::string err;
         if (LoadStoryIndexJson(content, storiesDir, &err)) {
-            log::Info("[Store] Indexed %zu stories from stories/index.json (lazy).", IndexedStoryCount());
-            return;
+            std::shared_lock<std::shared_mutex> lock(mutex_);
+            if (!storyPathIndex_.empty()) {
+                log::Info("[Store] Indexed %zu stories from stories/index.json (lazy).", storyPathIndex_.size());
+                return;
+            }
+        } else {
+            log::Warn("[Store] Failed to parse stories/index.json: %s. Falling back to directory scan.", err.c_str());
         }
-        log::Warn("[Store] Failed to parse stories/index.json: %s. Falling back to directory scan.", err.c_str());
     }
 
     std::unordered_map<int32_t, std::string> localIndex;
@@ -603,6 +668,8 @@ void TranslationStore::LoadAll(const std::string& modDir) {
         uiPathEntryCount_ = 0;
         storyFallback_.clear();
         storyPathIndex_.clear();
+        storyPackPath_.clear();
+        storyPackEntries_.clear();
         activeStory_ = StoryTimeline{};
     }
 
@@ -864,32 +931,42 @@ size_t TranslationStore::StoryFallbackCount() const {
 
 bool TranslationStore::HasStoryTimeline(int32_t storyId) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    return storyPathIndex_.find(storyId) != storyPathIndex_.end();
+    return FindPackedStory(storyId) || storyPathIndex_.find(storyId) != storyPathIndex_.end();
 }
 
 bool TranslationStore::LoadStoryTimeline(int32_t storyId) {
     std::string path;
+    StoryPackEntry packed{};
     {
         std::shared_lock<std::shared_mutex> lock(mutex_);
-        if (activeStory_.story_id == storyId && !activeStory_.blocks.empty()) {
-            return true;
+        if (activeStory_.story_id == storyId && !activeStory_.blocks.empty()) return true;
+        if (const auto* entry = FindPackedStory(storyId)) {
+            packed = *entry;
+            path = storyPackPath_;
+        } else {
+            const auto it = storyPathIndex_.find(storyId);
+            if (it == storyPathIndex_.end()) return false;
+            path = it->second;
         }
-        auto it = storyPathIndex_.find(storyId);
-        if (it == storyPathIndex_.end()) {
-            return false;
-        }
-        path = it->second;
-    }
-
-    const std::string content = ReadWholeFile(path);
-    if (content.empty()) {
-        log::Warn("[Store] Story timeline file empty or unreadable: '%s'", path.c_str());
-        return false;
     }
 
     StoryTimeline parsed;
     std::string err;
-    if (!ParseStoryTimelineJson(content, storyId, parsed, &err)) {
+    if (packed.length) {
+        std::ifstream in(path, std::ios::binary);
+        std::string content(packed.length, char(0));
+        if (!in.seekg(static_cast<std::streamoff>(packed.offset)).read(content.data(), packed.length) ||
+            !ParseStoryTimelineJson(content, storyId, parsed, &err)) {
+            log::Warn("[Store] Unreadable or invalid packed story %d: %s. Trying loose JSON.", storyId, err.c_str());
+            IndexLooseStories(std::filesystem::path(path).parent_path().string());
+            std::shared_lock<std::shared_mutex> lock(mutex_);
+            const auto it = storyPathIndex_.find(storyId);
+            if (it == storyPathIndex_.end()) return false;
+            path = it->second;
+            packed = {};
+        }
+    }
+    if (!packed.length && !ParseStoryTimelineJson(ReadWholeFile(path), storyId, parsed, &err)) {
         log::Warn("[Store] Failed to parse story %d ('%s'): %s", storyId, path.c_str(), err.c_str());
         return false;
     }
@@ -945,7 +1022,7 @@ void TranslationStore::ClearActiveStory() {
 
 size_t TranslationStore::IndexedStoryCount() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    return storyPathIndex_.size();
+    return storyPackPath_.empty() ? storyPathIndex_.size() : storyPackEntries_.size();
 }
 
 void TranslationStore::RecordTranslatedOutput(std::string_view translated) {

@@ -249,6 +249,7 @@ def build_pack(
             core_dir,
             story_sources=story_sources,
             wildcard_keys=ui_res.wildcard_keys,
+            format=opts.story_timelines_format,
         )
 
         # 5. Optional Textures tier.
@@ -323,6 +324,11 @@ def build_pack(
             "android_story_bundles": android_story_bundles,
             "full_stories": bool(opts.passthrough_story_bundles and android_story_bundles > 0),
         }
+        if opts.story_timelines_format == "pack":
+            capabilities.update(
+                story_timelines_pack=True,
+                story_timelines_sha256=_sha256_file(core_dir / "stories" / "timelines.pack"),
+            )
         if indexed:
             capabilities.update(texture_discovery_complete=scope_report["discovery"]["complete"],
                                 scoped_textures=True, scoped_texture_sha256=scope_report["sha256"],

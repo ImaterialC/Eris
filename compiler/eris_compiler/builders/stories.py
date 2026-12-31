@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -192,6 +193,31 @@ def _match_dumped_timeline(
     return payload
 
 
+STORY_HEADER = struct.Struct("<8sIIII")
+STORY_ENTRY = struct.Struct("<iIQ")
+MAX_STORIES = 100_000
+MAX_TIMELINE_BYTES = 16 << 20
+MAX_STORY_PACK_BYTES = 256 << 20
+
+
+def write_story_pack(path: Path, records: dict[int, bytes]) -> None:
+    count = len(records)
+    offset = STORY_HEADER.size + count * STORY_ENTRY.size
+    if count > MAX_STORIES or offset + sum(map(len, records.values())) > MAX_STORY_PACK_BYTES:
+        raise ValueError("Story pack exceeds runtime limits")
+    ids = sorted(records)
+    with path.open("wb") as out:
+        out.write(STORY_HEADER.pack(b"ERISST01", 1, count, 0, 0))
+        for sid in ids:
+            length = len(records[sid])
+            if not 0 < sid <= 2147483647 or not 0 < length <= MAX_TIMELINE_BYTES:
+                raise ValueError(f"Invalid timeline ID or length for {sid}")
+            out.write(STORY_ENTRY.pack(sid, length, offset))
+            offset += length
+        for sid in ids:
+            out.write(records[sid])
+
+
 def build_stories(
     en_root: Path,
     dumps_dir: Optional[Path],
@@ -202,8 +228,12 @@ def build_stories(
     out_dir: Path,
     story_sources: Optional[dict[str, Path]] = None,
     wildcard_keys: Optional[set[str]] = None,
+    format: str = "loose",
 ) -> StoryBuildResult:
-    """Compile story timelines into stories/ + stories/index.json and lean single-key story.json."""
+    """Compile the same timelines into loose files or a single indexed container."""
+    if format not in ("loose", "pack"):
+        raise ValueError(f"Unknown story timeline format: {format}")
+    records: dict[int, bytes] = {}
     stories_out_dir = out_dir / "stories"
     if stories_out_dir.is_dir():
         shutil.rmtree(stories_out_dir)
@@ -218,14 +248,15 @@ def build_stories(
 
     def _write_timeline(sid_str: str, payload: dict[str, Any]) -> None:
         sid_int = int(sid_str)
-        rel_path = story_relative_path(sid_str)
-        dest = stories_out_dir / rel_path
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
-        story_index[str(sid_int)] = rel_path
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if format == "pack":
+            records[sid_int] = raw
+        else:
+            rel_path = story_relative_path(sid_str)
+            dest = stories_out_dir / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+            story_index[str(sid_int)] = rel_path
         written_ids.add(sid_int)
 
     # Pass 1: Process dumped_stories/ if present (align redirected bundles or match dicts).
@@ -280,6 +311,8 @@ def build_stories(
         else:
             no_print.append(bpath.name)
 
+    if format == "pack":
+        write_story_pack(stories_out_dir / "timelines.pack", records)
     ordered_index = {k: story_index[k] for k in sorted(story_index.keys(), key=lambda x: int(x))}
     (stories_out_dir / "index.json").write_text(
         json.dumps(ordered_index, ensure_ascii=False, separators=(",", ":")),
@@ -310,7 +343,7 @@ def build_stories(
     )
 
     return StoryBuildResult(
-        timeline_count=len(ordered_index),
+        timeline_count=len(written_ids),
         story_dict_count=len(story_dict),
         covered_jp_lines=len(covered_jp),
         failed_bundles=failed_bundles,

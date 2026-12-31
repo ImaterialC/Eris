@@ -163,6 +163,7 @@ fun ErisApp(vm: ErisAppViewModel) {
             }
         }
         if (!intro) when {
+            vm.bulkOffer != null -> vm.bulkOffer?.let { BulkTextureDownloadDialog(vm, it) }
             vm.wizard -> PermissionWizardDialog(vm) { tab = Tab.Home }
             vm.importUri != null || vm.exportUri != null -> KeyFileDialog(vm, enabled)
             vm.conflict && enabled -> KeyConflictDialog(vm)

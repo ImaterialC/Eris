@@ -244,7 +244,10 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         }
     }
 
-    fun syncTextures(all: Boolean, progress: (PackProgress) -> Unit): Int {
+    suspend fun syncTextures(
+        all: Boolean, choose: suspend (TextureSync.BulkOffer) -> TextureSync.Choice,
+        progress: (PackProgress) -> Unit,
+    ): Int? {
         check(hasAccess())
         fun bytes(name: String) = requireNotNull(packFile(name)) { "Missing $name" }.use { it.readBytes() }
         val state = requireNotNull(installed()).state
@@ -259,7 +262,7 @@ class StorageAccessManager(private val context: Context, private val prefs: AppP
         val cache = if (mirror == null) ZipSafeExtractor.resolveSafeChild(media, "translations/textures/Cache")
             else File(context.cacheDir, "texture_sync")
         val index = requireNotNull(packFile(TextureSync.index(manifest))).use(TextureSync::readIndex)
-        return TextureSync.sync(manifest, index, sha, all, cache,
+        return TextureSync.sync(manifest, index, sha, all, cache, context.cacheDir, choose = choose,
             existing = { packFile("textures/Cache/$it") },
             publish = mirror?.let { it::publishTexture }, progress = progress)
     }

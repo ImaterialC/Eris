@@ -103,6 +103,11 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     val mismatchedMode: StorageMode? get() = game?.mode?.takeIf { it != mode }
     var delivery by mutableStateOf(prefs.delivery)
         private set
+    var useReleaseBundleForBulkTextures by mutableStateOf(prefs.useReleaseBundleForBulkTextures)
+        private set
+    var bulkOffer by mutableStateOf<TextureSync.BulkOffer?>(null)
+        private set
+    private var bulkAnswer: CompletableDeferred<TextureSync.Choice>? = null
     var textures by mutableStateOf(prefs.textures)
         private set
     var repos by mutableStateOf(prefs.repositories)
@@ -218,6 +223,10 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     private val permission = Shizuku.OnRequestPermissionResultListener { _, _ -> refresh() }
     private val binder = Shizuku.OnBinderReceivedListener { refresh() }
     private val disconnected = Shizuku.OnBinderDeadListener { refresh() }
+
+    private val textureCleanup = viewModelScope.launch(Dispatchers.IO) {
+        TextureSync.cleanupStaleUpdates(app.cacheDir)
+    }
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -497,17 +506,39 @@ class ErisAppViewModel(private val app: Application) : AndroidViewModel(app) {
     fun resetSwitch(id: String, label: String) = reset(label) { Store.resetModule(it, id) }
     fun resetRemote() = reset("Remote textures") { Store.resetCategory(it, setOf(Store.REMOTE)) }
 
+    fun preferReleaseBundle(value: Boolean) {
+        prefs.useReleaseBundleForBulkTextures = value
+        useReleaseBundleForBulkTextures = value
+    }
+
+    fun chooseTextureDownload(choice: TextureSync.Choice) {
+        bulkAnswer?.complete(choice)
+    }
+
+    private suspend fun askTextureDownload(offer: TextureSync.BulkOffer) = withContext(Dispatchers.Main) {
+        val answer = CompletableDeferred<TextureSync.Choice>()
+        bulkAnswer = answer
+        bulkOffer = offer
+        try {
+            answer.await()
+        } finally {
+            bulkOffer = null
+            bulkAnswer = null
+        }
+    }
+
     fun syncTextures(all: Boolean) = work(if (all) "Download all textures offline" else "Sync UI Atlases") {
+        textureCleanup.join()
         val count = packLock.withLock {
             withContext(Dispatchers.IO) {
-                val context = currentCoroutineContext()
-                storage.syncTextures(all) {
-                    context.ensureActive()
-                    progressEvents.value = it
-                }
+                storage.syncTextures(all, ::askTextureDownload) { progressEvents.value = it }
             }
+        } ?: return@work
+        message = when {
+            count > 0 -> "Downloaded $count files. Restart the game to refresh textures."
+            all -> "All textures are already cached offline."
+            else -> "UI atlases are up to date."
         }
-        message = if (count == 0) "Textures are up to date." else "Downloaded $count files. Restart the game to refresh textures."
     }
 
     fun resetMonsterModule() = reset("Monster Details") { Store.resetModule(it, Store.MONSTER) }

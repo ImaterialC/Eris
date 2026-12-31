@@ -71,6 +71,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override profile texture_collision_policy",
     )
     p_build.add_argument("--include-alpha-dir", action="store_true", help="Include Other/Alpha/ helper images")
+    p_build.add_argument("--story-timelines-format", choices=("loose", "pack"), default="loose")
     p_build.add_argument(
         "--passthrough-story-bundles",
         action="store_true",
@@ -172,6 +173,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             texture_collision_policy=args.texture_collision_policy,
             include_alpha_dir=args.include_alpha_dir,
             passthrough_story_bundles=args.passthrough_story_bundles,
+            story_timelines_format=args.story_timelines_format,
             skip_textures=args.skip_textures,
             texture_catalog=args.texture_catalog, cdn_dir=args.cdn_dir,
             fetch_cdn_texture_scopes=args.fetch_cdn_texture_scopes,

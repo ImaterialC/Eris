@@ -88,7 +88,9 @@ def _rotated_anchors(db_path: Path) -> Path:
     return anchors
 
 
-def generate_contract_fixture(out_dir: Path, schema_path: Optional[Path] = None) -> list[str]:
+def generate_contract_fixture(
+    out_dir: Path, schema_path: Optional[Path] = None, story_timelines_format: str = "loose",
+) -> list[str]:
     """Generate a deterministic synthetic pack covering every runtime/compiler contract and validate it."""
     if out_dir.is_dir():
         shutil.rmtree(out_dir)
@@ -205,6 +207,7 @@ def generate_contract_fixture(out_dir: Path, schema_path: Optional[Path] = None)
         extra_master_anchors=_rotated_anchors(db_path),
         version_override="0.0.0+fixture",
         emit_unpacked=unpacked_dir,
+        story_timelines_format=story_timelines_format,
     )
     report = build_pack(opts, verify_font_objects=False)
     errors = validate_pack(pack_out, schema_path=schema_path, require_credits=True, verify_font_objects=False)
@@ -230,9 +233,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Generate synthetic Eris contract fixture pack")
     parser.add_argument("--out", required=True, type=Path, help="Output directory (creates pack/ and unpacked/)")
     parser.add_argument("--schema", type=Path, default=None, help="Path to eris-pack.schema.json")
+    parser.add_argument("--story-timelines-format", choices=("loose", "pack"), default="loose")
     args = parser.parse_args()
 
-    errors = generate_contract_fixture(args.out, schema_path=args.schema)
+    errors = generate_contract_fixture(args.out, args.schema, args.story_timelines_format)
     if errors:
         for err in errors:
             print(f"[FAIL] {err}", file=sys.stderr)
