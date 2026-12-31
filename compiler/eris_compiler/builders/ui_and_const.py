@@ -12,9 +12,11 @@ from eris_compiler.guards import (
     has_unexpanded_backreferences,
     is_dynamic_ui_entry,
     is_short_or_kana_row,
+    normalize_newlines,
+    normalize_playername,
     validate_placeholder_parity,
 )
-from eris_compiler.xunity_parser import SHARED_UI_LABELS, ParsedCorpus, RegexMatcher
+from eris_compiler.xunity_parser import ParsedCorpus, RegexMatcher
 
 
 @dataclass
@@ -24,6 +26,7 @@ class UiAndConstResult:
     ui_path_entry_count: int
     text_settings_count: int
     text_id_overrides_applied: int
+    wildcard_keys: set[str] = field(default_factory=set)
     preserved_credit_keys: list[str] = field(default_factory=list)
     font_warnings: list[str] = field(default_factory=list)
 
@@ -86,6 +89,7 @@ def build_ui_paths(
     corpus: ParsedCorpus,
     regex_matcher: RegexMatcher,
     out_dir: Path,
+    wildcard_keys: Optional[set[str]] = None,
 ) -> tuple[int, int, list[str]]:
     """Emit compact ui_paths.json including global '*' fallback preserving all credit keys."""
     ui_out: dict[str, dict[str, str]] = {}
@@ -120,11 +124,18 @@ def build_ui_paths(
     wildcard: dict[str, str] = {}
     preserved_credits: list[str] = []
 
-    for jp_k, tr_v in sorted(corpus.ui_map.items()):
+    # Matching a ConstText ID adds an independent prefab route, even for
+    # multiline labels found only in a story file or via a regex.
+    candidates = dict(corpus.ui_map)
+    for raw in sorted(matched_const_jp):
+        jp = normalize_newlines(normalize_playername(raw))
+        if jp not in candidates:
+            tr = corpus.lookup(jp, regex_matcher=regex_matcher)
+            if tr and tr != jp:
+                candidates[jp] = tr
+    for jp_k, tr_v in sorted(candidates.items()):
         is_credit = jp_k in corpus.credit_keys
         if not is_credit:
-            if jp_k in matched_const_jp and jp_k not in SHARED_UI_LABELS:
-                continue
             if is_short_or_kana_row(jp_k) or is_dynamic_ui_entry("*", jp_k):
                 continue
         if not tr_v or not tr_v.strip() or has_unexpanded_backreferences(tr_v):
@@ -147,6 +158,8 @@ def build_ui_paths(
         json.dumps(ui_out, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8",
     )
+    if wildcard_keys is not None:
+        wildcard_keys.update(ui_out.get("*", {}))
     return len(ui_out), total_entries, preserved_credits
 
 
@@ -242,8 +255,9 @@ def build_ui_and_const(
     ct_count, matched_jp, overrides = build_const_text(
         dumped_const, etext_names, corpus, regex_matcher, out_dir
     )
+    wildcard_keys: set[str] = set()
     ui_paths, ui_entries, credits = build_ui_paths(
-        dumped_ui, matched_jp, corpus, regex_matcher, out_dir
+        dumped_ui, matched_jp, corpus, regex_matcher, out_dir, wildcard_keys
     )
     ts_count, font_warnings = build_text_settings(corpus, font_registry, default_font, out_dir)
 
@@ -253,6 +267,7 @@ def build_ui_and_const(
         ui_path_entry_count=ui_entries,
         text_settings_count=ts_count,
         text_id_overrides_applied=overrides,
+        wildcard_keys=wildcard_keys,
         preserved_credit_keys=credits,
         font_warnings=font_warnings,
     )
