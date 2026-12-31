@@ -57,13 +57,17 @@ struct TextSetting {
     bool ellipsis = false;
 };
 
+// Called only for translated NGUI labels. Explicit layout rules take priority.
+bool FitTranslatedLabel(TextSetting& setting, std::string_view path, int width, int height,
+                        int overflow, int maxLines);
+
 class TextSettings {
 public:
     void Clear();
     bool LoadFromJson(std::string_view jsonText, std::string* outError = nullptr);
     bool LoadFromFile(const std::string& filePath);
 
-    bool GetSetting(std::string_view hierarchyPath, TextSetting& outSetting) const;
+    bool GetSetting(std::string_view hierarchyPath, TextSetting& outSetting, std::string* matchedKey = nullptr) const;
     std::string GetGlobalFontName() const;
     bool HasAnySettings() const;
     size_t RuleCount() const;

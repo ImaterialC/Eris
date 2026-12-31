@@ -191,6 +191,17 @@ def build_text_settings(
         if rule:
             settings_out[path] = rule
 
+    # Only complete the two missing WidgetOff states when all three authored
+    # siblings agree. Preserve any upstream state-specific override.
+    shop = "_Game/UI Root/ViewsArea/View/ViewShop/Main/"
+    for tab in ("ExEquipmentShopTab/TabButton_7", "ConnectShopTab/TabButton_8"):
+        stem = f"SlideRight/AnchorRight/TabPos/PartsShopTab04/{tab}/State_"
+        normal, active = stem + "Normal/Label", stem + "Active/Label"
+        rule = settings_out.get(shop + normal)
+        if (rule and "font_size" in rule and rule == settings_out.get(shop + active)
+                and rule == settings_out.get(shop + "WidgetOff/" + normal)):
+            settings_out.setdefault(shop + "WidgetOff/" + active, dict(rule))
+
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "text_settings.json").write_text(
         json.dumps(settings_out, ensure_ascii=False, indent=2) + "\n",

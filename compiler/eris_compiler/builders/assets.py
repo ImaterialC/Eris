@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from eris_compiler.builders.nunito import NUNITO, convert_nunito
 from eris_compiler.builders.stories import _collect_story_bundles
 from eris_compiler.story_binary import _read_text_asset_bytes, parse_story_commands
 from eris_compiler.unityfs import inspect_unityfs_file, is_font_bundle_compatible
@@ -140,11 +141,22 @@ def build_fonts(
             })
             continue
 
-        fonts_out.mkdir(parents=True, exist_ok=True)
-        staged = fonts_out / entry.name
-        shutil.copy2(entry, staged)
+        # Older loaders enumerate only direct children of fonts/. Keep converted
+        # faces invisible to clients without whole-label coverage checks.
+        raw = entry.read_bytes()
+        pin = NUNITO.get(entry.name)
+        converted = pin and hashlib.sha256(raw).hexdigest() == pin[1]
+        if converted:
+            try:
+                raw = convert_nunito(entry.name, raw)
+            except Exception as exc:
+                result.skipped_fonts.append({"file": entry.name, "reason": f"Nunito conversion failed: {exc}"})
+                continue
+        staged = (fonts_out / "glyph-v1" if converted else fonts_out) / entry.name
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(raw)
         font_names: list[str] = []
-        if verify_font_objects:
+        if verify_font_objects or converted:
             has_font, font_names, err = _inspect_font_objects(staged)
             if not has_font:
                 result.skipped_fonts.append({"file": entry.name, "reason": err or "not a font bundle"})

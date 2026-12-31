@@ -459,6 +459,10 @@ struct RowPlan {
                 arrow = u'>';
             }
         }
+        // Choose the face before measuring. Include synthetic marker and padding
+        // so Wrap and the eventual row binding cannot select different fonts.
+        if (font != stock && !unity::fonts::CoversLabel(font, utf::Utf16ToUtf8(
+                (synthetic ? marker + u" " + source.substr(1) : source) + u" "))) return {};
         Metrics metrics{font, base.setting.fontSize, style, spacingX, {}};
         if (marker.empty() || !metrics.Prepare(source + u" " + marker + arrow)) return {};
         return policy::Wrap(source, block.shadow, marker, layout.width - 4,
