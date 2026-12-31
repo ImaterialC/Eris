@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from eris_compiler.builders.dynamic import compile_rule
+from eris_compiler.builders.dynamic import MAX_FILE, MAX_RULES, valid_rule
 from eris_compiler.builders.stories import (
     MAX_STORIES, MAX_STORY_PACK_BYTES, MAX_TIMELINE_BYTES, STORY_ENTRY, STORY_HEADER,
 )
@@ -136,6 +136,8 @@ def _validate_extensions(zf: zipfile.ZipFile, manifest: dict, errors: list[str])
         if file not in zf.namelist() and not caps.get(key) and key not in counts:
             continue
         try:
+            if key == "ui_regex" and zf.getinfo(file).file_size > MAX_FILE:
+                raise ValueError("Oversized UI regex payload")
             payload = json.loads(zf.read(file))
             scoped = key == "textures_index" and caps.get("scoped_textures") is True
             if scoped:
@@ -150,9 +152,8 @@ def _validate_extensions(zf: zipfile.ZipFile, manifest: dict, errors: list[str])
                         or counts["duplicate_textures"] != 0 or counts["texture2d"] != len(legacy["textures"])):
                     raise ValueError("Legacy texture count mismatch")
             if key == "ui_regex":
-                valid = isinstance(payload, list) and all(
-                    isinstance(r["is_splitter"], bool) and r == compile_rule(
-                        r["pattern"], r["replacement"], r["is_splitter"]) for r in payload)
+                valid = (isinstance(payload, list) and len(payload) <= MAX_RULES
+                         and all(valid_rule(r) for r in payload))
             elif key == "unit_aliases":
                 valid = isinstance(payload, dict) and all(
                     jp and isinstance(names, list) and names and all(isinstance(n, str) and n for n in names)

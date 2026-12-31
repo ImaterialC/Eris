@@ -2,6 +2,7 @@
 #include "hooks/texture_hook.h"
 #include "modules/registry.h"
 #include "hooks/monster_probe.h"
+#include "hooks/skill_detail_hook.h"
 #include "hooks/story_hook.h"
 
 #include "core/config.h"
@@ -157,7 +158,7 @@ struct TrackedLabelInfo {
     bool hasOrigLocalPos = false;
     Vector3 origLocalPos{};
     LabelLayoutSnapshot origLayout;
-    std::optional<MonsterRow> monster;
+    std::optional<DetailRow> detail;
 };
 
 struct StoryLabelState {
@@ -282,8 +283,11 @@ std::string ComputeHierarchyPath(Il2CppObject* component) {
 }
 
 bool IsDetailRow(std::string_view path) {
-    return path.find("PartsMonsterDetailTextPlate/") != path.npos &&
-           path.size() >= 12 && path.substr(path.size() - 12) == "/DetailLabel";
+    if (path.size() < 12 || path.substr(path.size() - 12) != "/DetailLabel") return false;
+    if (path.find("PartsMonsterDetailTextPlate/") != path.npos) return true;
+    return modules::Builtins().SkillStatus() == modules::Health::Ready &&
+           (path.find("PartsUnitSkillDetailTextPlate/") != path.npos ||
+            path.find("PartsUnitSkillDetailTextPlate(Clone)/") != path.npos);
 }
 
 bool ReadCustomLabelTextId(Il2CppObject* obj, int32_t& outCurId) {
@@ -378,16 +382,16 @@ void RestoreLayout(Il2CppObject* lbl, TrackedLabelInfo& info) {
     if (info.hasAppliedOffset && info.hasOrigLocalPos && p_Component_get_transform && p_Transform_set_localPosition) {
         if (auto trans = p_Component_get_transform(lbl, nullptr); metadata::IsUnityObjectAlive(trans)) {
             auto pos = info.origLocalPos;
-            if (info.monster && p_Transform_get_localPosition)
+            if (info.detail && p_Transform_get_localPosition)
                 pos.x = p_Transform_get_localPosition(trans, nullptr).x;
-            SetLabelPosition(trans, pos, info.monster.has_value());
+            SetLabelPosition(trans, pos, info.detail.has_value());
         }
         info.hasAppliedOffset = false;
     }
     info.hasAppliedSettings = false;
     info.hasOrigLocalPos = false;
     info.origLayout = {};
-    if (!info.monster) LayoutChange::Request(lbl);
+    if (!info.detail) LayoutChange::Request(lbl);
 }
 
 bool ApplyFontToLabel(Il2CppObject* lbl, void* customFont, bool& dirty, LabelLayoutSnapshot* snapshot = nullptr) {
@@ -430,7 +434,7 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
         return;
     }
     const auto cfg = config::Snapshot();
-    if (!info.monster && info.origLayout.valid && info.settingsEnabled != cfg.enable_text_settings)
+    if (!info.detail && info.origLayout.valid && info.settingsEnabled != cfg.enable_text_settings)
         RestoreLayout(lbl, info);
     info.settingsEnabled = cfg.enable_text_settings;
     CaptureLayout(lbl, info.origLayout);
@@ -439,8 +443,8 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
     const auto& L = metadata::Layout();
     data::TextSetting setting;
     bool hasSetting = false;
-    if (info.monster) {
-        setting = info.monster->setting;
+    if (info.detail) {
+        setting = info.detail->setting;
         hasSetting = true;
     } else if (cfg.enable_text_settings) {
         hasSetting = data::TranslationStore::Instance().GetTextSetting(info.hierarchyPath, setting);
@@ -451,7 +455,7 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
 
     bool dirty = false;
     void* font = nullptr;
-    if (cfg.enable_custom_font && (!info.monster || !info.monster->stockFont)) {
+    if (cfg.enable_custom_font && (!info.detail || !info.detail->stockFont)) {
         font = unity::fonts::GetFont(setting.font);
     }
     const bool bound = font && unity::fonts::CoversLabel(font, info.lastAppliedText) &&
@@ -537,10 +541,10 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
                 if (setting.hasOffsetX) pos.x += setting.offsetX;
                 if (setting.hasOffsetY) pos.y += setting.offsetY;
                 auto current = p_Transform_get_localPosition(trans, nullptr);
-                if (info.monster) pos.x = current.x;
+                if (info.detail) pos.x = current.x;
                 if (current.x != pos.x || current.y != pos.y) {
-                    SetLabelPosition(trans, pos, info.monster.has_value());
-                    if (info.monster) dirty = true;
+                    SetLabelPosition(trans, pos, info.detail.has_value());
+                    if (info.detail) dirty = true;
                 }
                 info.hasAppliedOffset = true;
             }
@@ -550,9 +554,9 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
     if (dirty && L.uiLabel_shouldBeProcessed) {
         *L.uiLabel_shouldBeProcessed.Ptr<bool>(lbl) = true;
     }
-    if (dirty && !info.monster) LayoutChange::Request(lbl);
+    if (dirty && !info.detail) LayoutChange::Request(lbl);
     info.hasAppliedSettings = info.hasAppliedSettings || dirty || info.hasAppliedOffset ||
-                              info.monster.has_value() || info.origLayout.fonts != nullptr;
+                              info.detail.has_value() || info.origLayout.fonts != nullptr;
 }
 
 void ApplyStoryLabelSettings(Il2CppObject* lbl, const char* settingTag) {
@@ -653,13 +657,15 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
                 info.constTextId = t_lastConstText.textId;
             }
         }
-        if (info.monster) {
-            if (currentStr == info.lastAppliedText && modules::Builtins().MonsterStatus() == modules::Health::Ready) {
+        if (info.detail) {
+            if (currentStr == info.lastAppliedText &&
+                (info.detail->skill ? modules::Builtins().SkillStatus() : modules::Builtins().MonsterStatus())
+                    == modules::Health::Ready) {
                 ApplyTextSettingsToLabel(self, info, true);
                 return nullptr;
             }
             RestoreLayout(self, info);
-            info.monster.reset();
+            info.detail.reset();
             info.lastAppliedText.clear();
         }
         if (info.hierarchyPath != path) {
@@ -788,13 +794,14 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
 void Hook_UIPanel_LateUpdate(Il2CppObject* self, const void* method) {
     texture::Tick();
     monster::PanelTick();
+    skill::PanelTick();
     metadata::TickVersion();
     graphics::MaintainMenuFps();
     if (o_UIPanel_LateUpdate) o_UIPanel_LateUpdate(self, method);
 }
 
 void Hook_UILabel_OnDisable(Il2CppObject* self, const void* method) {
-    BindMonsterRow(self, {}, nullptr);
+    BindDetailRow(self, {}, nullptr);
     if (o_UILabel_OnDisable) o_UILabel_OnDisable(self, method);
 }
 
@@ -886,12 +893,12 @@ void Hook_UILabel_ProcessText2(Il2CppObject* self, bool legacyMode, bool full, c
         if (it == g_trackedLabels.end() || it->second.cachedPtr != cached) return;
         auto& info = it->second;
         // Monster plates can reset position or width even without size drift.
-        if (info.hasAppliedSettings && (drift || info.monster)) {
+        if (info.hasAppliedSettings && (drift || info.detail)) {
             auto current = *L.uiLabel_text.Ptr<Il2CppString*>(self);
             if (current && info.lastAppliedText == api::StringToUtf8(current))
                 ApplyTextSettingsToLabel(self, info, true);
         }
-        if (!trace || info.monster) return;
+        if (!trace || info.detail) return;
         record.path = info.hierarchyPath;
         record.source = info.provenance;
         record.id = info.constTextId;
@@ -909,7 +916,7 @@ void Hook_UILabel_set_text(Il2CppObject* self, Il2CppString* value, const void* 
     const auto& L = metadata::Layout();
     LayoutChange changes(self);
     Il2CppString* curText = L.uiLabel_text ? *L.uiLabel_text.Ptr<Il2CppString*>(self) : nullptr;
-    if (!value || value->length <= 0) BindMonsterRow(self, {}, nullptr);
+    if (!value || value->length <= 0) BindDetailRow(self, {}, nullptr);
     else {
         if (Il2CppString* newText = EvaluateLabelText(self, value, true)) {
             value = newText;
@@ -927,7 +934,7 @@ void Hook_CustomUILabel_set_text(Il2CppObject* self, Il2CppString* value, const 
     const auto& L = metadata::Layout();
     LayoutChange changes(self);
     Il2CppString* curText = L.uiLabel_text ? *L.uiLabel_text.Ptr<Il2CppString*>(self) : nullptr;
-    if (!value || value->length <= 0) BindMonsterRow(self, {}, nullptr);
+    if (!value || value->length <= 0) BindDetailRow(self, {}, nullptr);
     else {
         if (Il2CppString* newText = EvaluateLabelText(self, value, true)) {
             value = newText;
@@ -1152,7 +1159,12 @@ bool DetailPositionValid(void* label) {
     return pos.x >= -11 && pos.x <= -9 && pos.y >= -1 && pos.y <= 1;
 }
 
-void BindMonsterRow(void* label, const std::string& value, const MonsterRow* style) {
+bool TranslateSkill(const std::string& key, std::string& translated) {
+    return data::TranslationStore::Instance().TranslateUIPath("*", key, translated) ||
+           modules::Builtins().Regex().Translate(key, translated, LookupCapture);
+}
+
+void BindDetailRow(void* label, const std::string& value, const DetailRow* style) {
     if (!label) return;
     if (style && config::Snapshot().enable_custom_font) unity::fonts::EnsureLoaded();
     auto lbl = static_cast<Il2CppObject*>(label);
@@ -1165,18 +1177,18 @@ void BindMonsterRow(void* label, const std::string& value, const MonsterRow* sty
     if (!style || value.empty() || !metadata::IsUnityObjectAlive(lbl)) return;
     auto& info = g_trackedLabels[lbl];
     info.cachedPtr = metadata::GetUnityCachedPtr(lbl);
-    info.monster = *style;
+    info.detail = *style;
     info.lastAppliedText = value;
     ApplyTextSettingsToLabel(lbl, info, true);
 }
 
-void FinishMonsterRow(void* label, bool active) {
+void FinishDetailRow(void* label, bool active) {
     auto lbl = static_cast<Il2CppObject*>(label);
     if (!metadata::IsUnityObjectAlive(lbl)) return;
     {
         std::lock_guard<std::mutex> lock(g_trackedMutex);
         auto it = g_trackedLabels.find(lbl);
-        if (it == g_trackedLabels.end() || !it->second.monster ||
+        if (it == g_trackedLabels.end() || !it->second.detail ||
             it->second.cachedPtr != metadata::GetUnityCachedPtr(lbl)) return;
         const auto& L = metadata::Layout();
         auto text = L.uiLabel_text ? *L.uiLabel_text.Ptr<Il2CppString*>(lbl) : nullptr;
@@ -1248,9 +1260,9 @@ bool BindSearch() {
     return false;
 }
 void LoadTextModules() {
-    auto read=[](const char* file) {
+    auto read=[](const char* file,std::streamoff limit=8*1024*1024) {
         std::ifstream in(config::GetTranslationsDirectory()+"/"+file,std::ios::binary|std::ios::ate);
-        if (!in || in.tellg()>8*1024*1024) return std::string{};
+        if (!in || in.tellg()>limit) return std::string{};
         in.seekg(0);
         return std::string(std::istreambuf_iterator<char>(in),{});
     };
@@ -1258,7 +1270,7 @@ void LoadTextModules() {
     auto cfg=config::Snapshot();
     r.Regex().enabled=cfg.ui_regex && cfg.ui_regex_valid;
     r.Aliases().enabled=cfg.unit_search_alias && cfg.unit_search_alias_valid;
-    r.Regex().Load(read("ui_regex.json"));
+    r.Regex().Load(read("ui_regex.json",modules::UiRegex::MaxFile));
     if (r.Aliases().Load(read("unit_aliases.json")) && r.Aliases().enabled)
         r.Aliases().bound=BindSearch();
     log::Info("[Modules] ui_regex loaded=%d alias data=%d search bound=%d",

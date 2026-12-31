@@ -32,7 +32,7 @@ Layout Fit(int viewport, int requested, int size, float spacingY) {
 }
 
 std::vector<Row> Wrap(std::u16string_view source, bool shadow, std::u16string_view marker,
-                      int width, const Measure& measure, char16_t arrow) {
+                      int width, const Measure& measure, char16_t arrow, bool strict) {
     std::vector<Row> rows;
     if (source.empty() || marker.empty() || width <= 0) return {};
     bool synthetic = shadow && source.front() == u'・';
@@ -87,6 +87,7 @@ std::vector<Row> Wrap(std::u16string_view source, bool shadow, std::u16string_vi
                 used += advance;
                 if (!heading && c == u'-') split = pos + 1;
             }
+            if (strict && pos < line.size() && !split) return {};
             if (pos < line.size() && split) pos = split;
             if (!pos && !line.empty()) return {};
             auto chunk = line.substr(0, pos);

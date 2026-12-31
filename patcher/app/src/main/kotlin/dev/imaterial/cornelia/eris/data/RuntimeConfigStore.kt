@@ -55,6 +55,7 @@ object RuntimeConfigStore {
         return ScopeEdit(expected, JsonObject(root + (SCOPES to block)))
     }
 
+    const val SKILL = "mod_skill_detail"
     const val REGEX = "mod_ui_regex"
     const val ALIAS = "mod_unit_search_alias"
     const val REMOTE = "enable_remote_textures"
@@ -96,6 +97,7 @@ object RuntimeConfigStore {
         put("log_level", "info")
         putJsonObject("modules") {
             put(STORY, storyDefaults)
+            putJsonObject(SKILL) { put("enabled", true) }
             putJsonObject(REGEX) { put("enabled", true) }
             putJsonObject(ALIAS) { put("enabled", true) }
             putJsonObject(MONSTER) {
@@ -216,7 +218,7 @@ object RuntimeConfigStore {
         require(story == null || story is JsonObject)
         val monster = (modules as? JsonObject)?.get(MONSTER)
         require(monster == null || monster is JsonObject)
-        for (id in listOf(REGEX, ALIAS)) {
+        for (id in listOf(REGEX, ALIAS, SKILL)) {
             val block = (modules as? JsonObject)?.get(id)
             require(block == null || block is JsonObject)
         }
@@ -227,7 +229,7 @@ object RuntimeConfigStore {
         (root.fields(id)["enabled"] ?: JsonPrimitive(true)) == JsonPrimitive(true)
 
     fun mergeSwitch(text: String?, id: String, enabled: Boolean): JsonObject {
-        require(id == REGEX || id == ALIAS)
+        require(id == REGEX || id == ALIAS || id == SKILL)
         val root = parse(text)
         return root.replaceFields(id, root.fields(id) + ("enabled" to JsonPrimitive(enabled)))
     }

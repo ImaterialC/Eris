@@ -1,11 +1,16 @@
 import json
+import os
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 
 from eris_compiler import cdn_texture_catalog as cdn
-from eris_compiler.builders.dynamic import build_dynamic, compile_rule, compile_rules
+from eris_compiler.builders.dynamic import (
+    build_dynamic, compile_rule, compile_rules, index_rules, valid_rule,
+)
 from eris_compiler.builders.textures import build_texture_index
 from eris_compiler.config import PackProfile
 from eris_compiler.xunity_parser import parse_translation_corpus
@@ -139,3 +144,40 @@ def test_splitter_ranges_and_audit(tmp_path):
     assert audit["total_parsed"] == 4 and audit["compiled_count"] == 1
     assert audit["dropped_count"] == 3
     assert audit["drop_reasons"] == {"duplicate": 1, "version": 1, "unsupported_structure": 1}
+
+
+def test_skill_rare_grams_preserve_order_and_legacy_validation():
+    rules = [compile_rule(r"^敵単体" + end + r"(\d+)$", "$1", False) for end in ("甲甲", "乙")]
+    rules.append(compile_rule(r"^第(\d+)話$", "Episode $1", False))
+    assert all(map(valid_rule, rules))
+    index_rules(rules)
+    assert [r["prefilter"] for r in rules] == ["体甲", "体乙", "第"]
+    assert all(map(valid_rule, rules))
+    assert not valid_rule(dict(rules[0], prefilter="敵甲"))
+    assert not valid_rule(dict(rules[0], literals=["敵単体甲", ""]))
+
+
+def test_skill_capacity_in_utf8_bytes():
+    pattern = "^敵単" + "a" * 4088 + "$"
+    assert compile_rule(pattern, "x" * 4096, False)
+    assert not compile_rule(pattern[:-1] + "a$", "x", False)
+    assert not compile_rule(pattern, "x" * 4097, False)
+    groups = "^自分" + r"(\d+)回" * 32
+    assert valid_rule(compile_rule(groups + "$", "$32", False))
+    assert not compile_rule(groups + r"(\d+)$", "$33", False)
+
+
+def test_units_corpus_f365642(tmp_path):
+    root = os.getenv("ERIS_F365642_EN")
+    if not root:
+        pytest.skip("Set ERIS_F365642_EN to the pinned Translation/en directory")
+    en = Path(root)
+    assert len(list((en / "Text/0_MasterDB/Units").glob("*.txt"))) == 377
+    audit = {}
+    build_dynamic(en, tmp_path, parse_translation_corpus(en), audit)
+    assert audit["units"] == dict(compiled_count=1315, dropped_count=0, drop_reasons={},
+                                  max_pattern_bytes=715, max_replacement_bytes=658, max_captures=8)
+    rows = json.loads((tmp_path / "ui_regex.json").read_text(encoding="utf-8"))
+    buckets = Counter(r["prefilter"] for r in rows)
+    assert max(buckets.values()) <= 22
+    assert not any(buckets[g] for g in ("敵単", "自分", "範囲"))

@@ -4,6 +4,7 @@
 #include "core/utf.h"
 #include "data/translation_store.h"
 #include "hooks/ui_hook.h"
+#include "hooks/detail_metrics.h"
 #include "modules/registry.h"
 #include "unity/font_manager.h"
 
@@ -44,10 +45,9 @@ ProbeFilter g_filter;
 std::mutex g_dbMutex;
 DbRingBuffer g_dbRing;
 
-FieldOffset detailText, sizes, panel, clip, useFloat, floatX, floatY;
+FieldOffset detailText, sizes;
+using namespace detail_ui;
 namespace policy = modules::monster;
-Method hasCharacter, requestCharacters, characterInfo;
-FieldOffset characterWidth, fontStyle, pivot;
 bool unityController = false;
 
 bool LiveController(Object* controller) {
@@ -201,11 +201,6 @@ struct Scope {
 };
 
 template<class T>
-T Read(const void* owner, FieldOffset field, T fallback = {}) {
-    return owner && field ? *field.ConstPtr<T>(owner) : fallback;
-}
-
-template<class T>
 const T* Items(Object* list, int& count, const char*& rejection) {
     static_assert(std::is_same_v<T, String*> || std::is_same_v<T, int32_t>);
     auto element = std::is_same_v<T, String*> ? strings : integers;
@@ -296,16 +291,9 @@ int UniqueRow(const String* text) {
 
 using unity::fonts::Glyph;
 
-struct Root {
-    uintptr_t handle;
-    explicit Root(void* object) : handle(object ? api::il2cpp_gchandle_new(static_cast<Object*>(object), false) : 0) {}
-    Root(const Root&) = delete;
-    ~Root() { if (handle) api::il2cpp_gchandle_free(handle); }
-};
-
 struct BoundRow {
     Weak text, label;
-    ui::MonsterRow style;
+    ui::DetailRow style;
 };
 struct RowBindings {
     Weak controller;
@@ -319,7 +307,7 @@ struct RowBindings {
             if (row.label.handle) {
                 auto label = api::il2cpp_gchandle_get_target(row.label.handle);
                 row.label.reset();
-                if (label) ui::FinishMonsterRow(label, false);
+                if (label) ui::FinishDetailRow(label, false);
             }
         }
         rows.clear();
@@ -327,59 +315,9 @@ struct RowBindings {
 };
 thread_local RowBindings bindings;
 
-Object* StockFont(Object* label) {
-    const auto& l = metadata::Layout();
-    // Do not call UIFont.get_dynamicFont. The getter can replace the font.
-    auto direct = Read<Object*>(label, l.uiLabel_trueTypeFont);
-    auto bitmap = Read<Object*>(label, l.uiLabel_bitmapFont);
-    if (!l.uiLabel_trueTypeFont || !l.uiLabel_bitmapFont || (direct && bitmap)) return nullptr;
-    auto font = direct;
-    if (metadata::IsUnityObjectAlive(bitmap)) font = Read<Object*>(bitmap, l.uiFont_dynamicFont);
-    return metadata::IsUnityObjectAlive(font) && font->klass == l.fontClass ? font : nullptr;
-}
-
-bool InvokeVoid(Method method, Object* target, void** args) {
-    if (!method || !target) return false;
-    Object* error = nullptr;
-    api::il2cpp_runtime_invoke(method, target, args, &error);
-    return !error;
-}
-
-// Unity returns an unboxed CharacterInfo through an out parameter. Field offsets
-// include the boxed header, unlike the storage supplied to runtime_invoke.
-struct Metrics {
-    Object* font;
-    int size, style;
-    float spacing;
-    std::unordered_map<char16_t, int> widths;
-
-    bool Prepare(const std::u16string& text) {
-        auto str = api::Utf8ToString(utf::Utf16ToUtf8(text));
-        Root root(str);
-        void* args[] = {str, &size, &style};
-        return root.handle && metadata::IsUnityObjectAlive(font) && InvokeVoid(requestCharacters, font, args);
-    }
-
-    int Measure(char16_t code) {
-        if (auto it = widths.find(code); it != widths.end()) return it->second;
-        if (!metadata::IsUnityObjectAlive(font) || (code >= 0xd800 && code <= 0xdfff)) return 0;
-        alignas(16) std::array<unsigned char, 128> data{};
-        void* args[] = {&code, data.data(), &size, &style};
-        Object* error = nullptr;
-        auto result = api::il2cpp_runtime_invoke(characterInfo, font, args, &error);
-        if (error || !result) return 0;
-        auto ok = static_cast<const uint8_t*>(api::il2cpp_object_unbox(result));
-        if (!ok || *ok != 1) return 0;
-        float width;
-        std::memcpy(&width, data.data() + characterWidth.offset - sizeof(Object), sizeof(width));
-        if (!std::isfinite(width) || width <= 0 || width > 512) return 0;
-        return widths[code] = static_cast<int>(std::ceil(width + spacing));
-    }
-};
-
 struct RowPlan {
     policy::Layout layout{};
-    ui::MonsterRow base;
+    ui::DetailRow base;
     Object* stock = nullptr;
     Object* custom = nullptr;
     float spacingX = 0;
@@ -483,7 +421,7 @@ struct Replacement {
           add(api::il2cpp_class_get_method_from_name(type, "Add", 1)) {}
     ~Replacement() { pending.clear(); }
 
-    bool Append(String* text, const ui::MonsterRow* style = nullptr) {
+    bool Append(String* text, const ui::DetailRow* style = nullptr) {
         if (!text || text->klass != strings || count >= 512) return false;
         Root item(text);
         void* args[] = {text};
@@ -723,7 +661,7 @@ void SetText(Object* self, String* text, Method method) {
         if (!metadata::IsUnityObjectAlive(label) || label->klass != metadata::Layout().customUILabelClass)
             label = nullptr;
         if (label && !Active()) {
-            ui::FinishMonsterRow(label, false);
+            ui::FinishDetailRow(label, false);
             label = nullptr;
         }
         if (label) {
@@ -731,14 +669,14 @@ void SetText(Object* self, String* text, Method method) {
                 if (row.text.matches(text)) {
                     Scope scope(trace.sampling);
                     if (!row.label.matches(label)) row.label.reset(label);
-                    ui::BindMonsterRow(label, api::StringToUtf8(text), &row.style);
+                    ui::BindDetailRow(label, api::StringToUtf8(text), &row.style);
                     setText(self, text, method);
                     if (metadata::IsUnityObjectAlive(self) && Read<Object*>(self, detailText) == label)
-                        ui::FinishMonsterRow(label, Active());
+                        ui::FinishDetailRow(label, Active());
                     return;
                 }
             }
-            ui::FinishMonsterRow(label, false);
+            ui::FinishDetailRow(label, false);
         }
     }
     if (!uiThread || !trace.unit || building || trace.sampling ||
@@ -757,22 +695,6 @@ void SetText(Object* self, String* text, Method method) {
         (!trace.sampleLabel.handle || metadata::IsUnityObjectAlive(Read<Object*>(label, panel))))
         trace.sampleLabel.reset(label);
     SampleLabel(self, row, "after");
-}
-
-struct Binding {
-    const char* name;
-    Method method;
-    void* target;
-    void* detour;
-    void** original;
-};
-
-template<class Fn>
-Binding Candidate(Il2CppClass* owner, const char* name, const char* ret,
-                  std::initializer_list<api::Parameter> args, Fn detour, Fn& original) {
-    auto method = api::ResolveDeclaredInstance(owner, name, ret, args);
-    return {name, method, api::GetMethodPointer(method), reinterpret_cast<void*>(detour),
-            reinterpret_cast<void**>(&original)};
 }
 
 }  // namespace
@@ -1005,7 +927,6 @@ bool Installed() {
 
 void InstallProbe(std::string_view traceFileContent, bool traceEnabled) {
     diagnostics = traceEnabled;
-    const auto& l = metadata::Layout();
     strings = api::GetClass("mscorlib.dll", "System", "String");
     integers = api::GetClass("mscorlib.dll", "System", "Int32");
     if (!strings || !api::il2cpp_class_get_field_from_name || !api::il2cpp_field_get_offset ||
@@ -1072,35 +993,7 @@ void InstallProbe(std::string_view traceFileContent, bool traceEnabled) {
     sizes = metadata::TypedField(controller, "plateSizeList", "System.Collections.Generic.List<System.Int32>");
     if (sizes && (sizes.offset % alignof(Object*) ||
                   sizes.offset + sizeof(Object*) > api::il2cpp_class_instance_size(controller))) sizes = {};
-    auto widget = api::GetClass("Assembly-CSharp.dll", "", "UIWidget");
-    auto label = api::GetClass("Assembly-CSharp.dll", "", "UILabel");
-    auto uiPanel = api::GetClass("Assembly-CSharp.dll", "", "UIPanel");
-    pivot = metadata::TypedField(widget, "mPivot", "UIWidget+Pivot");
-    if (!pivot) pivot = metadata::TypedField(widget, "mPivot", "UIWidget.Pivot");
-    panel = metadata::TypedField(widget, "panel", "UIPanel");
-    clip = metadata::TypedField(uiPanel, "mClipRange", "UnityEngine.Vector4");
-    useFloat = metadata::TypedField(label, "mUseFloatSpacing", "System.Boolean");
-    floatX = metadata::TypedField(label, "mFloatSpacingX", "System.Single");
-    floatY = metadata::TypedField(label, "mFloatSpacingY", "System.Single");
-    hasCharacter = api::Resolve(l.fontClass, "HasCharacter", false, "System.Boolean", {"System.Char"});
-
-    requestCharacters = api::Resolve(l.fontClass, "RequestCharactersInTexture", false, "System.Void",
-        {"System.String", "System.Int32", "UnityEngine.FontStyle"});
-    characterInfo = api::Resolve(l.fontClass, "GetCharacterInfo", false, "System.Boolean",
-        {"System.Char", "UnityEngine.CharacterInfo&", "System.Int32", "UnityEngine.FontStyle"});
-    fontStyle = metadata::TypedField(label, "mFontStyle", "UnityEngine.FontStyle");
-    auto ci = api::GetClass("UnityEngine.TextRenderingModule.dll", "UnityEngine", "CharacterInfo");
-    characterWidth = metadata::TypedField(ci, "width", "System.Single");
-    uint32_t alignment = 0;
-    int bytes = ci && api::il2cpp_class_value_size ? api::il2cpp_class_value_size(ci, &alignment) : 0;
-    metricsReady = characterWidth && bytes > 0 && bytes <= 128 && alignment <= 16 &&
-        characterWidth.offset + sizeof(float) <= sizeof(Object) + static_cast<size_t>(bytes) &&
-        detailText && sizes && panel && clip && useFloat && floatX && floatY &&
-        l.uiLabel_fontSize && l.uiLabel_alignment && l.uiLabel_maxLineCount && l.uiLabel_overflow &&
-        l.uiLabel_shouldBeProcessed && l.uiWidget_width && l.uiWidget_height &&
-        hasCharacter && requestCharacters && characterInfo && api::il2cpp_object_new &&
-        api::il2cpp_runtime_invoke && api::il2cpp_object_unbox && api::il2cpp_gchandle_new &&
-        api::il2cpp_class_get_method_from_name;
+    metricsReady = ResolveMetrics() && detailText && sizes;
     if (!metricsReady) {
         log::Warn("[Monster] Missing metrics or managed list support, keeping original rows.");
         if (!diagnostics) return;

@@ -6,6 +6,7 @@
 #include <array>
 #include <charconv>
 #include <memory>
+#include <unordered_set>
 
 namespace eris::modules {
 namespace {
@@ -57,7 +58,7 @@ bool UiRegex::Capture::Prepare() {
     }
     if (repeat=="+" || repeat=="*" || repeat=="{1,}" || repeat=="{0,}") {
         minCount=repeat=="+" || repeat=="{1,}" ? 1 : 0;
-        maxCount=512;
+        maxCount=MaxBytes;
         return true;
     }
     if (repeat.front()!='{' || repeat.back()!='}') return false;
@@ -85,15 +86,17 @@ bool UiRegex::Capture::Accept(View s,size_t pos) const {
 bool UiRegex::Load(View json) {
     std::lock_guard lock(mutex);
     rules.clear(); byGram.clear(); cache.clear(); history.clear();
+    if (json.size()>MaxFile) return false;
     std::unique_ptr<yyjson_doc,decltype(&yyjson_doc_free)> doc(
         yyjson_read(json.data(),json.size(),0),yyjson_doc_free);
     if (!doc) return false;
     auto root=yyjson_doc_get_root(doc.get());
-    if (!yyjson_is_arr(root) || yyjson_arr_size(root)>8192) return false;
+    if (!yyjson_is_arr(root) || yyjson_arr_size(root)>MaxRules) return false;
     size_t i,n,j,m;
     yyjson_val *row,*item;
     yyjson_arr_foreach(root,i,n,row) {
         auto get=[&](const char* key){return yyjson_obj_get(row,key);};
+        if (yyjson_get_len(get("pattern"))>MaxBytes) continue;
         Rule r{};
         auto gram=Str(get("prefilter"));
         const bool single=Next(gram,0)==gram.size();
@@ -103,8 +106,8 @@ bool UiRegex::Load(View json) {
         r.split=yyjson_is_true(get("is_splitter"));
         r.replacement=Str(get("replacement"));
         auto parts=get("literals"), caps=get("captures");
-        if (r.replacement.empty() || r.replacement.size()>2048 || !yyjson_is_arr(caps) ||
-            yyjson_arr_size(caps)>16 || yyjson_arr_size(parts)!=yyjson_arr_size(caps)+1) continue;
+        if (r.replacement.empty() || r.replacement.size()>MaxBytes || !yyjson_is_arr(caps) ||
+            yyjson_arr_size(caps)>MaxCaptures || yyjson_arr_size(parts)!=yyjson_arr_size(caps)+1) continue;
         bool mandatory=false, valid=true;
         yyjson_arr_foreach(parts,j,m,item) {
             valid &= yyjson_is_str(item);
@@ -146,7 +149,7 @@ bool UiRegex::Load(View json) {
 // bounds all candidate rules and all splitter matches for a single label.
 std::string UiRegex::Rule::Apply(View s, Work& work, int depth) const {
     auto& budget=work.budget;
-    std::array<View,17> values{};
+    std::array<View,MaxCaptures+1> values{};
     size_t finish=0;
     auto match=[&](auto& self,size_t group,size_t pos)->bool {
         if (--budget<0 || s.substr(pos,literals[group].size())!=literals[group]) return false;
@@ -189,7 +192,7 @@ std::string UiRegex::Rule::Apply(View s, Work& work, int depth) const {
         values[0]=s.substr(pos,finish-pos);
         if (split) result+=s.substr(copied,pos-copied);
         for (size_t i=0;i<replacement.size();) {
-            if (result.size()>2048) return {};
+            if (result.size()>MaxBytes) return {};
             if (replacement[i]!='$') { result+=replacement[i++]; continue; }
             if (++i==replacement.size()) return {};
             size_t ref=0;
@@ -213,7 +216,7 @@ std::string UiRegex::Rule::Apply(View s, Work& work, int depth) const {
     }
     if (!copied || budget<=0) return {};
     if (split) result+=s.substr(copied);
-    if (result.size()>2048 || result==s || !text::HasBalancedFormatBraces(result) ||
+    if (result.size()>MaxBytes || result==s || !text::HasBalancedFormatBraces(result) ||
         !text::PlaceholderParityOk(s,result) || text::HasIntroducedPlaceholder(s,result)) return {};
     return result;
 }
@@ -222,7 +225,7 @@ std::string UiRegex::Work::Resolve(View value,int depth) {
     std::string original(value), translated;
     if (--budget<=0) return original;
     if (lookup && lookup(original,translated)) {
-        if (!translated.empty() && translated.size()<=2048 &&
+        if (!translated.empty() && translated.size()<=MaxBytes &&
             text::HasBalancedFormatBraces(translated) && text::PlaceholderParityOk(value,translated) &&
             !text::HasIntroducedPlaceholder(value,translated)) return translated;
         return original;
@@ -235,12 +238,13 @@ std::string UiRegex::Work::Resolve(View value,int depth) {
 // Nested lookups share the caller's lock and budget, never its top-level cache.
 std::string UiRegex::Work::Run(const std::string& input,int depth) {
     std::vector<size_t> candidates;
+    std::unordered_set<const std::vector<size_t>*> seen;
     auto collect=[&](const std::string& gram) {
         if (--budget<=0) return false;
         auto it=engine.byGram.find(gram);
-        if (it==engine.byGram.end()) return true;
+        if (it==engine.byGram.end() || !seen.insert(&it->second).second) return true;
         budget-=static_cast<int>(it->second.size());
-        if (budget<=0 || candidates.size()+it->second.size()>16384) return false;
+        if (budget<=0 || candidates.size()+it->second.size()>MaxRules) return false;
         candidates.insert(candidates.end(),it->second.begin(),it->second.end());
         return true;
     };
@@ -252,7 +256,6 @@ std::string UiRegex::Work::Run(const std::string& input,int depth) {
         i=j;
     }
     std::sort(candidates.begin(),candidates.end());
-    candidates.erase(std::unique(candidates.begin(),candidates.end()),candidates.end());
     for (auto id:candidates) {
         auto result=engine.rules[id].Apply(input,*this,depth);
         if (!result.empty() || budget<=0) return result;
@@ -261,7 +264,7 @@ std::string UiRegex::Work::Run(const std::string& input,int depth) {
 }
 
 bool UiRegex::Translate(const std::string& input,std::string& out,Lookup lookup) {
-    if (!enabled || input.empty() || input.size()>512 || !utf::ContainsJapanese(input)) return false;
+    if (!enabled || input.empty() || input.size()>MaxBytes || !utf::ContainsJapanese(input)) return false;
     std::lock_guard lock(mutex);
     if (cachedLookup!=lookup) {
         history.clear();

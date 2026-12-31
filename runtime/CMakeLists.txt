@@ -42,6 +42,8 @@ add_library(eris_core STATIC
     src/modules/mod_unit_search_alias.cpp
     src/hooks/db_hook.cpp
     src/hooks/monster_probe.cpp
+    src/hooks/skill_detail_hook.cpp
+    src/modules/mod_skill_detail.cpp
     src/hooks/ui_hook.cpp
     src/hooks/story_hook.cpp
     src/hooks/texture_hook.cpp
@@ -256,6 +258,7 @@ if(ERIS_BUILD_TESTS)
 
     eris_add_test(test_eh_frame tests/test_eh_frame.cpp)
     eris_add_test(test_phase4c tests/test_phase4c.cpp)
+    eris_add_test(test_skill_detail tests/test_skill_detail.cpp)
     eris_add_test(test_monster_detail tests/test_monster_detail.cpp)
     eris_add_test(test_story_modules tests/test_story_modules.cpp)
     eris_add_test(test_utf_and_text tests/test_utf_and_text.cpp)

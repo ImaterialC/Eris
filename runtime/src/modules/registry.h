@@ -15,6 +15,11 @@ public:
     Health Status(std::string_view id) const;
     StoryInstantAuto& Story() { return story_; }
     const StoryInstantAuto& Story() const { return story_; }
+    void ConfigureSkill(const config::RuntimeConfig& cfg) {
+        skill_ = !cfg.skill_valid ? Health::Invalid : !cfg.skill.enabled ? Health::Disabled :
+                 available_.skill ? Health::Ready : Health::Unavailable;
+    }
+    Health SkillStatus() const { return skill_; }
     MonsterConfig& Monster() { return monster_; }
     Health MonsterStatus() const {
         if (!installed_) return Health::Uninstalled;
@@ -38,6 +43,7 @@ private:
     Capabilities available_;
     StoryInstantAuto story_;
     MonsterConfig monster_;
+    Health skill_ = Health::Uninstalled;
 };
 Registry& Builtins();
 }  // namespace eris::modules

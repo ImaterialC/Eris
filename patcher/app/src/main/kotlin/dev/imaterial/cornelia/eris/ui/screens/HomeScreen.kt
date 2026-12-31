@@ -81,7 +81,11 @@ internal fun HomeScreen(vm: ErisAppViewModel, enabled: Boolean, links: SectionLi
         OutlinedButton(enabled = sync, onClick = { vm.syncTextures(true) }) { Text("Download all textures offline") }
     }
     CollapsibleGradientCard("Dynamic text and unit search", initiallyExpanded = false) {
-        for ((id, label) in listOf(Store.REGEX to "Dynamic UI translations", Store.ALIAS to "English unit search")) {
+        for ((id, label) in listOf(
+            Store.REGEX to "Dynamic UI translations",
+            Store.ALIAS to "English unit search",
+            Store.SKILL to "Unit skill details",
+        )) {
             Toggle(label, Store.moduleEnabled(config, id), editable) { vm.editSwitch(id, it) }
             ResetFooter(Store.isModuleCustomized(config, id), editable) { vm.resetSwitch(id, label) }
         }

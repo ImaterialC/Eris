@@ -111,12 +111,41 @@ int main() {
     assert(regex.Translate("残り3 / 残り4", out) && out == "Left3 / Left4");
     assert(!regex.Translate("あとX日有効", out));
     assert(!regex.Translate("残り{0", out));
-    assert(!regex.Translate("残り" + std::string(513, '1'), out));
+    assert(regex.Translate("残り" + std::string(513, '1'), out));
+    assert(!regex.Translate("残り" + std::string(4091, '1'), out));
+
+    modules::UiRegex skills;
+    assert(skills.Load(R"json([
+        {"literals":["敵単体","回"],"captures":[["\\d","+",false]],"prefilter":"単体",
+         "start":true,"end":true,"replacement":"Hits $1"},
+        {"literals":["自分",""],"captures":[["\\d","+",false]],"prefilter":"自分",
+         "start":true,"end":true,"replacement":"1234567$1"}
+    ])json"));
+    for (size_t bytes : {600, 1600, 4096, 4097}) {
+        const std::string digits(bytes - 12, '9');
+        assert(skills.Translate("敵単体" + digits + "回", out) == (bytes <= 4096));
+        if (bytes <= 4096) assert(out == "Hits " + digits);
+    }
+    assert(skills.Translate("自分" + std::string(4089, '1'), out) && out.size() == 4096);
+    assert(!skills.Translate("自分" + std::string(4090, '1'), out));
+
+    for (int count : {32, 33}) {
+        std::string parts = R"("範囲")", caps;
+        for (int i = 0; i < count; ++i) {
+            parts += R"(,"")";
+            if (i) caps += ',';
+            caps += R"(["\\d","",false])";
+        }
+        const auto rules = R"([{"literals":[)" + parts + R"(],"captures":[)" + caps +
+            R"(],"prefilter":"範囲","start":true,"end":true,"replacement":"Hit $32"}])";
+        assert(skills.Load(rules) == (count == 32));
+        if (count == 32) assert(skills.Translate("範囲" + std::string(32, '7'), out) && out == "Hit 7");
+    }
     regex.enabled = false;
     assert(!regex.Translate("あと12日有効", out));
 
     modules::UiRegex splitter;
-    assert(splitter.Load(R"json([
+    constexpr auto splitterRules = R"json([
         {"literals":["「","」のEX装備"],"captures":[[".","+",false]],"prefilter":"」の",
          "start":true,"end":true,"is_splitter":true,"replacement":"Ex Equipment of \"$1\""},
         {"literals":["エリア「","」に挑戦しますか？"],"captures":[[".","+",false]],"prefilter":"エリ",
@@ -127,7 +156,8 @@ int main() {
          "start":true,"end":true,"replacement":"Costume $1"},
         {"literals":["無効",""],"captures":[["u:ffff0000","{1,65}",false]],"prefilter":"無効",
          "start":true,"end":true,"replacement":"bad"}
-    ])json"));
+    ])json";
+    assert(splitter.Load(splitterRules));
     auto lookup=[](const std::string& jp,std::string& en) {
         if (jp=="ペコリーヌ") en="Pecorine";
         else if (jp=="不正") en="Extra {0}";

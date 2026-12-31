@@ -53,6 +53,8 @@ decltype(il2cpp_type_is_byref) il2cpp_type_is_byref = nullptr;
 decltype(il2cpp_class_is_valuetype) il2cpp_class_is_valuetype = nullptr;
 decltype(il2cpp_class_is_enum) il2cpp_class_is_enum = nullptr;
 decltype(il2cpp_class_get_name) il2cpp_class_get_name = nullptr;
+decltype(il2cpp_field_get_flags) il2cpp_field_get_flags = nullptr;
+decltype(il2cpp_field_static_get_value) il2cpp_field_static_get_value = nullptr;
 decltype(il2cpp_field_get_type) il2cpp_field_get_type = nullptr;
 decltype(il2cpp_class_from_type) il2cpp_class_from_type = nullptr;
 static decltype(il2cpp_class_from_type) il2cpp_class_from_il2cpp_type = nullptr;
@@ -130,6 +132,8 @@ bool Init(void* libil2cppHandle) {
         {"il2cpp_class_is_valuetype", reinterpret_cast<void**>(&il2cpp_class_is_valuetype), false},
         {"il2cpp_class_is_enum", reinterpret_cast<void**>(&il2cpp_class_is_enum), false},
         {"il2cpp_class_get_name", reinterpret_cast<void**>(&il2cpp_class_get_name), false},
+        {"il2cpp_field_get_flags", reinterpret_cast<void**>(&il2cpp_field_get_flags), false},
+        {"il2cpp_field_static_get_value", reinterpret_cast<void**>(&il2cpp_field_static_get_value), false},
         {"il2cpp_field_get_type", reinterpret_cast<void**>(&il2cpp_field_get_type), false},
         {"il2cpp_class_from_il2cpp_type", reinterpret_cast<void**>(&il2cpp_class_from_il2cpp_type), false},
         {"il2cpp_class_from_type", reinterpret_cast<void**>(&il2cpp_class_from_type), false},

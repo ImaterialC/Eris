@@ -328,6 +328,7 @@ bool ParseJson(const std::string& jsonText, RuntimeConfig& outCfg, std::string* 
     RuntimeConfig cfg = outCfg;
     cfg.original_json = std::make_shared<const std::string>(jsonText);
     cfg.textureOverrides = ReadOverrides(root);
+    cfg.skill_valid = ReadSwitch(root, modules::SkillId, cfg.skill.enabled);
     cfg.ui_regex_valid = ReadSwitch(root,modules::RegexId,cfg.ui_regex);
     cfg.unit_search_alias_valid = ReadSwitch(root,modules::AliasId,cfg.unit_search_alias);
     cfg.monster_valid = ReadMonster(root, cfg.monster);
@@ -370,6 +371,7 @@ std::string SerializeJson(const RuntimeConfig& cfg) {
     auto root = yyjson_mut_doc_get_root(doc);
     if ((cfg.textureOverrides && !WriteOverrides(doc,root,*cfg.textureOverrides)) ||
         (cfg.story_valid && !WriteStory(doc, root, cfg.story)) ||
+        (cfg.skill_valid && !WriteSwitch(doc, root, modules::SkillId, cfg.skill.enabled)) ||
         (cfg.ui_regex_valid && !WriteSwitch(doc,root,modules::RegexId,cfg.ui_regex)) ||
         (cfg.unit_search_alias_valid && !WriteSwitch(doc,root,modules::AliasId,cfg.unit_search_alias)) ||
         (cfg.monster_valid && !WriteMonster(doc, root, cfg.monster))) {

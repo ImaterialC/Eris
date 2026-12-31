@@ -382,11 +382,14 @@ class ParsedCorpus:
     regex_compile_errors: list[str] = field(default_factory=list)
     conflicts: Counter[tuple[str, str, str]] = field(default_factory=Counter)
     regex_files: Counter[str] = field(default_factory=Counter)
+    unit_regex_drops: Counter[str] = field(default_factory=Counter)
     regex_drops: Counter[str] = field(default_factory=Counter)
     regex_examples: dict[str, list[str]] = field(default_factory=dict)
 
     def drop_regex(self, reason: str, source: str) -> None:
         self.regex_drops[reason] += 1
+        if "0_MasterDB/Units/" in source:
+            self.unit_regex_drops[reason] += 1
         examples = self.regex_examples.setdefault(reason, [])
         if len(examples) < 3:
             examples.append(source)

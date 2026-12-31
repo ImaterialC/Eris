@@ -10,6 +10,7 @@ struct Capabilities {
     bool reveal = false;
     bool timer = false;
     bool monster = false;
+    bool skill = false;
 };
 
 enum class Health { Uninstalled, Disabled, Invalid, Unavailable, Degraded, Ready };

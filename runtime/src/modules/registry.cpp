@@ -29,6 +29,8 @@ constexpr Builtin builtins[] = {
     {AliasId, [](Registry& r, const config::RuntimeConfig& c, Capabilities) {
          r.Aliases().enabled = c.unit_search_alias && c.unit_search_alias_valid;
      }, [](const Registry& r) { return r.TextStatus(true); }, [](Registry&) {}},
+    {SkillId, [](Registry& r, const config::RuntimeConfig& c, Capabilities) { r.ConfigureSkill(c); },
+     [](const Registry& r) { return r.SkillStatus(); }, [](Registry&) {}},
     {MonsterId, [](Registry& r, const config::RuntimeConfig& c, Capabilities) {
          r.Monster() = c.monster;
          log::Info("[Modules] %s enabled=%d ready=%d", MonsterId, c.monster.enabled,

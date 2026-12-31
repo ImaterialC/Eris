@@ -6,6 +6,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RuntimeConfigStoreTest {
+    @Test fun skillIsOnByDefaultAndResetAndUndoAreIsolated() {
+        assertTrue(Store.moduleEnabled(Store.parse("{}"), Store.SKILL))
+        val raw = """{"modules":{"mod_skill_detail":{"extra":7},"mod_monster_detail":{"enabled":false}}}"""
+        val off = Store.mergeSwitch(raw, Store.SKILL, false)
+        assertFalse(Store.moduleEnabled(off, Store.SKILL))
+        val reset = Store.resetModule(off.toString(), Store.SKILL)
+        assertTrue(Store.moduleEnabled(reset.updated, Store.SKILL))
+        assertFalse(Store.monsterEnabled(reset.updated))
+        assertEquals(JsonPrimitive(7), reset.updated.getValue("modules").jsonObject.getValue(Store.SKILL).jsonObject["extra"])
+        val later = Store.mergeSwitch(reset.updated.toString(), Store.REGEX, false)
+        val restored = reset.undo(later.toString())
+        assertFalse(Store.moduleEnabled(restored, Store.SKILL))
+        assertFalse(Store.moduleEnabled(restored, Store.REGEX))
+        assertFalse(Store.monsterEnabled(restored))
+    }
+
     @Test fun scopeResetAndUndoPreserveOtherEditsAndRejectStaleState() {
         val changes = Store.ScopeChanges().change("hint", true).change("protected", false)
         val saved = Store.editScopes("{}", null, changes).updated

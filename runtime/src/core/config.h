@@ -2,6 +2,7 @@
 
 #include "modules/story_config.h"
 #include "modules/mod_monster_detail.h"
+#include "modules/mod_skill_detail.h"
 #include <memory>
 #include <vector>
 #include <cstdint>
@@ -33,6 +34,8 @@ struct RuntimeConfig {
     bool allow_legacy_font_bundles = false;
     std::string log_level = "info";
 
+    modules::SkillConfig skill;
+    bool skill_valid = true;
     modules::MonsterConfig monster;
     bool monster_valid = true;
     modules::StoryConfig story;

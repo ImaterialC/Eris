@@ -21,7 +21,7 @@ struct Row {
     std::u16string text;
 };
 std::vector<Row> Wrap(std::u16string_view source, bool shadow, std::u16string_view marker,
-                      int width, const Measure& measure, char16_t arrow = u'►');
+                      int width, const Measure& measure, char16_t arrow = u'►', bool strict = false);
 
 // The controller virtualizes in native 24px TEXT slots. Keep its index and bounds
 // calculations intact. Extra slots absorb the accumulated fractional-row offsets.

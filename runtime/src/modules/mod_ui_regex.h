@@ -11,6 +11,10 @@ namespace eris::modules {
 inline constexpr char RegexId[] = "mod_ui_regex";
 class UiRegex {
 public:
+    static constexpr size_t MaxBytes = 4096;
+    static constexpr size_t MaxCaptures = 32;
+    static constexpr size_t MaxRules = 16384;
+    static constexpr size_t MaxFile = 16 << 20;
     bool Load(std::string_view json);
     using Lookup = bool (*)(const std::string&, std::string&);
     bool Translate(const std::string& input, std::string& out, Lookup lookup = nullptr);
@@ -29,7 +33,7 @@ private:
     struct Work {
         const UiRegex& engine;
         Lookup lookup;
-        int budget = 32768;
+        int budget = 65536;
         std::string Run(const std::string& input, int depth);
         std::string Resolve(std::string_view value, int depth);
     };

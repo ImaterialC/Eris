@@ -10,6 +10,7 @@
 
 #include "modules/registry.h"
 #include "hooks/monster_probe.h"
+#include "hooks/skill_detail_hook.h"
 
 #include <atomic>
 #include <chrono>
@@ -892,6 +893,7 @@ bool Install() {
         available.reveal = available.timer && reveal &&
             Bind(print,"OnCompleteTypewrite",Complete,complete);
     }
+    available.skill = skill::Installed();
     available.monster = monster::Installed();
     registry.Install(available,cfg);
     return true;

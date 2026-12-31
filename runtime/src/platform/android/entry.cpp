@@ -7,6 +7,7 @@
 #include "hooks/db_hook.h"
 #include "hooks/graphics_hook.h"
 #include "hooks/monster_probe.h"
+#include "hooks/skill_detail_hook.h"
 #include "hooks/story_hook.h"
 #include "hooks/texture_hook.h"
 #include "unity/texture_manager.h"
@@ -80,7 +81,7 @@ void EnsureStorageBootstrapped(const char* trigger) {
 #if defined(__aarch64__)
 // JP 330 QA only. Match a GNU build-id note in a readable load segment of the
 // actual loaded image (including APK-backed mappings). Never select hooks by RVA.
-bool IsMonsterProbeBuild() {
+bool IsDetailBuild() {
     return dl_iterate_phdr([](dl_phdr_info* info, size_t, void*) {
         if (!info->dlpi_name) return 0;
         const char* base = std::strrchr(info->dlpi_name, '/');
@@ -163,8 +164,10 @@ void InitializeRuntime(bool onUnityMain) {
     struct stat traceFile{};
     const bool diagnostics = eris::log::GetLevel() == eris::log::Level::Debug &&
         stat(tracePath.c_str(), &traceFile) == 0 && S_ISREG(traceFile.st_mode);
+    const bool verifiedDetail = IsDetailBuild();
+    if (verifiedDetail) eris::hooks::skill::Install();
     if (diagnostics || eris::config::Snapshot().monster.enabled) {
-        if (IsMonsterProbeBuild()) {
+        if (verifiedDetail) {
             std::string traceText;
             if (diagnostics) {
                 std::ifstream in(tracePath, std::ios::binary);

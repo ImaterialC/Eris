@@ -79,6 +79,8 @@ extern bool (*il2cpp_type_is_byref)(const void*);
 extern bool (*il2cpp_class_is_valuetype)(Il2CppClass*);
 extern bool (*il2cpp_class_is_enum)(Il2CppClass*);
 extern const char* (*il2cpp_class_get_name)(Il2CppClass*);
+extern int (*il2cpp_field_get_flags)(FieldInfo*);
+extern void (*il2cpp_field_static_get_value)(FieldInfo*, void*);
 extern const void* (*il2cpp_field_get_type)(FieldInfo*);
 extern Il2CppClass* (*il2cpp_class_from_type)(const void*);
 extern void (*il2cpp_gc_wbarrier_set_field)(Il2CppObject*, void**, void*);
