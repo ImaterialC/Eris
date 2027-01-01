@@ -324,6 +324,23 @@ View TrimLabel(View s) {
     return s;
 }
 
+bool HasParagraphBreak(View label) {
+    for (auto lf = label.find('\n'); lf != View::npos; ) {
+        const auto next = label.find('\n', lf + 1);
+        if (next == View::npos) break;
+        const auto line = label.substr(lf + 1, next - lf - 1);
+        // Match Python's Unicode whitespace, including ideographic spaces.
+        const auto chars = utf::Utf8ToUtf16(line);
+        if (std::all_of(chars.begin(), chars.end(), [](char16_t c) {
+            return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) ||
+                   c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+                   c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+        })) return true;
+        lf = next;
+    }
+    return false;
+}
+
 size_t ColorPrefix(View s) {
     constexpr View hex = "0123456789abcdefABCDEF";
     if (s.size() < 8 || s[0] != '[' || s.substr(1, 6).find_first_not_of(hex) != View::npos) return 0;
@@ -848,26 +865,25 @@ bool TranslationStore::TranslateUIPath(const std::string& hierarchyPath,
                                        const std::string& origJp,
                                        std::string& outTranslated) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    auto lookup = [&](const auto& dict, const std::string& key) {
-        auto it = dict.find(key);
-        if (it == dict.end() || it->second.empty()) return false;
+    auto lookup = [&](auto path, const std::string& key, bool joined = false) {
+        if (path == uiPaths_.end()) return false;
+        auto it = path->second.find(key);
+        if (it == path->second.end() || it->second.empty()) return false;
+        if (joined && (!text::PlaceholderParityOk(origJp, it->second) ||
+                       !text::HasBalancedFormatBraces(it->second))) return false;
         outTranslated = it->second;
         return true;
     };
-    auto exact = [&](const auto& dict, const std::string& key) {
-        return !key.empty() && (lookup(dict, key) ||
+    auto exact = [&](auto path, const std::string& key) {
+        return !key.empty() && (lookup(path, key) ||
             ((key.find('\r') != key.npos || key.find("\\n") != key.npos) &&
-             lookup(dict, LabelNewlines(key))));
+             lookup(path, LabelNewlines(key))));
     };
-    if (!hierarchyPath.empty() && hierarchyPath != "*") {
-        auto path = uiPaths_.find(hierarchyPath);
-        if (path != uiPaths_.end() && (exact(path->second, origJp) || lookup(path->second, "")))
-            return true;
-    }
+    auto path = hierarchyPath.empty() || hierarchyPath == "*" ? uiPaths_.end() : uiPaths_.find(hierarchyPath);
+    if (path != uiPaths_.end() && (exact(path, origJp) || lookup(path, ""))) return true;
     auto wildcard = uiPaths_.find("*");
-    if (origJp.empty() || wildcard == uiPaths_.end()) return false;
-    const auto& dict = wildcard->second;
-    if (exact(dict, origJp)) return true;
+    if (origJp.empty() || (wildcard == uiPaths_.end() && path == uiPaths_.end())) return false;
+    if (exact(wildcard, origJp)) return true;
 
     View original(origJp);
     View core = TrimLabel(original);
@@ -877,7 +893,7 @@ bool TranslationStore::TranslateUIPath(const std::string& hierarchyPath,
         outTranslated.insert(0, whole.substr(0, offset));
         outTranslated.append(whole.substr(offset + middle.size()));
     };
-    if (core.size() != original.size() && exact(dict, std::string(core))) {
+    if (core.size() != original.size() && exact(wildcard, std::string(core))) {
         restore(original, core);
         return true;
     }
@@ -887,11 +903,21 @@ bool TranslationStore::TranslateUIPath(const std::string& hierarchyPath,
     View inner = wrapped ? core.substr(prefix, core.size() - prefix - 3) : core;
     View bare = TrimLabel(inner);
     if (bare.empty()) return false;
-    bool found = wrapped && exact(dict, std::string(inner));
+    bool found = wrapped && exact(wildcard, std::string(inner));
     if (!found) {
-        found = wrapped && bare.size() != inner.size() && exact(dict, std::string(bare));
+        found = wrapped && bare.size() != inner.size() && exact(wildcard, std::string(bare));
         if (!found && (bare.find("[rub:") != View::npos || bare.find("[dot]") != View::npos))
-            found = exact(dict, text::StripRubyAndTags(bare));
+            found = exact(wildcard, text::StripRubyAndTags(bare));
+        // Last resort for hard-wrapped Japanese. Preserve paragraph breaks,
+        // authored output, outer whitespace and the existing color wrapper.
+        if (!found && (bare.find_first_of("\r\n") != View::npos || bare.find("\\n") != View::npos) &&
+            utf::ContainsJapanese(bare)) {
+            auto joined = LabelNewlines(bare);
+            if (HasParagraphBreak(joined)) return false;
+            joined.erase(std::remove(joined.begin(), joined.end(), '\n'), joined.end());
+            if (joined.empty() || !text::PlaceholderParityOk(origJp, joined)) return false;
+            found = lookup(path, joined, true) || lookup(wildcard, joined, true);
+        }
         if (!found) return false;
         restore(inner, bare);
     }

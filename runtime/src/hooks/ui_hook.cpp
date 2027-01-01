@@ -137,6 +137,7 @@ struct LabelLayoutSnapshot {
     bool overflowEllipsis = false;
     int32_t width = 0;
     int32_t height = 0;
+    bool useFloatSpacing = false;
     float fractionalX = 0, fractionalY = 0;
     int32_t rawSize = 0;
     std::unique_ptr<FontRefs> fonts;
@@ -186,6 +187,7 @@ std::mutex g_trackedMutex;
 std::unordered_map<Il2CppObject*, TrackedLabelInfo> g_trackedLabels;
 
 thread_local LastConstTextEval t_lastConstText;
+thread_local int t_suppressConstTextDepth = 0;
 struct FormatScope { int32_t id; bool translated; };
 thread_local FormatScope* t_format = nullptr;
 struct SetTextScope {
@@ -282,12 +284,10 @@ std::string ComputeHierarchyPath(Il2CppObject* component) {
     return fullPath;
 }
 
-bool IsDetailRow(std::string_view path) {
-    if (path.size() < 12 || path.substr(path.size() - 12) != "/DetailLabel") return false;
-    if (path.find("PartsMonsterDetailTextPlate/") != path.npos) return true;
-    return modules::Builtins().SkillStatus() == modules::Health::Ready &&
-           (path.find("PartsUnitSkillDetailTextPlate/") != path.npos ||
-            path.find("PartsUnitSkillDetailTextPlate(Clone)/") != path.npos);
+bool IsDetailRow(Il2CppObject* label, std::string_view path) {
+    return skill::IsDetailLabel(label) ||
+           (path.size() >= 12 && path.substr(path.size() - 12) == "/DetailLabel" &&
+            path.find("PartsMonsterDetailTextPlate/") != path.npos);
 }
 
 bool ReadCustomLabelTextId(Il2CppObject* obj, int32_t& outCurId) {
@@ -331,6 +331,7 @@ void CaptureLayout(Il2CppObject* lbl, LabelLayoutSnapshot& out) {
     if (L.uiWidget_width)           out.width = *L.uiWidget_width.Ptr<int32_t>(lbl);
     if (L.uiWidget_height)          out.height = *L.uiWidget_height.Ptr<int32_t>(lbl);
     out.rawSize = out.fontSize;
+    if (useFloat) out.useFloatSpacing = *useFloat.Ptr<bool>(lbl);
     if (floatX) out.fractionalX = *floatX.Ptr<float>(lbl);
     if (floatY) out.fractionalY = *floatY.Ptr<float>(lbl);
     auto bitmap = L.uiLabel_bitmapFont ? *L.uiLabel_bitmapFont.Ptr<void*>(lbl) : nullptr;
@@ -374,6 +375,7 @@ void RestoreLayout(Il2CppObject* lbl, TrackedLabelInfo& info) {
     if (L.uiLabel_overflowEllipsis) *L.uiLabel_overflowEllipsis.Ptr<bool>(lbl) = o.overflowEllipsis;
     if (L.uiWidget_width)           *L.uiWidget_width.Ptr<int32_t>(lbl) = o.width;
     if (L.uiWidget_height)          *L.uiWidget_height.Ptr<int32_t>(lbl) = o.height;
+    if (useFloat) *useFloat.Ptr<bool>(lbl) = o.useFloatSpacing;
     if (floatX) *floatX.Ptr<float>(lbl) = o.fractionalX;
     if (floatY) *floatY.Ptr<float>(lbl) = o.fractionalY;
     unity::fonts::RestoreStockFont(lbl, o.fonts);
@@ -607,6 +609,7 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
     if (metadata::GetUnityCachedPtr(self) != cachedPtr) return nullptr;
     // Parents can change above an otherwise unchanged label or transform.
     auto path = ComputeHierarchyPath(self);
+    const bool detailRow = IsDetailRow(self, path);
     const bool matchedLastConstText = (isFromSetText && inValue == t_lastConstText.returnedPtr);
     const bool provenByConstText = matchedLastConstText && t_lastConstText.wasTranslated;
     const bool provenBySetText =
@@ -669,8 +672,23 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
             info.lastAppliedText.clear();
         }
         if (info.hierarchyPath != path) {
-            RestoreLayout(self, info);
-            info.origLayout = {};
+            bool keepLayout = false;
+            if (!info.detail && info.hasAppliedSettings && info.origLayout.valid &&
+                data::StripTransitionNodes(info.hierarchyPath) == data::StripTransitionNodes(path)) {
+                data::TextSetting prevSetting, nextSetting;
+                if (cfg.enable_text_settings) {
+                    store.GetTextSetting(info.hierarchyPath, prevSetting);
+                    store.GetTextSetting(path, nextSetting);
+                    const auto& o = info.origLayout;
+                    data::FitTranslatedLabel(prevSetting, info.hierarchyPath, o.width, o.height, o.overflow, o.maxLineCount);
+                    data::FitTranslatedLabel(nextSetting, path, o.width, o.height, o.overflow, o.maxLineCount);
+                }
+                keepLayout = (prevSetting == nextSetting);
+            }
+            if (!keepLayout) {
+                RestoreLayout(self, info);
+                info.origLayout = {};
+            }
             info.hierarchyPath = std::move(path);
             if (!hasLiveCustomTextId && !matchedLastConstText) {
                 info.hasCustomTextId = false;
@@ -680,7 +698,7 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
 
         // Native rows (including the measurement pass and unmatched JP blocks)
         // must not inherit a global font, resize or translation from another label.
-        if (IsDetailRow(info.hierarchyPath)) {
+        if (detailRow) {
             RestoreLayout(self, info);
             info.lastAppliedText.clear();
             return nullptr;
@@ -956,7 +974,7 @@ void Hook_CustomUILabel_SetText(Il2CppObject* self, Il2CppString* str, void* arg
             config::Snapshot().enable_ui_translation && utf::ContainsJapanese(strUtf8)) {
             std::string candidate;
             const std::string path = ComputeHierarchyPath(self);
-            if (IsDetailRow(path)) {
+            if (IsDetailRow(self, path)) {
                 if (o_CustomUILabel_SetText) o_CustomUILabel_SetText(self, str, args, method);
                 return;
             }
@@ -1028,6 +1046,10 @@ void Hook_UIText_set_text(Il2CppObject* self, Il2CppString* value, const void* m
 
 Il2CppString* Hook_ConstText_Name(int32_t textId, const void* method) {
     Il2CppString* origResult = o_ConstText_Name ? o_ConstText_Name(textId, method) : nullptr;
+    if (t_suppressConstTextDepth > 0) {
+        t_lastConstText = {origResult, "", textId, false, false};
+        return origResult;
+    }
     const auto cfg = config::Snapshot();
     auto& store = data::TranslationStore::Instance();
 
@@ -1057,6 +1079,11 @@ Il2CppString* Hook_ConstText_Name(int32_t textId, const void* method) {
 }
 
 Il2CppString* Hook_ConstText_Format(int32_t textId, void* args, const void* method) {
+    if (t_suppressConstTextDepth > 0) {
+        auto result = o_ConstText_Format ? o_ConstText_Format(textId, args, method) : nullptr;
+        t_lastConstText = {result, "", 0, false, true};
+        return result;
+    }
     auto& store = data::TranslationStore::Instance();
     FormatScope scope{textId, false};
     auto parent = t_format;
@@ -1140,6 +1167,9 @@ void Hook_SetActive_Go(Il2CppObject* self, bool isActive, const void* method) {
 }
 
 }  // namespace
+
+ScopedConstTextSuppression::ScopedConstTextSuppression() { ++t_suppressConstTextDepth; }
+ScopedConstTextSuppression::~ScopedConstTextSuppression() { --t_suppressConstTextDepth; }
 
 std::string HierarchyPath(void* label) {
     return ComputeHierarchyPath(static_cast<Il2CppObject*>(label));

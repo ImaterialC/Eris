@@ -9,6 +9,14 @@ struct DetailRow {
     data::TextSetting setting;
     bool stockFont = true;
     bool skill = false;
+    int measuredWidth = 0;
+};
+class ScopedConstTextSuppression {
+public:
+    ScopedConstTextSuppression();
+    ~ScopedConstTextSuppression();
+    ScopedConstTextSuppression(const ScopedConstTextSuppression&) = delete;
+    ScopedConstTextSuppression& operator=(const ScopedConstTextSuppression&) = delete;
 };
 std::string HierarchyPath(void* label);
 bool CanPositionRows();

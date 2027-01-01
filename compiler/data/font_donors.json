@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "donors": {
+    "mplus_rounded_1c_bold": {
+      "file": "MPLUSRounded1c-Bold.ttf",
+      "url": "https://raw.githubusercontent.com/google/fonts/bc0a790ea62a542b47a4ba2478249c0625057ae4/ofl/mplusrounded1c/MPLUSRounded1c-Bold.ttf",
+      "sha256": "c698330e24aadd0da80cab1f321eee9c052d41b66ef84e7e5379e81fb084a890",
+      "license": "OFL-1.1"
+    },
+    "mplus_rounded_1c_extrabold": {
+      "file": "MPLUSRounded1c-ExtraBold.ttf",
+      "url": "https://raw.githubusercontent.com/google/fonts/bc0a790ea62a542b47a4ba2478249c0625057ae4/ofl/mplusrounded1c/MPLUSRounded1c-ExtraBold.ttf",
+      "sha256": "990f04475a93ef0c7a3fadbaa3307d449172c75ca7c0f9bd754c614b93190e15",
+      "license": "OFL-1.1"
+    },
+    "noto_sans_symbols2_regular": {
+      "file": "NotoSansSymbols2-Regular.ttf",
+      "url": "https://raw.githubusercontent.com/google/fonts/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl/notosanssymbols2/NotoSansSymbols2-Regular.ttf",
+      "sha256": "7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21",
+      "license": "OFL-1.1"
+    }
+  }
+}

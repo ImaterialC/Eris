@@ -53,6 +53,13 @@ def test_global_priority_and_lazy_story_dedup(tmp_path: Path) -> None:
     assert corpus.ui_map[" 全段階合計[-]"] == " Total Score: "
     assert corpus.lookup("全段階合計[-]") == "Total Score:"
     matcher = corpus.build_regex_matcher()
+    assert corpus.lookup("装備\r\n品", corpus.master_map, matcher) == "Equipment"
+    assert corpus.lookup("装備\\n品", corpus.ui_map, matcher) == "Equip"
+    assert corpus.lookup("装備\n品", {"装備\n品": "Two\nlines"}) == "Two\nlines"
+    for gap in ("", " ", "\t", "\u3000", " \t\u3000"):
+        assert corpus.lookup(f"一段\n{gap}\n二段", {f"一段{gap}二段": "Joined"}) is None
+    assert corpus.lookup("一段\r\n \r\n二段", {"一段\n \n二段": "One\n\nTwo"}) == "One\n\nTwo"
+    assert corpus.lookup("物語\n{0}", {"物語{0}": "Story"}) is None
     keys: set[str] = set()
     build_ui_paths(None, set(), corpus, matcher, tmp_path, keys)
     assert "はい" in keys and long_line not in keys
@@ -168,3 +175,47 @@ def test_detail_resize_survives_skipped_font_and_later_scale(tmp_path: Path) -> 
     assert json.loads((out / "text_settings.json").read_text(encoding="utf-8"))[big] == {
         "font_size": 20, "font": "Font_Base.unity3d"
     }
+
+
+def test_static_skill_regex_excluded_from_const_and_relative_resizers(tmp_path: Path) -> None:
+    from eris_compiler.builders.dynamic import build_dynamic
+    from eris_compiler.builders.ui_and_const import build_ui_and_const
+
+    text = tmp_path / "Text"
+    (text / "Character").mkdir(parents=True)
+    (text / "Character/Miyako.txt").write_text(
+        'r:"^一定時間無敵状態になる$"=Cast time: 0.00s.\\n►Becomes immune to all damage for 6s.\n',
+        encoding="utf-8",
+    )
+    (text / "ui.txt").write_text('r:"^第(\\d+)話$"=Episode $1\n', encoding="utf-8")
+    (text / "_01.resizer.txt").write_text(
+        r"/_Game(Clone)/UI Root/ViewClanBattleRanking(Clone)/Label(font\=hummingstd-e) =ChangeFontSize(16)" "\n"
+        "/PartsTravelingQuestPlate(Clone)/TravelingObj/ResultConfirmButton/Label=ChangeFontSize(13)\n"
+        "Root/FrontArea/DialogCommonBig(Clone)/Button/Text=ChangeFontSize(15)\n"
+        "/ALERT/Label=ChangeFontSize(18)\n",
+        encoding="utf-8",
+    )
+    dumps = tmp_path / "dumps"
+    dumps.mkdir()
+    (dumps / "dumped_const_text.json").write_text(
+        json.dumps({"1001": "一定時間無敵状態になる", "1002": "第1話"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    corpus = parse_translation_corpus(tmp_path)
+    out = tmp_path / "out"
+    build_ui_and_const(dumps, corpus, corpus.build_regex_matcher(), FontRegistry(), "", out)
+    build_dynamic(tmp_path, out, corpus)
+
+    const_json = json.loads((out / "const_text.json").read_text(encoding="utf-8"))
+    ui_json = json.loads((out / "ui_paths.json").read_text(encoding="utf-8"))
+    regex_json = json.loads((out / "ui_regex.json").read_text(encoding="utf-8"))
+    ts_json = json.loads((out / "text_settings.json").read_text(encoding="utf-8"))
+
+    assert "1001" not in const_json and const_json["1002"] == "Episode 1"
+    assert "一定時間無敵状態になる" not in ui_json.get("*", {})
+    assert any(r["pattern"] == "^一定時間無敵状態になる$" for r in regex_json)
+    assert ts_json["_Game/UI Root/ViewClanBattleRanking/Label"] == {"font_size": 16}
+    assert ts_json["**/PartsTravelingQuestPlate/TravelingObj/ResultConfirmButton/Label"] == {"font_size": 13}
+    assert ts_json["**/Root/FrontArea/DialogCommonBig/Button/Text"] == {"font_size": 15}
+    assert "ALERT/Label" not in ts_json and "**/ALERT/Label" not in ts_json
+    assert any("ALERT/Label" in d for d in corpus.dropped_resizer_rules)

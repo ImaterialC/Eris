@@ -8,9 +8,37 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace eris::unity::fonts {
+
+struct CoverageRange {
+    char16_t lo = 0;
+    char16_t hi = 0;
+};
+
+struct CoverageTable {
+    std::vector<CoverageRange> ranges;
+
+    bool Empty() const { return ranges.empty(); }
+
+    bool Contains(char16_t c) const {
+        const auto it = std::lower_bound(
+            ranges.begin(), ranges.end(), c,
+            [](const CoverageRange& r, char16_t code) { return r.hi < code; });
+        return it != ranges.end() && it->lo <= c;
+    }
+};
+
+struct ParsedCoverageEntry {
+    std::string sha256;
+    std::shared_ptr<const CoverageTable> table;
+};
+
+bool ParseCoverageJson(std::string_view jsonText,
+                       std::unordered_map<std::string, ParsedCoverageEntry>& out);
 
 // Defers AssetBundle loading until first access on the Unity main thread.
 void Init();
@@ -62,14 +90,19 @@ inline bool NunitoCharacter(char16_t c) {
 
 // A label has a single binding. Never treat an unknown probe as a hit.
 template <class Probe>
-bool CoversRenderedText(std::string_view value, Probe probe, bool nunito = false) {
+bool CoversRenderedText(std::string_view value, Probe probe, bool nunito = false,
+                        const CoverageTable* coverage = nullptr) {
     auto visible = text::StripRubyAndTags(value);
     bool printable = false;
     for (char16_t c : utf::Utf8ToUtf16(visible)) {
-        if (c == u'\n' || c == u'\r' || c == u'\t') continue;
-        if (c < 0x20 || (c >= 0xd800 && c <= 0xdfff) || c == 0xfffd ||
-            (nunito && !NunitoCharacter(c)) || probe(c) != 1)
+        if (c == u'\n' || c == u'\r' || c == u'\t' || c == u'\u200b') continue;
+        if (c < 0x20 || (c >= 0xd800 && c <= 0xdfff) || c == 0xfffd) return false;
+        if (coverage) {
+            if (!coverage->Contains(c)) return false;
+        } else if (nunito && !NunitoCharacter(c)) {
             return false;
+        }
+        if (probe(c) != 1) return false;
         printable = true;
     }
     return printable;

@@ -102,6 +102,23 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip UnityPy Font asset check (header-only stubs/tests only)",
     )
+    p_build.add_argument(
+        "--donor-fonts-dir",
+        type=Path,
+        default=None,
+        help="Directory containing pinned OFL donor TTFs for composite font compilation",
+    )
+    p_build.add_argument(
+        "--fetch-font-donors",
+        action="store_true",
+        help="Opt-in download of pinned OFL donor TTFs into --cache-dir for composite fonts",
+    )
+    p_build.add_argument(
+        "--jp-donor",
+        type=Path,
+        default=None,
+        help="Local JP donor TTF/OTF override (e.g. FOT-HummingStd-D.otf); blocked with --stamp-archives",
+    )
 
     p_master = sub.add_parser("extract-master", help="Extract JP cells from SQLite master_jp.db")
     refresh = sub.add_parser("refresh-master-anchors", help="Generate hashed MasterDB catalog")
@@ -154,6 +171,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     if args.command == "build":
+        if args.jp_donor is not None and args.stamp_archives:
+            parser.error(
+                "--jp-donor cannot be combined with --stamp-archives "
+                "(local proprietary JP donor builds are not releasable)"
+            )
         profile = PackProfile.from_json_file(args.profile)
         opts = BuildOptions(
             retl_dir=args.retl_dir,
@@ -184,6 +206,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             emit_unpacked=args.emit_unpacked,
             compiler_sha=args.compiler_sha,
             stamp_archives=args.stamp_archives,
+            donor_fonts_dir=args.donor_fonts_dir,
+            fetch_font_donors=args.fetch_font_donors,
+            jp_donor=args.jp_donor,
         )
         report = build_pack(opts, verify_font_objects=not args.no_verify_font_objects)
         print(

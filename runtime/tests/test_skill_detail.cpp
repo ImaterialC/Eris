@@ -17,6 +17,15 @@ int main() {
     assert(layout.width == 400 && layout.pitch == 27);
     assert(layout.Slot(8) == 9 && layout.Inset(8) == 0 && layout.Slots(9) == 11);
     assert(!skill::Fit(0, 24, 2).width);
+
+    // Panel-relative usable width across Center/Left pivots, asymmetric clip, softness, and scale.
+    assert(skill::UsableWidth(0.0f, 566.0f, 0.0f, 4 /*Center*/, -10.0f, 1.0f) == 538);
+    assert(skill::UsableWidth(0.0f, 566.0f, 0.0f, 4 /*Center*/, 0.0f, 1.0f) == 518);
+    assert(skill::UsableWidth(0.0f, 566.0f, 0.0f, 3 /*Left*/, -260.0f, 1.0f) == 519);
+    assert(skill::UsableWidth(0.0f, 566.0f, 20.0f, 3 /*Left*/, -260.0f, 1.0f) == 511);
+    assert(skill::UsableWidth(0.0f, 566.0f, 0.0f, 4 /*Center*/, -10.0f, 1.25f) == 430);
+    assert(skill::UsableWidth(0.0f, 566.0f, 0.0f, 4 /*Center*/, 250.0f, 1.0f) == 0);
+    assert(skill::FitWidth(518, skill::kDefaultFontSize, 2.0f).pitch == 24);
     bool stock = false;
     auto face = [&](bool fallback, std::u16string_view line) {
         stock = fallback;

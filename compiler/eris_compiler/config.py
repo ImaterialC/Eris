@@ -98,6 +98,9 @@ class BuildOptions:
     emit_unpacked: Optional[Path] = None
     compiler_sha: Optional[str] = None
     stamp_archives: bool = False
+    donor_fonts_dir: Optional[Path] = None
+    fetch_font_donors: bool = False
+    jp_donor: Optional[Path] = None
 
     @property
     def effective_story_fallback_mode(self) -> str:

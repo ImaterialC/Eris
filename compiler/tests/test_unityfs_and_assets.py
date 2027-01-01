@@ -115,22 +115,55 @@ def test_unpinned_windows_font_is_never_converted() -> None:
         convert_nunito("font_base.unity3d", _make_unityfs("6000.0.62f1", 8))
 
 
-def test_shop_missing_state_respects_upstream(tmp_path: Path) -> None:
-    from eris_compiler.builders.assets import FontRegistry
-    from eris_compiler.builders.ui_and_const import build_text_settings
-    from eris_compiler.xunity_parser import ParsedCorpus
+def test_jp_donor_blocked_with_stamp_archives(tmp_path: Path) -> None:
+    from eris_compiler.cli import main
 
-    corpus = ParsedCorpus()
-    root = "_Game/UI Root/ViewsArea/View/ViewShop/Main/"
-    tab = "SlideRight/AnchorRight/TabPos/PartsShopTab04/ConnectShopTab/TabButton_8/State_"
-    for path in (root + tab + "Normal/Label", root + tab + "Active/Label", root + "WidgetOff/" + tab + "Normal/Label"):
-        corpus.ui_resizer_rules[path] = {"font_size": 13}
-    missing = root + "WidgetOff/" + tab + "Active/Label"
-    for expected in (13, 12):
-        if expected == 12:
-            corpus.ui_resizer_rules[missing] = {"font_size": 12}
-        build_text_settings(corpus, FontRegistry(), "", tmp_path)
-        assert json.loads((tmp_path / "text_settings.json").read_text())[missing]["font_size"] == expected
+    donor = tmp_path / "FOT-HummingStd-D.otf"
+    donor.write_bytes(b"OTTO")
+    with pytest.raises(SystemExit) as exc:
+        main([
+            "build",
+            "--profile", str(tmp_path / "p.json"),
+            "--retl-dir", str(tmp_path),
+            "--out", str(tmp_path / "out"),
+            "--jp-donor", str(donor),
+            "--stamp-archives",
+        ])
+    assert exc.value.code == 2
+
+
+def test_composite_font_build_from_pinned_donors(tmp_path: Path) -> None:
+    pytest.importorskip("fontTools")
+    import UnityPy
+    from eris_compiler.builders.composite_font import REQUIRED_CODEPOINTS, extract_bmp_cmap_ranges
+    from eris_compiler.builders.nunito import NUNITO
+
+    donor_dir_env = os.environ.get("ERIS_DONOR_FONTS_DIR")
+    root = Path(os.environ.get("PRICONNE_TL_ROOT", "C:/[Gacha]/PriconneRe-TL"))
+    src = root / "src/BepInEx/Translation/en/Font"
+    if not donor_dir_env or not Path(donor_dir_env).is_dir() or not src.is_dir():
+        pytest.skip("set ERIS_DONOR_FONTS_DIR and PRICONNE_TL_ROOT to test composite font compilation")
+    local = tmp_path / "en/Font"
+    local.mkdir(parents=True)
+    for name in NUNITO:
+        (local / name).write_bytes((src / name).read_bytes())
+    out = tmp_path / "core"
+    res = build_fonts(local.parent, out, donor_fonts_dir=Path(donor_dir_env), corpus_extra_kanji={ord("漢")})
+    assert res.composite_fonts and not res.proprietary_local_font
+    cov = json.loads((out / "fonts/composite-v1/coverage.json").read_text(encoding="utf-8"))
+    assert cov["schema_version"] == 1 and set(cov["fonts"]) == set(NUNITO)
+    assert cov["fonts"]["font_nunitoextrabold.unity3d"]["glyph_count"] < cov["fonts"]["font_base.unity3d"]["glyph_count"]
+    for name in NUNITO:
+        raw = (out / "fonts/composite-v1" / name).read_bytes()
+        assert not (out / "fonts/glyph-v1" / name).exists()
+        env = UnityPy.load(raw)
+        asset, = env.assets
+        assert int(asset.target_platform) == 13
+        ttf = next(bytes(o.read_typetree()["m_FontData"]) for o in env.objects if o.type.name == "Font")
+        ranges = extract_bmp_cmap_ranges(ttf)
+        assert ranges == cov["fonts"][name]["ranges"]
+        covered = {cp for lo, hi in ranges for cp in range(lo, hi + 1)}
+        assert all(cp in covered for cp in REQUIRED_CODEPOINTS)
 
 
 def test_nunito_roundtrip_and_registration(tmp_path: Path, monkeypatch) -> None:

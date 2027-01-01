@@ -74,12 +74,14 @@ set_target_properties(eris_core PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
 )
-target_compile_options(eris_core PRIVATE
-    -Wall
-    -Wextra
-    -Wno-unused-parameter
-    -Wno-missing-field-initializers
-)
+if(NOT MSVC)
+    target_compile_options(eris_core PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Wno-missing-field-initializers
+    )
+endif()
 
 # ---------------------------------------------------------------------------
 # eris: Android shared library -> liberis.so
@@ -252,7 +254,9 @@ if(ERIS_BUILD_TESTS)
     function(eris_add_test test_name test_src)
         add_executable(${test_name} ${test_src})
         target_link_libraries(${test_name} PRIVATE eris_core Threads::Threads)
-        target_compile_options(${test_name} PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        if(NOT MSVC)
+            target_compile_options(${test_name} PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        endif()
         add_test(NAME ${test_name} COMMAND ${test_name})
     endfunction()
 

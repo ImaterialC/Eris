@@ -22,6 +22,25 @@ int32_t TextSetting::EffectiveSize(int32_t original) const {
     return static_cast<int32_t>(std::clamp(size, 8.0, 512.0));
 }
 
+bool TextSetting::operator==(const TextSetting& o) const {
+    return font == o.font &&
+           hasFontSize == o.hasFontSize && fontSize == o.fontSize &&
+           hasFontSizeScale == o.hasFontSizeScale && fontSizeScale == o.fontSizeScale &&
+           hasFontSizeDelta == o.hasFontSizeDelta && fontSizeDelta == o.fontSizeDelta &&
+           hasOverflow == o.hasOverflow && overflow == o.overflow &&
+           hasMaxLines == o.hasMaxLines && maxLines == o.maxLines &&
+           hasAlignment == o.hasAlignment && alignment == o.alignment &&
+           hasOffsetX == o.hasOffsetX && offsetX == o.offsetX &&
+           hasOffsetY == o.hasOffsetY && offsetY == o.offsetY &&
+           hasWidth == o.hasWidth && width == o.width &&
+           hasWidthScale == o.hasWidthScale && widthScale == o.widthScale &&
+           hasHeight == o.hasHeight && height == o.height &&
+           hasHeightScale == o.hasHeightScale && heightScale == o.heightScale &&
+           hasSpacingX == o.hasSpacingX && spacingX == o.spacingX &&
+           hasSpacingY == o.hasSpacingY && spacingY == o.spacingY &&
+           hasEllipsis == o.hasEllipsis && ellipsis == o.ellipsis;
+}
+
 namespace {
 
 int32_t ParseOverflowValue(yyjson_val* v) {
@@ -204,7 +223,43 @@ bool WildcardPathMatches(std::string_view pattern, std::string_view path) {
     return pi == patSegs.size();
 }
 
+bool IsTransitionNodeSegment(std::string_view seg) {
+    if (seg == "WidgetOff") return true;
+    for (std::string_view prefix : {"ViewSlideIn", "ViewSlideOut", "ViewFadeIn", "ViewFadeOut"}) {
+        if (seg == prefix) return true;
+        if (seg.size() > prefix.size() && seg.substr(0, prefix.size()) == prefix && seg[prefix.size()] == '_') {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
+
+TextSettings::PatternKind TextSettings::ClassifyPattern(std::string_view pattern) {
+    const auto segs = SplitSegments(pattern);
+    bool hasMulti = false;
+    bool hasSingle = false;
+    for (const auto seg : segs) {
+        if (seg == "**") hasMulti = true;
+        else if (seg == "*") hasSingle = true;
+    }
+    if (hasMulti) return TextSettings::PatternKind::MultiWildcard;
+    if (hasSingle || pattern.find('*') != std::string_view::npos) return TextSettings::PatternKind::SingleWildcard;
+    return TextSettings::PatternKind::Exact;
+}
+
+std::string StripTransitionNodes(std::string_view path) {
+    const auto segs = SplitSegments(path);
+    std::string out;
+    out.reserve(path.size());
+    for (const auto seg : segs) {
+        if (IsTransitionNodeSegment(seg)) continue;
+        if (!out.empty()) out.push_back('/');
+        out.append(seg);
+    }
+    return out;
+}
 
 void TextSettings::Clear() {
     global_ = TextSetting{};
@@ -246,23 +301,9 @@ bool TextSettings::LoadFromJson(std::string_view jsonText, std::string* outError
             hasGlobal_ = true;
         } else {
             Entry e;
-            const auto segs = SplitSegments(keyStr);
-            bool hasMulti = false;
-            bool hasSingle = false;
-            for (const auto seg : segs) {
-                if (seg == "**") {
-                    hasMulti = true;
-                } else if (seg == "*") {
-                    hasSingle = true;
-                }
-            }
-            if (hasMulti) {
-                e.kind = PatternKind::MultiWildcard;
-            } else if (hasSingle || keyStr.find('*') != std::string::npos) {
-                e.kind = PatternKind::SingleWildcard;
-            } else {
-                e.kind = PatternKind::Exact;
-            }
+            e.kind = ClassifyPattern(keyStr);
+            e.canonicalPattern = StripTransitionNodes(keyStr);
+            e.canonicalKind = ClassifyPattern(e.canonicalPattern);
             e.pattern = std::move(keyStr);
             e.setting = std::move(setting);
             entries_.push_back(std::move(e));
@@ -293,30 +334,20 @@ bool TextSettings::LoadFromFile(const std::string& filePath) {
 
 bool FitTranslatedLabel(TextSetting& s, std::string_view path, int width, int height,
                         int overflow, int maxLines) {
-    if (s.hasOverflow || width <= 0 || height <= 0 || path.find("PartsMonsterDetailTextPlate/") != path.npos)
+    if (s.hasOverflow || overflow != 1 || width < 16 || height < 10) return false;
+    if (path == "story_dialogue" || path == "story_name" ||
+        path.find("PartsMonsterDetailTextPlate/") != path.npos ||
+        path.find("PartsUnitSkillDetailTextPlate/") != path.npos) {
         return false;
-    auto ends = [&](std::string_view suffix) {
-        return path.size() >= suffix.size() && path.substr(path.size() - suffix.size()) == suffix;
-    };
-    constexpr std::string_view talent = "/FilterTab/TabButton_Talent_";
-    auto pos = path.find(talent);
-    bool element = path.find("ViewUnitTop/") != path.npos && pos != path.npos &&
-                   path.size() == pos + talent.size() + 7 && ends("/Label") &&
-                   path[pos + talent.size()] >= '1' && path[pos + talent.size()] <= '5';
-    bool shop = path.find("ViewShop/") != path.npos && path.find("/TabPos/") != path.npos &&
-                path.find("/TabButton_") != path.npos &&
-                (ends("/State_Normal/Label") || ends("/State_Active/Label"));
-    bool title = path.find("PartsStoryPlate/") != path.npos &&
-                 (ends("/TitleObject/storyDetailLabel") || ends("/TitleObject/storyTitleLabel"));
-    bool narrow = overflow == 1 && s.hasFontSize && maxLines == 1 && width <= 96 && height <= 36;
-    if (!element && !shop && !(title && overflow == 1) && !narrow) return false;
+    }
+    const bool single = (maxLines == 1) || (height <= 36 && width <= 160);
     s.hasOverflow = true;
     s.overflow = 0; // ShrinkContent
-    if (!s.hasMaxLines && (element || shop)) {
+    if (!s.hasMaxLines && single) {
         s.hasMaxLines = true;
         s.maxLines = 1;
     }
-    if (!s.hasSpacingX && (element || shop)) {
+    if (!s.hasSpacingX && (single || width <= 200)) {
         s.hasSpacingX = true;
         s.spacingX = -1;
     }
@@ -338,31 +369,35 @@ bool TextSettings::GetSetting(std::string_view hierarchyPath, TextSetting& outSe
     }
 
     if (hierarchyPath.empty()) return found;
+    const std::string canonicalPath = StripTransitionNodes(hierarchyPath);
 
-    // Compose rules in strict specificity order: global -> "**" -> "*" -> exact.
-    for (const auto& entry : entries_) {
-        if (entry.kind == PatternKind::MultiWildcard && WildcardPathMatches(entry.pattern, hierarchyPath)) {
-            OverlaySetting(entry.setting, outSetting);
-            if (matchedKey) *matchedKey = entry.pattern;
-            found = true;
+    // Compose rules in strict specificity order:
+    // global -> canonical "**" -> raw "**" -> canonical "*" -> raw "*" -> canonical exact -> raw exact.
+    auto applyTier = [&](PatternKind kind, bool canonical) {
+        for (const auto& entry : entries_) {
+            const PatternKind k = canonical ? entry.canonicalKind : entry.kind;
+            if (k != kind) continue;
+            const std::string& pat = canonical ? entry.canonicalPattern : entry.pattern;
+            if (pat.empty()) continue;
+            const std::string_view target = canonical ? std::string_view(canonicalPath) : hierarchyPath;
+            const bool matched = (kind == PatternKind::Exact) ? (pat == target) : WildcardPathMatches(pat, target);
+            if (matched) {
+                OverlaySetting(entry.setting, outSetting);
+                if (matchedKey) *matchedKey = entry.pattern;
+                found = true;
+                // Transition variants can share one exact fallback. Keep the first
+                // and let the raw exact tier apply any state-specific override.
+                if (canonical && kind == PatternKind::Exact) break;
+            }
         }
-    }
+    };
 
-    for (const auto& entry : entries_) {
-        if (entry.kind == PatternKind::SingleWildcard && WildcardPathMatches(entry.pattern, hierarchyPath)) {
-            OverlaySetting(entry.setting, outSetting);
-            if (matchedKey) *matchedKey = entry.pattern;
-            found = true;
-        }
-    }
-
-    for (const auto& entry : entries_) {
-        if (entry.kind == PatternKind::Exact && entry.pattern == hierarchyPath) {
-            OverlaySetting(entry.setting, outSetting);
-            if (matchedKey) *matchedKey = entry.pattern;
-            found = true;
-        }
-    }
+    applyTier(PatternKind::MultiWildcard, true);
+    applyTier(PatternKind::MultiWildcard, false);
+    applyTier(PatternKind::SingleWildcard, true);
+    applyTier(PatternKind::SingleWildcard, false);
+    applyTier(PatternKind::Exact, true);
+    applyTier(PatternKind::Exact, false);
 
     return found;
 }

@@ -9,13 +9,19 @@ struct SkillConfig {
 };
 
 namespace skill {
+constexpr int kDefaultFontSize = 17;
+
 bool EffectTitle(std::string_view title);
 std::string EffectKey(const std::vector<std::string>& lines);
+int UsableWidth(float clipCenterX, float clipWidth, float clipSoftnessX,
+                int pivot, float labelPosX, float labelScaleX);
 monster::Layout Fit(int viewport, int size, float spacingY);
+monster::Layout FitWidth(int usableWidth, int size, float spacingY);
 
 struct Row {
     std::u16string text;
     bool stock;
+    int measuredWidth = 0;
 };
 // Prepare checks the entire logical line on a single face before any advances are read.
 using Prepare = std::function<bool(bool stock, std::u16string_view line)>;

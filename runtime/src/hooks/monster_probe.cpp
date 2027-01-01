@@ -298,10 +298,12 @@ struct BoundRow {
 struct RowBindings {
     Weak controller;
     std::vector<BoundRow> rows;
+    int probeCount = 0;
 
     void clear() {
         Scope scope(trace.sampling); // MarkAsChanged can enter other UI hooks.
         controller.reset();
+        probeCount = 0;
         for (auto& row : rows) {
             row.text.reset();
             if (row.label.handle) {
@@ -453,6 +455,16 @@ struct Replacement {
             auto& s = style.setting;
             s.offsetY = -plan.layout.Inset(index) - (plan.layout.pitch - 24) * 0.5f;
             if (line.text.empty()) line.text = u" ";
+            style.measuredWidth = 0;
+            if (log::GetLevel() == log::Level::Debug) {
+                Metrics probeMetrics{style.stockFont ? plan.stock : plan.custom, s.fontSize, plan.style, plan.spacingX, {}};
+                if (probeMetrics.Prepare(line.text)) {
+                    for (char16_t ch : line.text) {
+                        const int adv = probeMetrics.Measure(ch);
+                        if (adv > 0) style.measuredWidth += adv;
+                    }
+                }
+            }
             if (!Append(api::Utf8ToString(utf::Utf16ToUtf8(line.text)), &style)) return false;
             ++index;
         }
@@ -671,8 +683,13 @@ void SetText(Object* self, String* text, Method method) {
                     if (!row.label.matches(label)) row.label.reset(label);
                     ui::BindDetailRow(label, api::StringToUtf8(text), &row.style);
                     setText(self, text, method);
-                    if (metadata::IsUnityObjectAlive(self) && Read<Object*>(self, detailText) == label)
+                    if (metadata::IsUnityObjectAlive(self) && Read<Object*>(self, detailText) == label) {
                         ui::FinishDetailRow(label, Active());
+                        if (bindings.probeCount < 4) {
+                            ++bindings.probeCount;
+                            EmitDetailProbe("Monster", label, row.style.setting.fontSize, row.style.measuredWidth);
+                        }
+                    }
                     return;
                 }
             }
