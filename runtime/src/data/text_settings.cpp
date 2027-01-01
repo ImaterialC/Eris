@@ -411,40 +411,4 @@ size_t TextSettings::RuleCount() const {
     return entries_.size();
 }
 
-bool IsTransitionNodeSegment(std::string_view seg) {
-    if (seg == "WidgetOff") return true;
-    for (std::string_view prefix : {"ViewSlideIn", "ViewSlideOut", "ViewFadeIn", "ViewFadeOut"}) {
-        if (seg == prefix) return true;
-        if (seg.size() > prefix.size() && seg.substr(0, prefix.size()) == prefix && seg[prefix.size()] == '_') {
-            return true;
-        }
-    }
-    return false;
-}
-
-}  // namespace
-
-TextSettings::PatternKind TextSettings::ClassifyPattern(std::string_view pattern) {
-    const auto segs = SplitSegments(pattern);
-    bool hasMulti = false;
-    bool hasSingle = false;
-    for (const auto seg : segs) {
-        if (seg == "**") hasMulti = true;
-        else if (seg == "*") hasSingle = true;
-    }
-    if (hasMulti) return TextSettings::PatternKind::MultiWildcard;
-    if (hasSingle || pattern.find('*') != std::string_view::npos) return TextSettings::PatternKind::SingleWildcard;
-    return TextSettings::PatternKind::Exact;
-}
-
-std::string StripTransitionNodes(std::string_view path) {
-    const auto segs = SplitSegments(path);
-    std::string out;
-    out.reserve(path.size());
-    for (const auto seg : segs) {
-        if (IsTransitionNodeSegment(seg)) continue;
-        if (!out.empty()) out.push_back('/');
-        out.append(seg);
-    }
-    return out;
-} eris::data
+}  // namespace eris::data
