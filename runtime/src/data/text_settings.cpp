@@ -385,6 +385,9 @@ bool TextSettings::GetSetting(std::string_view hierarchyPath, TextSetting& outSe
                 OverlaySetting(entry.setting, outSetting);
                 if (matchedKey) *matchedKey = entry.pattern;
                 found = true;
+                // Transition variants can share one exact fallback. Keep the first
+                // and let the raw exact tier apply any state-specific override.
+                if (canonical && kind == PatternKind::Exact) break;
             }
         }
     };
