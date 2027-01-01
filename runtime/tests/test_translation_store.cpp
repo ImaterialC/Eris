@@ -64,9 +64,12 @@ int main() {
         "1264528800": "MUST_BE_EXCLUDED_KANA_A"
     })");
     WriteFile(transDir / "ui_paths.json", R"({
-        "UI Root/Menu/Title": { "メニュー": "Menu", "■ご注意■": "Scoped Override" },
+        "UI Root/Menu/Title": { "メニュー": "Menu", "■ご注意■": "Scoped Override",
+                                "一段\n \n二段": "One\n\nTwo" },
         "*": { "■ご注意■": "Priconne TL Team", "キャンセル": "Cancel", " 表示 ": " Show ",
-               "開始\n終了": "Start\nEnd", "決定": "[ABCDEF]OK[-]" }
+               "開始\n終了": "Start\nEnd", "開始終了": "Both", "決定": "[ABCDEF]OK[-]",
+               "一段 二段": "Joined", "一段\t\u3000二段": "Joined",
+               "物語{0}": "Story" }
     })");
     WriteFile(transDir / "story.json", R"({"キャンセル":"Duplicate","物語":"Story"," 物語 ":"Padded"," 表示":"Duplicate"})");
     WriteFile(transDir / "stories/Main/storytimeline_100101001.json", R"({
@@ -116,6 +119,12 @@ int main() {
     assert(store.TranslateUIPath("*", "開始\\n終了", out) && out == "Start\nEnd");
     assert(store.TranslateUIPath("*", "　キャンセル\t\r\n", out) && out == "　Cancel\t\r\n");
     assert(store.TranslateUIPath("*", "開始\r\n終了", out) && out == "Start\nEnd");
+    assert(!store.TranslateUIPath("*", "開始\n\n終了", out));
+    assert(!store.TranslateUIPath("*", "一段\n \n二段", out));
+    assert(!store.TranslateUIPath("*", "一段\n\t　\n二段", out));
+    assert(store.TranslateUIPath("UI Root/Menu/Title", "一段\r\n \r\n二段", out) && out == "One\n\nTwo");
+    assert(store.TranslateUIPath("*", " [aBc123]キャン\nセル[-]", out) && out == " [aBc123]Cancel[-]");
+    assert(!store.TranslateUIPath("*", "物語\n{0}", out));
     assert(store.TranslateUIPath("*", "[aBc123]キャンセル[-]", out) && out == "[aBc123]Cancel[-]");
     assert(store.TranslateUIPath("*", " [000000,FFFFFF] キャンセル　[-]\t", out) &&
            out == " [000000,FFFFFF] Cancel　[-]\t");

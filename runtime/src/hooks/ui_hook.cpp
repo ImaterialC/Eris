@@ -282,12 +282,10 @@ std::string ComputeHierarchyPath(Il2CppObject* component) {
     return fullPath;
 }
 
-bool IsDetailRow(std::string_view path) {
-    if (path.size() < 12 || path.substr(path.size() - 12) != "/DetailLabel") return false;
-    if (path.find("PartsMonsterDetailTextPlate/") != path.npos) return true;
-    return modules::Builtins().SkillStatus() == modules::Health::Ready &&
-           (path.find("PartsUnitSkillDetailTextPlate/") != path.npos ||
-            path.find("PartsUnitSkillDetailTextPlate(Clone)/") != path.npos);
+bool IsDetailRow(Il2CppObject* label, std::string_view path) {
+    return skill::IsDetailLabel(label) ||
+           (path.size() >= 12 && path.substr(path.size() - 12) == "/DetailLabel" &&
+            path.find("PartsMonsterDetailTextPlate/") != path.npos);
 }
 
 bool ReadCustomLabelTextId(Il2CppObject* obj, int32_t& outCurId) {
@@ -607,6 +605,7 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
     if (metadata::GetUnityCachedPtr(self) != cachedPtr) return nullptr;
     // Parents can change above an otherwise unchanged label or transform.
     auto path = ComputeHierarchyPath(self);
+    const bool detailRow = IsDetailRow(self, path);
     const bool matchedLastConstText = (isFromSetText && inValue == t_lastConstText.returnedPtr);
     const bool provenByConstText = matchedLastConstText && t_lastConstText.wasTranslated;
     const bool provenBySetText =
@@ -680,7 +679,7 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
 
         // Native rows (including the measurement pass and unmatched JP blocks)
         // must not inherit a global font, resize or translation from another label.
-        if (IsDetailRow(info.hierarchyPath)) {
+        if (detailRow) {
             RestoreLayout(self, info);
             info.lastAppliedText.clear();
             return nullptr;
@@ -956,7 +955,7 @@ void Hook_CustomUILabel_SetText(Il2CppObject* self, Il2CppString* str, void* arg
             config::Snapshot().enable_ui_translation && utf::ContainsJapanese(strUtf8)) {
             std::string candidate;
             const std::string path = ComputeHierarchyPath(self);
-            if (IsDetailRow(path)) {
+            if (IsDetailRow(self, path)) {
                 if (o_CustomUILabel_SetText) o_CustomUILabel_SetText(self, str, args, method);
                 return;
             }

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from eris_compiler.guards import (
+    contains_japanese,
     has_unexpanded_backreferences,
     normalize_newlines,
     normalize_playername,
@@ -425,7 +426,21 @@ class ParsedCorpus:
                 return val
 
         if regex_matcher is not None:
-            return regex_matcher.match(norm)
+            matched = regex_matcher.match(norm)
+            if matched is not None:
+                return matched
+
+        # Some JP paragraphs are hard-wrapped only in the game. Keep authored
+        # multiline matches above, and never flatten the translation itself.
+        core = norm.strip()
+        if "\n" in core and contains_japanese(core) and not re.search(r"\n\s*\n", core):
+            joined = core.replace("\n", "")
+            if not validate_placeholder_parity(norm, joined):
+                return None
+            for mp in maps:
+                val = mp.get(joined)
+                if val and val.strip() and validate_placeholder_parity(norm, val):
+                    return val
         return None
 
 

@@ -53,6 +53,13 @@ def test_global_priority_and_lazy_story_dedup(tmp_path: Path) -> None:
     assert corpus.ui_map[" 全段階合計[-]"] == " Total Score: "
     assert corpus.lookup("全段階合計[-]") == "Total Score:"
     matcher = corpus.build_regex_matcher()
+    assert corpus.lookup("装備\r\n品", corpus.master_map, matcher) == "Equipment"
+    assert corpus.lookup("装備\\n品", corpus.ui_map, matcher) == "Equip"
+    assert corpus.lookup("装備\n品", {"装備\n品": "Two\nlines"}) == "Two\nlines"
+    for gap in ("", " ", "\t", "\u3000", " \t\u3000"):
+        assert corpus.lookup(f"一段\n{gap}\n二段", {f"一段{gap}二段": "Joined"}) is None
+    assert corpus.lookup("一段\r\n \r\n二段", {"一段\n \n二段": "One\n\nTwo"}) == "One\n\nTwo"
+    assert corpus.lookup("物語\n{0}", {"物語{0}": "Story"}) is None
     keys: set[str] = set()
     build_ui_paths(None, set(), corpus, matcher, tmp_path, keys)
     assert "はい" in keys and long_line not in keys

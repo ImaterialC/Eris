@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <unordered_map>
 #include <utility>
 
 namespace eris::hooks::skill {
@@ -219,26 +220,23 @@ struct Plan {
     float spacing{};
     int style{};
 
-    bool Prepare(Object* label) {
+    const char* Prepare(Object* label, Object* p, const std::string& path) {
         const auto& l = metadata::Layout();
-        auto p = Read<Object*>(label, panel);
-        if (!metadata::IsUnityObjectAlive(p) || p->klass != schema.uiPanel) return false;
+        if (p->klass != schema.uiPanel) return "rejected-panel-type";
         float width = Read<float>(p, schema.width), height = Read<float>(p, schema.height);
-        auto path = ui::HierarchyPath(label);
         if (!std::isfinite(width) || width < 100 || width > 4096 || !std::isfinite(height) ||
-            height < 24 || height > 4096 || path.find("ScrollView/") == path.npos ||
-            path.find("PartsUnitSkillDetailTextPlate") == path.npos ||
-            path.size() < 12 || path.substr(path.size() - 12) != "/DetailLabel") return false;
+            height < 24 || height > 4096) return "rejected-viewport";
         viewportHeight = static_cast<int>(height);
         stock = StockFont(label);
-        if (!stock || unity::fonts::Glyph(stock, u'A') != 1) return false;
+        if (stock && unity::fonts::Glyph(stock, u'A') != 1) stock = nullptr;
         auto cfg = config::Snapshot();
         data::TextSetting rule;
         if (cfg.enable_text_settings) data::TranslationStore::Instance().GetTextSetting(path, rule);
         if (cfg.enable_custom_font && api::il2cpp_gc_wbarrier_set_field)
             custom = static_cast<Object*>(unity::fonts::GetFont(rule.font));
         if (!metadata::IsUnityObjectAlive(custom) || custom->klass != l.fontClass) custom = nullptr;
-        if (!metadata::IsUnityObjectAlive(label)) return false;
+        if (!custom && !stock) return "rejected-font";
+        if (!metadata::IsUnityObjectAlive(label)) return "label-lost";
         const int size = rule.EffectiveSize(Read<int>(label, l.uiLabel_fontSize));
         const bool fractional = Read<bool>(label, useFloat);
         spacing = rule.hasSpacingX ? rule.spacingX :
@@ -248,7 +246,7 @@ struct Plan {
         style = Read<int>(label, fontStyle);
         layout = policy::Fit(static_cast<int>(width), size, spacingY);
         if (!layout.width || !std::isfinite(spacing) || std::abs(spacing) > 16 || style < 0 || style > 3)
-            return false;
+            return "rejected-metrics";
         base.skill = true;
         auto& s = base.setting;
         s.font = rule.font;
@@ -264,7 +262,7 @@ struct Plan {
         s.overflow = 1; // ClampContent
         s.maxLines = 1;
         s.alignment = 1;
-        return true;
+        return nullptr;
     }
 
     std::vector<policy::Row> Wrap(const std::string& text) const {
@@ -283,30 +281,68 @@ struct Plan {
     }
 };
 
-struct BindingRow {
-    Handle text, label;
-    ui::DetailRow style;
+using Styles = std::unordered_map<size_t, ui::DetailRow>;
+
+// The list owns its input strings. The pool owns the plates and can recycle
+// one for a different row (including a title) on every scroll.
+struct Sample {
+    Handle plate;
+    size_t index{};
+
+    bool Owns(void* label) const {
+        auto owner = plate.Get();
+        return metadata::IsUnityObjectAlive(owner) && Read<Object*>(owner, schema.label) == label;
+    }
 };
 
 struct Popup {
-    Handle controller, original, replacement, firstSplit, sample;
-    std::vector<BindingRow> bindings;
+    Handle controller, original, replacement, firstSplit;
+    std::unordered_map<Object*, Sample> samples;
+    Styles styles;
     std::string description;
-    Rows native;
+    Rows rows;
     int ticks = 0;
     bool sawSplit = false;
+    const char* missing = "sample-missing";
+
+    bool OwnsList() const {
+        auto owner = controller.Get();
+        auto list = replacement.id ? replacement.Get() : original.Get();
+        return list && metadata::IsUnityObjectAlive(owner) && Read<Object*>(owner, schema.rows) == list;
+    }
+
+    Sample* Capture(Object* plate, Object* label, String* text) {
+        if (!OwnsList()) {
+            missing = "list-mismatch";
+            return nullptr;
+        }
+        auto item = std::find_if(rows.begin(), rows.end(),
+            [text](Item row) { return row.kind == 1 && row.text == text; });
+        if (item == rows.end()) {
+            missing = "tuple-mismatch";
+            return nullptr;
+        }
+        auto& sample = samples[label];
+        if (sample.plate.Get() != plate && !sample.plate.Reset(plate)) {
+            missing = "plate-handle-failed";
+            return nullptr;
+        }
+        sample.index = static_cast<size_t>(item - rows.begin());
+        return &sample;
+    }
 
     void Clear() {
-        for (auto& row : bindings)
-            if (auto label = row.label.Get()) ui::FinishDetailRow(label, false);
-        bindings.clear();
-        native.clear();
+        for (auto& [label, sample] : samples)
+            if (sample.Owns(label)) ui::FinishDetailRow(label, false);
+        samples.clear();
+        styles.clear();
+        rows.clear();
         description.clear();
         controller.Reset();
         original.Reset();
         replacement.Reset();
         firstSplit.Reset();
-        sample.Reset();
+        missing = "sample-missing";
         ticks = 0;
         sawSplit = false;
     }
@@ -331,7 +367,7 @@ struct Replacement {
     Object* list = api::il2cpp_object_new(schema.list);
     Root root{list};
     Rows expected;
-    std::vector<BindingRow> bindings;
+    Styles styles;
     std::vector<std::string> outputs;
     int contentHeight = 0;
 
@@ -345,11 +381,7 @@ struct Replacement {
         if (!textRoot.handle || !InvokeVoid(schema.add, list, args)) return false;
         expected.push_back(row);
         contentHeight += row.kind == 0 ? 32 : 24;
-        if (style) {
-            auto& bound = bindings.emplace_back();
-            if (!bound.text.Reset(row.text)) return false;
-            bound.style = *style;
-        }
+        if (style) styles.emplace(expected.size() - 1, *style);
         return true;
     }
 
@@ -380,7 +412,7 @@ bool Same(const Rows& a, const Rows& b) {
 }
 
 bool Rebuild(Object* controller, const Plan& plan) {
-    const auto& native = popup.native;
+    const auto& native = popup.rows;
     Rows desc;
     if (native.empty() || native.front().kind != 0) return false;
     if (!popup.description.empty() && !policy::EffectTitle(api::StringToUtf8(native.front().text))) {
@@ -388,6 +420,7 @@ bool Rebuild(Object* controller, const Plan& plan) {
         for (size_t i = 0; i < desc.size(); ++i)
             if (desc[i].kind != 1 || native[i+1].kind != 1 || desc[i].text != native[i+1].text) return false;
     }
+    Trace("description-rows", desc.size());
     Replacement out;
     if (!out.root.handle || !InvokeVoid(schema.construct, out.list, nullptr)) return false;
     for (size_t i = 0; i < native.size();) {
@@ -411,6 +444,7 @@ bool Rebuild(Object* controller, const Plan& plan) {
             Trace(translated.empty() ? "effect-miss" : "effect-hit", key.size());
         }
         auto wrapped = plan.Wrap(translated);
+        if (!translated.empty()) Trace(wrapped.empty() ? "wrap-failed" : "wrapped", wrapped.size());
         if (!wrapped.empty()) {
             if (!out.Block(plan, wrapped, translated)) return false;
             i = end;
@@ -427,14 +461,17 @@ bool Rebuild(Object* controller, const Plan& plan) {
     if (!ReadRows(out.list, staged) || !Same(staged, out.expected) ||
         !NativeLayout(controller, popup.original.Get(), current) || !Same(current, native) || !Active() ||
         !popup.replacement.Reset(out.list)) return false;
-    popup.bindings.swap(out.bindings);
+    popup.styles.swap(out.styles);
+    popup.rows.swap(out.expected);
     // Native Initialize computes the size list and refreshes recycled plates.
     void* args[] = {out.list};
     Rows actual;
     if (!InvokeVoid(schema.init, controller, args) || !NativeLayout(controller, out.list, actual) ||
-        !Same(actual, out.expected)) {
+        !Same(actual, popup.rows)) {
         Trace("rollback");
         popup.replacement.Reset();
+        popup.rows.swap(out.expected);
+        popup.styles.clear();
         args[0] = popup.original.Get();
         if (metadata::IsUnityObjectAlive(controller) && !InvokeVoid(schema.init, controller, args))
             log::Warn("[Skill] Failed to restore native list");
@@ -447,40 +484,52 @@ bool Rebuild(Object* controller, const Plan& plan) {
 
 void TryLayout() {
     if (!popup.ticks || busy || collecting) return;
-    auto controller = popup.controller.Get();
-    auto label = popup.sample.Get();
-    if (!Active() || !metadata::IsUnityObjectAlive(controller) ||
-        Read<Object*>(controller, schema.rows) != popup.original.Get()) {
+    if (!Active() || !popup.OwnsList()) {
         popup.Clear();
         return;
     }
-    // A cold plate can enter Initialize before NGUI assigns its panel.
-    auto current = Read<String*>(metadata::IsUnityObjectAlive(label) ? label : nullptr,
-                                 metadata::Layout().uiLabel_text);
-    if (!current || !std::any_of(popup.native.begin(), popup.native.end(),
-            [current](Item item) { return item.kind == 1 && item.text == current; }) ||
-        !metadata::IsUnityObjectAlive(Read<Object*>(label, panel))) {
-        if (--popup.ticks == 0) {
-            Trace("no-live-plate");
-            popup.Clear();
-        }
-        return;
+    // v330 passes Item2 directly to Initialize, but SetText formats it and
+    // may also reuse an equal mText. Only the input has tuple identity.
+    Object *label = nullptr, *viewport = nullptr;
+    size_t live = 0, equal = 0;
+    bool samePointer = false;
+    for (auto& [candidate, sample] : popup.samples) {
+        if (!sample.Owns(candidate) || !metadata::IsUnityObjectAlive(candidate) ||
+            sample.index >= popup.rows.size()) continue;
+        ++live;
+        auto current = Read<String*>(candidate, metadata::Layout().uiLabel_text);
+        auto input = popup.rows[sample.index].text;
+        if (!api::StringsEqual(input, current)) continue;
+        ++equal;
+        viewport = Read<Object*>(candidate, panel);
+        if (!metadata::IsUnityObjectAlive(viewport)) continue;
+        label = candidate;
+        samePointer = input == current;
+        break;
     }
+    if (!label && --popup.ticks) return;
+
     busy = true;
     popup.ticks = 0;
-    Plan plan;
-    if (!plan.Prepare(label)) {
-        Trace("rejected-viewport-or-font");
-        popup.Clear();
-    } else if (!Rebuild(controller, plan)) {
-        Trace("native-rows");
-        popup.Clear();
+    if (!label) {
+        Trace(!live ? popup.missing : !equal ? "text-mismatch" : "panel-null", live);
     } else {
-        popup.sample.Reset();
-        popup.firstSplit.Reset();
-        popup.native.clear();
-        popup.description.clear();
+        auto path = ui::HierarchyPath(label);
+        if (events < 64) {
+            ++events;
+            log::Debug("[Skill] live-plate text=%s path=%s", samePointer ? "same-pointer" : "equal-value",
+                       path.empty() ? "<unavailable>" : path.c_str());
+        }
+        Plan plan;
+        if (auto reason = plan.Prepare(label, viewport, path)) Trace(reason);
+        else {
+            Trace("wrap-width", plan.layout.width);
+            if (!Rebuild(popup.controller.Get(), plan)) Trace("native-rows");
+        }
     }
+    // Even on fallback the active popup owns native rows during recycling.
+    popup.firstSplit.Reset();
+    popup.description.clear();
     busy = false;
 }
 
@@ -518,13 +567,13 @@ Object* Split(void* opaque, String* input, Method method) {
 void Initialize(Object* self, Object* list, Method method) {
     if (!uiThread || busy || !self || self != popup.controller.Get()) return initialize(self, list, method);
     if (!collecting || !Active() || popup.original.id || !popup.original.Reset(list, true) ||
-        !ReadRows(list, popup.native)) {
+        !ReadRows(list, popup.rows)) {
         popup.Clear();
         return initialize(self, list, method);
     }
     initialize(self, list, method);
     Rows checked;
-    if (!NativeLayout(self, list, checked) || !Same(checked, popup.native)) {
+    if (!NativeLayout(self, list, checked) || !Same(checked, popup.rows)) {
         Trace("rejected-native-layout");
         popup.Clear();
         return;
@@ -537,34 +586,31 @@ void Plate(Object* self, int32_t kind, String* text, Method method) {
     if (!uiThread || !popup.controller.id || !self || self->klass != schema.plate || !metadata::IsUnityObjectAlive(self))
         return plateInit(self, kind, text, method);
     auto label = Read<Object*>(self, schema.label);
-    if (!metadata::IsUnityObjectAlive(label) || label->klass != metadata::Layout().customUILabelClass)
+    if (!metadata::IsUnityObjectAlive(label) || label->klass != metadata::Layout().customUILabelClass) {
+        if (kind == 1) popup.missing = "label-missing";
         return plateInit(self, kind, text, method);
-    if (kind == 1 && text && Active() && popup.replacement.id) {
-        auto controller = popup.controller.Get();
-        if (metadata::IsUnityObjectAlive(controller) &&
-            Read<Object*>(controller, schema.rows) == popup.replacement.Get()) {
-            for (auto& row : popup.bindings) {
-                if (row.text.Get() != reinterpret_cast<Object*>(text)) continue;
-                if (!row.label.Reset(label)) break;
-                ui::BindDetailRow(label, api::StringToUtf8(text), &row.style);
-                plateInit(self, kind, text, method);
-                if (metadata::IsUnityObjectAlive(self) && Read<Object*>(self, schema.label) == label)
-                    ui::FinishDetailRow(label, Active());
-                return;
-            }
-        }
     }
-    if (popup.sample.Get() == label) popup.sample.Reset();
-    ui::FinishDetailRow(label, false);
+    // Publish detailText before SetText and its nested setters run, including
+    // on native misses, spacer rows and every subsequent pool rebind.
+    auto sample = kind == 1 && text && Active() ? popup.Capture(self, label, text) : nullptr;
+    if (!sample) popup.samples.erase(label);
+    auto style = sample ? popup.styles.find(sample->index) : popup.styles.end();
+    const bool styled = style != popup.styles.end();
+    if (styled) ui::BindDetailRow(label, api::StringToUtf8(text), &style->second);
+    else ui::FinishDetailRow(label, false);
     plateInit(self, kind, text, method);
-    if (!busy && (collecting || popup.ticks) && kind == 1 && text && metadata::IsUnityObjectAlive(label) &&
-        std::any_of(popup.native.begin(), popup.native.end(),
-            [text](Item item) { return item.kind == 1 && item.text == text; }))
-        popup.sample.Reset(label);
+    if (styled && metadata::IsUnityObjectAlive(self) && Read<Object*>(self, schema.label) == label)
+        ui::FinishDetailRow(label, Active());
 }
 }  // namespace
 
 bool Installed() { return installed.load(std::memory_order_acquire); }
+
+bool IsDetailLabel(void* label) {
+    if (!uiThread || popup.samples.empty()) return false;
+    auto it = popup.samples.find(static_cast<Object*>(label));
+    return it != popup.samples.end() && it->second.Owns(label) && popup.OwnsList() && Active();
+}
 
 void PanelTick() {
     if (!Installed()) return;
@@ -572,11 +618,10 @@ void PanelTick() {
     if (busy || collecting || !popup.controller.id) return;
     if (popup.ticks) return TryLayout();
     auto controller = popup.controller.Get();
-    bool live = metadata::IsUnityObjectAlive(controller) && popup.replacement.Get() &&
-                Read<Object*>(controller, schema.rows) == popup.replacement.Get();
+    bool live = popup.OwnsList();
     if (live && Active()) return;
     busy = true;
-    if (live && popup.original.Get()) {
+    if (live && popup.replacement.id && popup.original.Get()) {
         void* args[] = {popup.original.Get()};
         if (!InvokeVoid(schema.init, controller, args)) log::Warn("[Skill] Failed to restore native list");
     }
