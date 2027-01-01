@@ -181,6 +181,11 @@ def build_pack(
     verify_font_objects: bool = True,
 ) -> dict[str, Any]:
     """Compile an Eris translation pack into opts.out_dir (outer eris-pack.json + tier ZIPs + build-report.json)."""
+    if opts.jp_donor is not None and opts.stamp_archives:
+        raise ValueError(
+            "--jp-donor cannot be combined with --stamp-archives "
+            "(local proprietary JP donor builds are not releasable)"
+        )
     en_root = resolve_translation_root(opts.retl_dir, opts.profile.translation_subpath)
     upstream_commit = detect_git_commit(opts.retl_dir)
     now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -201,6 +206,20 @@ def build_pack(
         # 1. Parse XUnity corpus (zero credit-stripping).
         corpus = parse_translation_corpus(en_root, exclude_text_dirs=opts.profile.exclude_text_dirs)
         regex_matcher = corpus.build_regex_matcher()
+        const_regex_matcher = corpus.build_const_regex_matcher()
+
+        # Collect BMP kanji observed in EN translations for ExtraBold's compact subset.
+        corpus_extra_kanji: set[int] = set()
+        for val in corpus.global_map.values():
+            for ch in val:
+                cp = ord(ch)
+                if 0x4E00 <= cp <= 0x9FFF:
+                    corpus_extra_kanji.add(cp)
+        for rule in corpus.regex_rules:
+            for ch in rule.replacement:
+                cp = ord(ch)
+                if 0x4E00 <= cp <= 0x9FFF:
+                    corpus_extra_kanji.add(cp)
 
         # 2. Load Master queries and optional dumps.
         queries, baseline_hashes = load_master_queries(opts.extra_master_queries)
@@ -212,11 +231,17 @@ def build_pack(
         )
 
         # 3. Audit fonts & stage data bundles.
+        cache_root = opts.cache_dir or (out_dir / ".cache")
         fonts_res = build_fonts(
             en_root,
             core_dir,
             target_unity_major=opts.profile.target_unity_major,
             verify_font_objects=verify_font_objects,
+            donor_fonts_dir=opts.donor_fonts_dir,
+            cache_dir=cache_root,
+            fetch_font_donors=opts.fetch_font_donors,
+            jp_donor=opts.jp_donor,
+            corpus_extra_kanji=corpus_extra_kanji,
         )
         story_sources = _collect_story_bundles(en_root, fonts_res.rerouted_story_bundles)
         bundles_res = build_bundles(
@@ -237,6 +262,7 @@ def build_pack(
             fonts_res.registry,
             opts.profile.default_font,
             core_dir,
+            const_regex_matcher=const_regex_matcher,
         )
 
         story_res = build_stories(
@@ -323,7 +349,10 @@ def build_pack(
             "unit_aliases": bool(dynamic["unit_aliases"]),
             "android_story_bundles": android_story_bundles,
             "full_stories": bool(opts.passthrough_story_bundles and android_story_bundles > 0),
+            "composite_fonts": fonts_res.composite_fonts,
         }
+        if fonts_res.proprietary_local_font:
+            capabilities["proprietary_local_font"] = True
         if opts.story_timelines_format == "pack":
             capabilities.update(
                 story_timelines_pack=True,
@@ -467,6 +496,9 @@ def build_pack(
             "delta_master_tables": master_res.delta_table_count,
             "included_fonts": fonts_res.included_fonts,
             "skipped_fonts": fonts_res.skipped_fonts,
+            "composite_fonts": fonts_res.composite_status,
+            "composite_font_details": fonts_res.composite_details,
+            "dropped_resizer_rules": corpus.dropped_resizer_rules,
             "rerouted_font_dir_stories": [p.name for p in fonts_res.rerouted_story_bundles],
             "staged_bundles_count": len(bundles_res.staged_bundles),
             "skipped_bundles": bundles_res.skipped_bundles,

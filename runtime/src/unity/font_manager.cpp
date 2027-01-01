@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iterator>
 #include "data/story_assets.h"
+#include "yyjson.h"
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -36,6 +37,7 @@ std::vector<uintptr_t> g_fontHandles;
 std::unordered_map<std::string, void*> g_loadedFonts;
 std::vector<std::string> g_availableNames;
 std::unordered_set<void*> g_guardedFaces;
+std::unordered_map<void*, std::shared_ptr<const CoverageTable>> g_compositeCoverage;
 void* g_defaultFont = nullptr;
 std::string g_defaultFontName;
 std::atomic<bool> g_loaded{false};
@@ -90,6 +92,56 @@ void Init() {
     g_loaded.store(false, std::memory_order_release);
 }
 
+bool ParseCoverageJson(std::string_view jsonText,
+                       std::unordered_map<std::string, ParsedCoverageEntry>& out) {
+    out.clear();
+    yyjson_doc* doc = yyjson_read(jsonText.data(), jsonText.size(), 0);
+    if (!doc) return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return false;
+    }
+    yyjson_val* ver = yyjson_obj_get(root, "schema_version");
+    yyjson_val* fonts = yyjson_obj_get(root, "fonts");
+    if (!ver || !yyjson_is_int(ver) || yyjson_get_sint(ver) != 1 || !fonts || !yyjson_is_obj(fonts)) {
+        yyjson_doc_free(doc);
+        return false;
+    }
+    yyjson_obj_iter it = yyjson_obj_iter_with(fonts);
+    yyjson_val* key = nullptr;
+    while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
+        yyjson_val* val = yyjson_obj_iter_get_val(key);
+        if (!val || !yyjson_is_obj(val)) continue;
+        yyjson_val* sha = yyjson_obj_get(val, "sha256");
+        yyjson_val* ranges = yyjson_obj_get(val, "ranges");
+        if (!sha || !yyjson_is_str(sha) || yyjson_get_len(sha) != 64 || !ranges || !yyjson_is_arr(ranges)) continue;
+        auto table = std::make_shared<CoverageTable>();
+        table->ranges.reserve(yyjson_arr_size(ranges));
+        bool valid = true;
+        int prevHi = -1;
+        size_t idx = 0, max = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(ranges, idx, max, item) {
+            if (!yyjson_is_arr(item) || yyjson_arr_size(item) != 2) { valid = false; break; }
+            yyjson_val* vlo = yyjson_arr_get(item, 0);
+            yyjson_val* vhi = yyjson_arr_get(item, 1);
+            if (!yyjson_is_int(vlo) || !yyjson_is_int(vhi)) { valid = false; break; }
+            const int64_t lo = yyjson_get_sint(vlo);
+            const int64_t hi = yyjson_get_sint(vhi);
+            if (lo < 0x20 || hi < lo || hi > 0xffff || lo <= prevHi) { valid = false; break; }
+            prevHi = static_cast<int>(hi);
+            table->ranges.push_back({static_cast<char16_t>(lo), static_cast<char16_t>(hi)});
+        }
+        if (!valid || table->Empty()) continue;
+        std::string fname(yyjson_get_str(key), yyjson_get_len(key));
+        out.emplace(text::ToLowerAscii(fname),
+                    ParsedCoverageEntry{std::string(yyjson_get_str(sha), yyjson_get_len(sha)), std::move(table)});
+    }
+    yyjson_doc_free(doc);
+    return !out.empty();
+}
+
 void Reload() {
     if (loading || !metadata::VersionReady()) return;
     loading = true;
@@ -101,6 +153,7 @@ void Reload() {
     g_loadedFonts.clear();
     g_availableNames.clear();
     g_guardedFaces.clear();
+    g_compositeCoverage.clear();
     g_defaultFont = nullptr;
 
     const auto cfg = config::Snapshot();
@@ -118,26 +171,46 @@ void Reload() {
     }
 
     namespace fs = std::filesystem;
-    std::vector<fs::path> bundleFiles;
     const std::string transDir = config::GetTranslationsDirectory();
-    for (const char* rootName : {"font.unity3d", "font.bundle"}) {
-        std::error_code ec;
-        fs::path rootPath = fs::path(transDir) / rootName;
-        if (fs::is_regular_file(rootPath, ec) && !ec) {
-            bundleFiles.push_back(std::move(rootPath));
+    const fs::path fontsDir = fs::path(transDir) / "fonts";
+    const fs::path compositeDir = fontsDir / "composite-v1";
+    const fs::path glyphDir = fontsDir / "glyph-v1";
+    std::error_code ec;
+
+    // Parse data-driven coverage metadata for composite-v1 bundles.
+    std::unordered_map<std::string, ParsedCoverageEntry> compositeCov;
+    {
+        const fs::path covPath = compositeDir / "coverage.json";
+        if (fs::is_regular_file(covPath, ec) && !ec) {
+            std::ifstream f(covPath, std::ios::binary);
+            std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (!ParseCoverageJson(raw, compositeCov)) {
+                log::Warn("[Font] Invalid composite coverage.json; composite-v1 bundles skipped.");
+            }
         }
     }
 
-    const fs::path fontsDir = fs::path(transDir) / "fonts";
-    std::error_code ec;
-    // Only glyph-aware clients opt in to the compiler's guarded directory.
-    for (const auto& dir : {fontsDir, fontsDir / "glyph-v1"}) {
-        if (!fs::is_directory(dir, ec) || ec) continue;
+    // Priority order: composite-v1 first, then glyph-v1, then fonts/, then root fallback.
+    std::vector<fs::path> bundleFiles;
+    auto collectDir = [&](const fs::path& dir) {
+        std::vector<fs::path> found;
+        if (!fs::is_directory(dir, ec) || ec) return;
         for (const auto& entry : fs::directory_iterator(dir, ec)) {
             if (ec) break;
             if (entry.is_regular_file(ec) && IsFontExtension(entry.path())) {
-                bundleFiles.push_back(entry.path());
+                found.push_back(entry.path());
             }
+        }
+        std::sort(found.begin(), found.end());
+        bundleFiles.insert(bundleFiles.end(), found.begin(), found.end());
+    };
+    collectDir(compositeDir);
+    collectDir(glyphDir);
+    collectDir(fontsDir);
+    for (const char* rootName : {"font.unity3d", "font.bundle"}) {
+        fs::path rootPath = fs::path(transDir) / rootName;
+        if (fs::is_regular_file(rootPath, ec) && !ec) {
+            bundleFiles.push_back(std::move(rootPath));
         }
     }
 
@@ -150,10 +223,16 @@ void Reload() {
     for (std::string digest; verified >> digest;) {
         if (digest.size() == 64) android.insert(digest);
     }
-    std::sort(bundleFiles.begin(), bundleFiles.end());
+
+    std::unordered_set<std::string> loadedStems;
     for (const auto& path : bundleFiles) {
         const std::string pathStr = path.string();
         const std::string baseName = path.filename().string();
+        const std::string lowerBase = text::ToLowerAscii(baseName);
+        const std::string lowerStem = text::ToLowerAscii(path.stem().string());
+        if (loadedStems.count(lowerStem)) continue;
+
+        const bool isComposite = path.parent_path() == compositeDir;
 
         // Pre-validate UnityFS header in pure C++ (replaces unsafe SIGSEGV/siglongjmp hack).
         const text::UnityFsHeaderInfo hdr = text::InspectUnityFsFile(pathStr);
@@ -176,6 +255,7 @@ void Reload() {
         Il2CppString* sPath = api::Utf8ToString(pathStr);
         if (!sPath) continue;
 
+        std::shared_ptr<const CoverageTable> covTable;
         {
             std::ifstream file(path, std::ios::binary);
             std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -184,8 +264,17 @@ void Reload() {
                 log::Warn("[Font] Skipping '%s' without verified Android digest. Recompile the pack.", baseName.c_str());
                 continue;
             }
-            log::Info("[Font] %s bytes=%zu sha256=%s Unity=%s runtime=%s", pathStr.c_str(),
-                      bytes.size(), digest.c_str(), hdr.unity_version.c_str(), runtimeUnityVer.c_str());
+            if (isComposite) {
+                auto covIt = compositeCov.find(lowerBase);
+                if (covIt == compositeCov.end() || covIt->second.sha256 != digest || !covIt->second.table) {
+                    log::Warn("[Font] Skipping composite '%s': missing or mismatched coverage.json entry.", baseName.c_str());
+                    continue;
+                }
+                covTable = covIt->second.table;
+            }
+            log::Info("[Font] %s bytes=%zu sha256=%s Unity=%s runtime=%s composite=%d ranges=%zu",
+                      pathStr.c_str(), bytes.size(), digest.c_str(), hdr.unity_version.c_str(),
+                      runtimeUnityVer.c_str(), isComposite ? 1 : 0, covTable ? covTable->ranges.size() : 0);
         }
         void* args[] = {sPath};
         auto bundle = Invoke(loadMethod, nullptr, args);
@@ -194,6 +283,7 @@ void Reload() {
             continue;
         }
 
+        bool loadedAny = false;
         auto assets = reinterpret_cast<Il2CppArray*>(Invoke(loadAssets, bundle));
         if (assets && assets->max_length > 0) {
             auto** items = reinterpret_cast<Il2CppObject**>(metadata::ArrayData(assets));
@@ -220,10 +310,15 @@ void Reload() {
                 }
 
                 g_loadedFonts[text::ToLowerAscii(fontName)] = asset;
-                g_loadedFonts[text::ToLowerAscii(baseName)] = asset;
-                g_loadedFonts[text::ToLowerAscii(path.stem().string())] = asset;
-                if (path.parent_path() == fontsDir / "glyph-v1") g_guardedFaces.insert(asset);
+                g_loadedFonts[lowerBase] = asset;
+                g_loadedFonts[lowerStem] = asset;
+                if (covTable) {
+                    g_compositeCoverage[asset] = covTable;
+                } else if (path.parent_path() == glyphDir) {
+                    g_guardedFaces.insert(asset);
+                }
                 g_availableNames.push_back(fontName);
+                loadedAny = true;
                 if (!g_defaultFont) {
                     g_defaultFont = asset;
                     if (g_defaultFontName.empty()) {
@@ -234,6 +329,7 @@ void Reload() {
                           fontName.c_str(), baseName.c_str(), hdr.unity_version.c_str());
             }
         }
+        if (loadedAny) loadedStems.insert(lowerStem);
 
         bool destroyAssets = false;
         void* unloadArgs[] = {&destroyAssets};
@@ -337,31 +433,48 @@ int Glyph(void* font, char16_t code) {
 
 bool CoversLabel(void* font, std::string_view value) {
     if (!metadata::IsUnityObjectAlive(font)) return false;
-    // Cache successful ASCII probes for the currently selected, rooted face.
+    // Cache successful BMP probes for the currently selected, rooted face.
     // Missing or failed probes are retried when the label is recycled.
     struct Cache {
         void* font = nullptr;
         unsigned generation = 0;
-        std::array<bool, 128> covered{};
+        std::array<bool, 128> ascii{};
+        std::unordered_set<char16_t> bmp;
     };
     thread_local Cache cache;
     const auto generation = g_generation.load();
-    if (cache.font != font || cache.generation != generation) cache = {font, generation, {}};
-    bool guarded;
+    if (cache.font != font || cache.generation != generation) {
+        cache.font = font;
+        cache.generation = generation;
+        cache.ascii.fill(false);
+        cache.bmp.clear();
+    }
+    bool guarded = false;
+    std::shared_ptr<const CoverageTable> coverage;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        guarded = g_guardedFaces.count(font) != 0;
+        auto it = g_compositeCoverage.find(font);
+        if (it != g_compositeCoverage.end()) {
+            coverage = it->second;
+        } else {
+            guarded = g_guardedFaces.count(font) != 0;
+        }
     }
     return CoversRenderedText(value, [&](char16_t c) {
-        if (c < cache.covered.size() && cache.covered[c]) return 1;
+        if (c < cache.ascii.size() && cache.ascii[c]) return 1;
+        if (c >= cache.ascii.size() && cache.bmp.count(c)) return 1;
         const auto result = Glyph(font, c);
-        if (result == 1 && c < cache.covered.size()) cache.covered[c] = true;
+        if (result == 1) {
+            if (c < cache.ascii.size()) cache.ascii[c] = true;
+            else if (cache.bmp.size() < 4096) cache.bmp.insert(c);
+        }
         return result;
-    }, guarded);
+    }, guarded, coverage.get());
 }
 
 bool CurrentFontSupportsJapanese() {
-    return Glyph(GetDefaultFont(), u'あ') == 1;
+    auto* font = GetDefaultFont();
+    return font && CoversLabel(font, u8"あ");
 }
 
 void* GetFontMaterial(void* font) {

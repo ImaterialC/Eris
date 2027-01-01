@@ -55,7 +55,12 @@ struct TextSetting {
 
     bool hasEllipsis = false;
     bool ellipsis = false;
+
+    bool operator==(const TextSetting& o) const;
 };
+
+// Strips Priconne transient NGUI animation parent segments (WidgetOff, ViewSlideIn_*, etc.).
+std::string StripTransitionNodes(std::string_view path);
 
 // Called only for translated NGUI labels. Explicit layout rules take priority.
 bool FitTranslatedLabel(TextSetting& setting, std::string_view path, int width, int height,
@@ -85,8 +90,11 @@ private:
     struct Entry {
         std::string pattern;
         PatternKind kind = PatternKind::Exact;
+        std::string canonicalPattern;
+        PatternKind canonicalKind = PatternKind::Exact;
         TextSetting setting;
     };
+    static PatternKind ClassifyPattern(std::string_view pattern);
     std::vector<Entry> entries_;
 };
 

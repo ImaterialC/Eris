@@ -217,13 +217,16 @@ struct Plan {
     ui::DetailRow base;
     Object *custom{}, *stock{};
     int viewportHeight{};
+    int wrapBudget{};
     float spacing{};
     int style{};
 
-    const char* Prepare(Object* label, Object* p, const std::string& path) {
+    const char* Prepare(Object* label, Object* p, const std::string& path, float driftScale = 1.0f) {
         const auto& l = metadata::Layout();
         if (p->klass != schema.uiPanel) return "rejected-panel-type";
-        float width = Read<float>(p, schema.width), height = Read<float>(p, schema.height);
+        Vec4 range{};
+        std::memcpy(&range, clip.ConstPtr<Vec4>(p), sizeof(range));
+        const float width = range.z, height = range.w;
         if (!std::isfinite(width) || width < 100 || width > 4096 || !std::isfinite(height) ||
             height < 24 || height > 4096) return "rejected-viewport";
         viewportHeight = static_cast<int>(height);
@@ -237,16 +240,32 @@ struct Plan {
         if (!metadata::IsUnityObjectAlive(custom) || custom->klass != l.fontClass) custom = nullptr;
         if (!custom && !stock) return "rejected-font";
         if (!metadata::IsUnityObjectAlive(label)) return "label-lost";
-        const int size = rule.EffectiveSize(Read<int>(label, l.uiLabel_fontSize));
+        const int origSize = Read<int>(label, l.uiLabel_fontSize);
+        const bool hasExplicitSize = rule.hasFontSize || rule.hasFontSizeDelta ||
+                                     (rule.hasFontSizeScale && rule.fontSizeScale != 1.0f);
+        const int size = hasExplicitSize ? rule.EffectiveSize(origSize) : policy::kDefaultFontSize;
         const bool fractional = Read<bool>(label, useFloat);
         spacing = rule.hasSpacingX ? rule.spacingX :
             fractional ? Read<float>(label, floatX) : Read<int>(label, l.uiLabel_spacingX);
         const float spacingY = rule.hasSpacingY ? rule.spacingY :
             fractional ? Read<float>(label, floatY) : Read<int>(label, l.uiLabel_spacingY);
         style = Read<int>(label, fontStyle);
-        layout = policy::Fit(static_cast<int>(width), size, spacingY);
+
+        int usableW = 0;
+        float posX = 0.0f, scaleX = 1.0f;
+        if (pivot && ComputePanelRelativeX(label, p, posX, scaleX)) {
+            const float softX = clipSoftness ? Read<Vec2>(p, clipSoftness).x : 0.0f;
+            const int pv = Read<int>(label, pivot, -1);
+            usableW = policy::UsableWidth(range.x, width, softX, pv, posX, scaleX);
+        }
+        layout = usableW > 0 ? policy::FitWidth(usableW, size, spacingY)
+                             : policy::Fit(static_cast<int>(width), size, spacingY);
         if (!layout.width || !std::isfinite(spacing) || std::abs(spacing) > 16 || style < 0 || style > 3)
             return "rejected-metrics";
+        const float safeDrift = (std::isfinite(driftScale) && driftScale >= 1.0f && driftScale <= 2.5f)
+                                    ? driftScale
+                                    : 1.0f;
+        wrapBudget = std::max(120, static_cast<int>(std::floor((layout.width - 8) / safeDrift)));
         base.skill = true;
         auto& s = base.setting;
         s.font = rule.font;
@@ -269,7 +288,7 @@ struct Plan {
         Metrics faces[] = {{custom, base.setting.fontSize, style, spacing, {}},
                            {stock, base.setting.fontSize, style, spacing, {}}};
         Metrics* metrics = nullptr;
-        return policy::Wrap(utf::Utf8ToUtf16(text), layout.width - 4,
+        return policy::Wrap(utf::Utf8ToUtf16(text), wrapBudget,
             [&](bool useStock, std::u16string_view line) {
                 metrics = &faces[useStock ? 1 : 0];
                 auto font = metrics->font;
@@ -300,9 +319,13 @@ struct Popup {
     std::unordered_map<Object*, Sample> samples;
     Styles styles;
     std::string description;
-    Rows rows;
+    Rows rows, nativeRows;
     int ticks = 0;
+    int probeCount = 0;
     bool sawSplit = false;
+    bool driftRetried = false;
+    bool pendingDriftRebuild = false;
+    float driftScale = 1.0f;
     const char* missing = "sample-missing";
 
     bool OwnsList() const {
@@ -337,6 +360,7 @@ struct Popup {
         samples.clear();
         styles.clear();
         rows.clear();
+        nativeRows.clear();
         description.clear();
         controller.Reset();
         original.Reset();
@@ -344,7 +368,11 @@ struct Popup {
         firstSplit.Reset();
         missing = "sample-missing";
         ticks = 0;
+        probeCount = 0;
         sawSplit = false;
+        driftRetried = false;
+        pendingDriftRebuild = false;
+        driftScale = 1.0f;
     }
 };
 thread_local Popup popup;
@@ -397,6 +425,7 @@ struct Replacement {
             if (!pad(plan.layout.Slot(index))) return false;
             auto style = plan.base;
             style.stockFont = row.stock;
+            style.measuredWidth = row.measuredWidth;
             style.setting.offsetY = -plan.layout.Inset(index) - (plan.layout.pitch - 24) * 0.5f;
             if (!Append({1, api::Utf8ToString(utf::Utf16ToUtf8(row.text))}, &style)) return false;
             ++index;
@@ -412,7 +441,7 @@ bool Same(const Rows& a, const Rows& b) {
 }
 
 bool Rebuild(Object* controller, const Plan& plan) {
-    const auto& native = popup.rows;
+    const auto& native = popup.nativeRows.empty() ? popup.rows : popup.nativeRows;
     Rows desc;
     if (native.empty() || native.front().kind != 0) return false;
     if (!popup.description.empty() && !policy::EffectTitle(api::StringToUtf8(native.front().text))) {
@@ -458,8 +487,9 @@ bool Rebuild(Object* controller, const Plan& plan) {
     if (out.contentHeight > plan.viewportHeight
         && !out.Append({1, api::Utf8ToString(" ")})) return false;
     Rows staged, current;
+    Object* expectedList = popup.replacement.id ? popup.replacement.Get() : popup.original.Get();
     if (!ReadRows(out.list, staged) || !Same(staged, out.expected) ||
-        !NativeLayout(controller, popup.original.Get(), current) || !Same(current, native) || !Active() ||
+        !NativeLayout(controller, expectedList, current) || !Same(current, popup.rows) || !Active() ||
         !popup.replacement.Reset(out.list)) return false;
     popup.styles.swap(out.styles);
     popup.rows.swap(out.expected);
@@ -521,15 +551,17 @@ void TryLayout() {
                        path.empty() ? "<unavailable>" : path.c_str());
         }
         Plan plan;
-        if (auto reason = plan.Prepare(label, viewport, path)) Trace(reason);
+        if (auto reason = plan.Prepare(label, viewport, path, popup.driftScale)) Trace(reason);
         else {
-            Trace("wrap-width", plan.layout.width);
+            Trace("wrap-width", plan.wrapBudget);
             if (!Rebuild(popup.controller.Get(), plan)) Trace("native-rows");
         }
     }
-    // Even on fallback the active popup owns native rows during recycling.
-    popup.firstSplit.Reset();
-    popup.description.clear();
+    // Keep description/firstSplit intact until drift retry finishes or is skipped.
+    if (popup.driftRetried) {
+        popup.firstSplit.Reset();
+        popup.description.clear();
+    }
     busy = false;
 }
 
@@ -542,7 +574,10 @@ void Display(Object* self, Method method) {
     collecting = true;
     popup.Clear();
     popup.controller.Reset(controller);
-    display(self, method);
+    {
+        ui::ScopedConstTextSuppression suppressConstText;
+        display(self, method);
+    }
     collecting = false;
     if (!popup.ticks) popup.Clear();
     else TryLayout();
@@ -578,6 +613,7 @@ void Initialize(Object* self, Object* list, Method method) {
         popup.Clear();
         return;
     }
+    popup.nativeRows = popup.rows;
     popup.ticks = 90;
     Trace("native-layout", checked.size());
 }
@@ -599,8 +635,25 @@ void Plate(Object* self, int32_t kind, String* text, Method method) {
     if (styled) ui::BindDetailRow(label, api::StringToUtf8(text), &style->second);
     else ui::FinishDetailRow(label, false);
     plateInit(self, kind, text, method);
-    if (styled && metadata::IsUnityObjectAlive(self) && Read<Object*>(self, schema.label) == label)
+    if (styled && metadata::IsUnityObjectAlive(self) && Read<Object*>(self, schema.label) == label) {
         ui::FinishDetailRow(label, Active());
+        if (popup.probeCount < 4) {
+            ++popup.probeCount;
+            EmitDetailProbe("Skill", label, style->second.setting.fontSize, style->second.measuredWidth);
+        }
+        if (!popup.driftRetried && !popup.pendingDriftRebuild && finalFontSize &&
+            style->second.setting.fontSize > 0) {
+            const int actualFinal = Read<int>(label, finalFontSize, 0);
+            const int written = style->second.setting.fontSize;
+            if (actualFinal > written) {
+                popup.driftRetried = true;
+                popup.pendingDriftRebuild = true;
+                popup.driftScale = static_cast<float>(actualFinal) / static_cast<float>(written);
+                log::Warn("[Skill] size-drift written=%d final=%d scale=%.3f, scheduling rescaled rebuild",
+                          written, actualFinal, popup.driftScale);
+            }
+        }
+    }
 }
 }  // namespace
 
@@ -616,6 +669,11 @@ void PanelTick() {
     if (!Installed()) return;
     uiThread = true;
     if (busy || collecting || !popup.controller.id) return;
+    if (popup.pendingDriftRebuild) {
+        popup.pendingDriftRebuild = false;
+        popup.ticks = 1;
+        return TryLayout();
+    }
     if (popup.ticks) return TryLayout();
     auto controller = popup.controller.Get();
     bool live = popup.OwnsList();

@@ -6,8 +6,14 @@ import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterable, Optional
 
+from eris_compiler.builders.composite_font import (
+    ResolvedDonor,
+    build_compact_extrabold_charset,
+    build_composite_bundle,
+    resolve_ofl_donors,
+)
 from eris_compiler.builders.nunito import NUNITO, convert_nunito
 from eris_compiler.builders.stories import _collect_story_bundles
 from eris_compiler.story_binary import _read_text_asset_bytes, parse_story_commands
@@ -45,6 +51,10 @@ class FontsBuildResult:
     included_fonts: list[str] = field(default_factory=list)
     skipped_fonts: list[dict[str, str]] = field(default_factory=list)
     rerouted_story_bundles: list[Path] = field(default_factory=list)
+    composite_fonts: bool = False
+    proprietary_local_font: bool = False
+    composite_status: str = ""
+    composite_details: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -98,6 +108,12 @@ def build_fonts(
     out_dir: Path,
     target_unity_major: int = 6000,
     verify_font_objects: bool = True,
+    *,
+    donor_fonts_dir: Optional[Path] = None,
+    cache_dir: Optional[Path] = None,
+    fetch_font_donors: bool = False,
+    jp_donor: Optional[Path] = None,
+    corpus_extra_kanji: Iterable[int] = (),
 ) -> FontsBuildResult:
     """Audit Font/ bundles for UnityFS compatibility & Font asset type; reroute storydata_* out of fonts/."""
     registry = FontRegistry()
@@ -112,6 +128,50 @@ def build_fonts(
 
     if not font_src.is_dir():
         return result
+
+    pinned_sources: dict[str, bytes] = {}
+    for fname, (_, expected_sha, _) in NUNITO.items():
+        candidate = font_src / fname
+        if candidate.is_file():
+            raw = candidate.read_bytes()
+            if hashlib.sha256(raw).hexdigest() == expected_sha:
+                pinned_sources[fname] = raw
+
+    resolved_donors: Optional[dict[str, ResolvedDonor]] = None
+    local_jp_donor: Optional[ResolvedDonor] = None
+    if len(pinned_sources) == len(NUNITO):
+        if jp_donor is not None:
+            if not jp_donor.is_file():
+                raise FileNotFoundError(f"--jp-donor font file not found: {jp_donor}")
+            local_jp_donor = ResolvedDonor(
+                donor_id=f"local:{jp_donor.name}",
+                path=jp_donor,
+                sha256=hashlib.sha256(jp_donor.read_bytes()).hexdigest(),
+                license="PROPRIETARY-LOCAL",
+            )
+            resolved_donors = resolve_ofl_donors(
+                donor_fonts_dir=donor_fonts_dir,
+                cache_dir=cache_dir,
+                fetch_donors=fetch_font_donors,
+                required_ids=("noto_sans_symbols2_regular",),
+            )
+            if resolved_donors is None:
+                raise ValueError(
+                    "--jp-donor requires pinned Noto Sans Symbols 2 donor "
+                    "(supply --donor-fonts-dir or --fetch-font-donors)"
+                )
+        else:
+            resolved_donors = resolve_ofl_donors(
+                donor_fonts_dir=donor_fonts_dir,
+                cache_dir=cache_dir,
+                fetch_donors=fetch_font_donors,
+            )
+            if resolved_donors is None:
+                result.composite_status = "skipped:no-donors"
+
+    use_composite = len(pinned_sources) == len(NUNITO) and resolved_donors is not None
+    composite_coverage: dict[str, Any] = {}
+    compact_charset = build_compact_extrabold_charset(corpus_extra_kanji) if use_composite else set()
 
     for entry in sorted(font_src.iterdir(), key=lambda p: p.name.lower()):
         if entry.is_dir():
@@ -141,11 +201,46 @@ def build_fonts(
             })
             continue
 
-        # Older loaders enumerate only direct children of fonts/. Keep converted
-        # faces invisible to clients without whole-label coverage checks.
         raw = entry.read_bytes()
         pin = NUNITO.get(entry.name)
-        converted = pin and hashlib.sha256(raw).hexdigest() == pin[1]
+        is_pinned_nunito = bool(pin and hashlib.sha256(raw).hexdigest() == pin[1])
+
+        if use_composite and is_pinned_nunito and resolved_donors is not None:
+            is_extrabold = entry.name == "font_nunitoextrabold.unity3d"
+            jp = local_jp_donor if local_jp_donor is not None else resolved_donors[
+                "mplus_rounded_1c_extrabold" if is_extrabold else "mplus_rounded_1c_bold"
+            ]
+            sym = resolved_donors["noto_sans_symbols2_regular"]
+            artifact = build_composite_bundle(
+                entry.name,
+                raw,
+                jp,
+                sym,
+                jp_allowed_codepoints=compact_charset if is_extrabold else None,
+            )
+            staged = fonts_out / "composite-v1" / entry.name
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(artifact.bundle_bytes)
+            has_font, font_names, err = _inspect_font_objects(staged)
+            if not has_font:
+                staged.unlink(missing_ok=True)
+                raise ValueError(f"Composite font '{entry.name}' failed inspection: {err}")
+            digests.add(artifact.bundle_sha256)
+            composite_coverage[entry.name] = {
+                "sha256": artifact.bundle_sha256,
+                "ttf_sha256": artifact.ttf_sha256,
+                "glyph_count": artifact.glyph_count,
+                "donors": list(artifact.donors),
+                "license": artifact.license,
+                "ranges": artifact.ranges,
+            }
+            registry.register(entry.name, font_names)
+            result.included_fonts.append(entry.name)
+            continue
+
+        # Older loaders enumerate only direct children of fonts/. Keep converted
+        # faces invisible to clients without whole-label coverage checks.
+        converted = is_pinned_nunito
         if converted:
             try:
                 raw = convert_nunito(entry.name, raw)
@@ -166,6 +261,22 @@ def build_fonts(
 
         registry.register(entry.name, font_names)
         result.included_fonts.append(entry.name)
+
+    if composite_coverage:
+        cov_payload = {"schema_version": 1, "fonts": composite_coverage}
+        cov_path = fonts_out / "composite-v1" / "coverage.json"
+        cov_path.parent.mkdir(parents=True, exist_ok=True)
+        cov_path.write_text(
+            json.dumps(cov_payload, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        result.composite_fonts = True
+        result.proprietary_local_font = local_jp_donor is not None
+        result.composite_status = "built:local-jp-donor" if local_jp_donor is not None else "built:ofl"
+        result.composite_details = {
+            name: {k: v for k, v in meta.items() if k != "ranges"}
+            for name, meta in composite_coverage.items()
+        }
 
     if digests:
         verified.write_bytes("".join(f"{digest}\n" for digest in sorted(digests)).encode("ascii"))

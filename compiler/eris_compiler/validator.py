@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from eris_compiler.builders.composite_font import extract_bmp_cmap_ranges
 from eris_compiler.builders.dynamic import MAX_FILE, MAX_RULES, valid_rule
 from eris_compiler.builders.stories import (
     MAX_STORIES, MAX_STORY_PACK_BYTES, MAX_TIMELINE_BYTES, STORY_ENTRY, STORY_HEADER,
@@ -272,8 +273,16 @@ def _validate_core_contents(
 
     # 2. Fonts safety audit.
     staged_fonts: set[str] = set()
+    composite_bundles: dict[str, bytes] = {}
+    android_digests = (
+        set(zf.read("android_fonts.sha256").decode("ascii", errors="replace").splitlines())
+        if "android_fonts.sha256" in names
+        else set()
+    )
     for name in sorted(names):
         if not name.startswith("fonts/"):
+            continue
+        if name == "fonts/composite-v1/coverage.json":
             continue
         fname = Path(name).name
         if not fname:
@@ -281,6 +290,8 @@ def _validate_core_contents(
         staged_fonts.add(fname.lower())
         staged_fonts.add(Path(fname).stem.lower())
         raw = zf.read(name)
+        if name.startswith("fonts/composite-v1/"):
+            composite_bundles[fname] = raw
         hdr = parse_unityfs_header_bytes(raw[:256])
         if not is_font_bundle_compatible(hdr, target_major):
             errors.append(
@@ -296,8 +307,7 @@ def _validate_core_contents(
                 env = UnityPy.load(raw)
                 if {int(f.target_platform) for f in env.assets} != {13}:
                     errors.append(f"[core] Font bundle '{name}' does not exclusively target Android")
-                if ("android_fonts.sha256" not in names or
-                        _sha256_bytes(raw).encode() not in zf.read("android_fonts.sha256").splitlines()):
+                if _sha256_bytes(raw) not in android_digests:
                     errors.append(f"[core] Missing Android font digest for '{name}'")
                 has_font = any(o.type.name == "Font" for o in env.objects)
                 if not has_font:
@@ -305,9 +315,58 @@ def _validate_core_contents(
             except Exception as exc:
                 errors.append(f"[core] Font bundle '{name}' failed UnityPy load: {exc}")
 
+    # 2b. Composite font coverage metadata contract.
+    caps = manifest.get("capabilities", {})
+    cov_entry = "fonts/composite-v1/coverage.json"
+    if caps.get("composite_fonts") is True or cov_entry in names or composite_bundles:
+        if cov_entry not in names:
+            errors.append(f"[core] Missing '{cov_entry}' for composite font pack")
+        else:
+            try:
+                cov = json.loads(zf.read(cov_entry).decode("utf-8"))
+                if not isinstance(cov, dict) or cov.get("schema_version") != 1 or not isinstance(cov.get("fonts"), dict):
+                    raise ValueError("invalid schema_version or fonts object")
+                cov_fonts = cov["fonts"]
+                if set(cov_fonts.keys()) != set(composite_bundles.keys()) or not cov_fonts:
+                    raise ValueError("coverage.json keys do not match staged fonts/composite-v1 bundles")
+                for fname, raw in composite_bundles.items():
+                    meta = cov_fonts[fname]
+                    bsha = _sha256_bytes(raw)
+                    if not isinstance(meta, dict) or meta.get("sha256") != bsha or bsha not in android_digests:
+                        raise ValueError(f"bundle sha256 mismatch for '{fname}'")
+                    ranges = meta.get("ranges")
+                    if not isinstance(ranges, list) or not ranges:
+                        raise ValueError(f"empty or invalid ranges for '{fname}'")
+                    prev_hi = -1
+                    for pair in ranges:
+                        if (
+                            not isinstance(pair, list)
+                            or len(pair) != 2
+                            or not all(type(x) is int for x in pair)
+                            or not (0x20 <= pair[0] <= pair[1] <= 0xFFFF)
+                            or pair[0] <= prev_hi
+                        ):
+                            raise ValueError(f"malformed range {pair!r} for '{fname}'")
+                        prev_hi = pair[1]
+                    if verify_font_objects:
+                        import UnityPy
+
+                        UnityPy.config.FALLBACK_UNITY_VERSION = "6000.0.0f1"
+                        env = UnityPy.load(raw)
+                        font_objs = [o for o in env.objects if o.type.name == "Font"]
+                        if len(font_objs) != 1:
+                            raise ValueError(f"expected 1 Font object in '{fname}'")
+                        ttf_bytes = bytes(font_objs[0].read_typetree()["m_FontData"])
+                        if _sha256_bytes(ttf_bytes) != meta.get("ttf_sha256"):
+                            raise ValueError(f"ttf_sha256 mismatch for '{fname}'")
+                        actual_ranges = extract_bmp_cmap_ranges(ttf_bytes)
+                        if actual_ranges != ranges:
+                            raise ValueError(f"coverage.json ranges do not match embedded TTF cmap for '{fname}'")
+            except Exception as exc:
+                errors.append(f"[core] Invalid {cov_entry}: {exc}")
+
     # 3. Stories index & timeline trans_name/trans_text contract.
     packed = "stories/timelines.pack"
-    caps = manifest.get("capabilities", {})
     if caps.get("story_timelines_pack") is True:
         try:
             if zf.namelist().count(packed) != 1 or zf.getinfo(packed).file_size > MAX_STORY_PACK_BYTES:

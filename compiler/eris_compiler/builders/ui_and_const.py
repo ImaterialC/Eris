@@ -204,17 +204,6 @@ def build_text_settings(
         if rule:
             settings_out[path] = rule
 
-    # Only complete the two missing WidgetOff states when all three authored
-    # siblings agree. Preserve any upstream state-specific override.
-    shop = "_Game/UI Root/ViewsArea/View/ViewShop/Main/"
-    for tab in ("ExEquipmentShopTab/TabButton_7", "ConnectShopTab/TabButton_8"):
-        stem = f"SlideRight/AnchorRight/TabPos/PartsShopTab04/{tab}/State_"
-        normal, active = stem + "Normal/Label", stem + "Active/Label"
-        rule = settings_out.get(shop + normal)
-        if (rule and "font_size" in rule and rule == settings_out.get(shop + active)
-                and rule == settings_out.get(shop + "WidgetOff/" + normal)):
-            settings_out.setdefault(shop + "WidgetOff/" + active, dict(rule))
-
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "text_settings.json").write_text(
         json.dumps(settings_out, ensure_ascii=False, indent=2) + "\n",
@@ -230,6 +219,7 @@ def build_ui_and_const(
     font_registry: FontRegistry,
     default_font: str,
     out_dir: Path,
+    const_regex_matcher: Optional[RegexMatcher] = None,
 ) -> UiAndConstResult:
     dumped_const: dict[str, str] = {}
     dumped_ui: Optional[dict[str, dict[str, str]]] = None
@@ -252,12 +242,15 @@ def build_ui_and_const(
             if isinstance(loaded_et, dict):
                 etext_names = {str(k): int(v) for k, v in loaded_et.items()}
 
+    safe_const_matcher = (
+        const_regex_matcher if const_regex_matcher is not None else corpus.build_const_regex_matcher()
+    )
     ct_count, matched_jp, overrides = build_const_text(
-        dumped_const, etext_names, corpus, regex_matcher, out_dir
+        dumped_const, etext_names, corpus, safe_const_matcher, out_dir
     )
     wildcard_keys: set[str] = set()
     ui_paths, ui_entries, credits = build_ui_paths(
-        dumped_ui, matched_jp, corpus, regex_matcher, out_dir, wildcard_keys
+        dumped_ui, matched_jp, corpus, safe_const_matcher, out_dir, wildcard_keys
     )
     ts_count, font_warnings = build_text_settings(corpus, font_registry, default_font, out_dir)
 

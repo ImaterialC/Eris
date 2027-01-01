@@ -14,6 +14,14 @@ static void TestLabelReuse() {
     assert(!CoversRenderedText(u8"Skill ►", all, true));
     assert(!CoversRenderedText(u8"Skill ★", all, true));
     assert(!CoversRenderedText(u8"Item 😀", all, true));
+    std::unordered_map<std::string, ParsedCoverageEntry> parsedCov;
+    const std::string covJson =
+        R"({"schema_version":1,"fonts":{"font_base.unity3d":{"sha256":")" + std::string(64, 'a') +
+        R"(","ranges":[[32,126],[9658,9658],[9733,9733],[9825,9825],[12354,12354]]}}})";
+    assert(ParseCoverageJson(covJson, parsedCov));
+    const auto* compositeTable = parsedCov.at("font_base.unity3d").table.get();
+    assert(CoversRenderedText(u8"► Slimy Darling♡ ★ あ", all, false, compositeTable));
+    assert(!CoversRenderedText(u8"► 漢", all, false, compositeTable));
     assert(!CoversRenderedText("Fire", [](char16_t c) { return c == u'e' ? -1 : 1; }));
     assert(!CoversRenderedText("Wind", [](char16_t c) { return c == u'd' ? 0 : 1; }));
     struct Binding {
@@ -43,26 +51,27 @@ static void TestLabelReuse() {
 static void TestFit() {
     using namespace data;
     TextSetting s;
-    assert(!FitTranslatedLabel(s, "ViewUnitTop/contents/FilterTab/TabButton_Talent_0/Label", 40, 24, 1, 1));
-    assert(FitTranslatedLabel(s, "ViewUnitTop/WidgetOff/contents/FilterTab/TabButton_Talent_2/Label", 40, 24, 1, 1));
-    assert(s.hasOverflow && !s.overflow && s.spacingX == -1 && s.maxLines == 1 && !s.ellipsis);
-    s = {};
-    s.hasFontSize = true;
-    s.fontSize = 10;
-    assert(FitTranslatedLabel(s, "ViewShop/Main/TabPos/PartsShopTab04/NormalShopTab/TabButton_1/State_Active/Label",
-                              48, 24, 2, 0));
-    assert(s.fontSize == 10 && s.overflow == 0 && s.spacingX == -1);
+    // Generic ClampContent (overflow=1) shrinks; compact single-line gets maxLines=1 and spacingX=-1.
+    assert(FitTranslatedLabel(s, "ViewEventBoss/ButtonWeak/Label", 60, 24, 1, 1));
+    assert(s.hasOverflow && s.overflow == 0 && s.spacingX == -1 && s.maxLines == 1 && !s.ellipsis);
+    // Multi-line wide ClampContent shrinks without forcing maxLines=1 or spacingX=-1.
     s = {};
     const auto title = "PartsStoryPlate/TitleObject/storyDetailLabel";
-    assert(!FitTranslatedLabel(s, title, 300, 40, 2, 1));
     assert(FitTranslatedLabel(s, title, 300, 40, 1, 2) && !s.hasSpacingX && !s.hasMaxLines);
+    // Explicit overflow rule is respected.
     s.overflow = 1;
     assert(!FitTranslatedLabel(s, title, 300, 40, 1, 2) && s.overflow == 1);
+    // ResizeFreely (2), ResizeHeight (3), already ShrinkContent (0), and tiny widgets are untouched.
     s = {};
-    s.hasFontSize = true;
-    assert(!FitTranslatedLabel(s, "PartsMonsterDetailTextPlate/Label", 50, 25, 1, 1));
-    assert(!FitTranslatedLabel(s, "Button/Label", 50, 25, 1, 2));
-    assert(FitTranslatedLabel(s, "Button/Label", 50, 25, 1, 1));
+    assert(!FitTranslatedLabel(s, "ViewShop/PartsCommonTab/left_0/Active/Text", 160, 24, 2, 1));
+    assert(!FitTranslatedLabel(s, "ViewShop/Desc", 300, 40, 3, 0));
+    assert(!FitTranslatedLabel(s, "ViewShop/Tab", 60, 24, 0, 1));
+    assert(!FitTranslatedLabel(s, "Tiny/Label", 8, 24, 1, 1));
+    // Explicit exclusions: Monster, Skill, Story.
+    assert(!FitTranslatedLabel(s, "PartsMonsterDetailTextPlate/DetailLabel", 520, 28, 1, 1));
+    assert(!FitTranslatedLabel(s, "PartsUnitSkillDetailTextPlate/DetailLabel", 520, 28, 1, 1));
+    assert(!FitTranslatedLabel(s, "story_dialogue", 600, 100, 1, 0));
+    assert(!FitTranslatedLabel(s, "story_name", 200, 30, 1, 1));
 }
 
 int main() {

@@ -179,6 +179,20 @@ int main() {
     assert(store.GetTextSetting("_Game/UI Root/ViewsArea/PartsFooter/SlideBottom/Label", setting));
     assert(setting.font == "font_nunitoextrabold.unity3d");
 
+    // Transition-node canonical matching (WidgetOff / ViewSlideIn_* / ViewFadeOut_*) + raw exact precedence.
+    {
+        TextSettings ts;
+        assert(ts.LoadFromJson(R"({
+            "_Game/ViewShop/Main/WidgetOff/Tab/Label": { "font_size": 10 },
+            "_Game/ViewShop/Main/ViewSlideIn_Right/Tab/Label": { "font_size": 12 }
+        })"));
+        assert(StripTransitionNodes("_Game/ViewShop/Main/ViewFadeOut_1/Tab/Label") == "_Game/ViewShop/Main/Tab/Label");
+        assert(ts.GetSetting("_Game/ViewShop/Main/Tab/Label", setting) && setting.fontSize == 10);
+        assert(ts.GetSetting("_Game/ViewShop/Main/ViewSlideIn_Left/Tab/Label", setting) && setting.fontSize == 10);
+        assert(ts.GetSetting("_Game/ViewShop/Main/ViewFadeOut_Normal/Tab/Label", setting) && setting.fontSize == 10);
+        assert(ts.GetSetting("_Game/ViewShop/Main/ViewSlideIn_Right/Tab/Label", setting) && setting.fontSize == 12);
+    }
+
     // 7. BundleIndex logical prefixes (a/, b/, m/, s/)
     assert(store.HasBundleOverride("a/storydata_movie_200000103.unity3d", out));
     assert(store.HasBundleOverride("storydata_movie_200000103", out));

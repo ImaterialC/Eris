@@ -364,6 +364,18 @@ def _render_backrefs(template: str, match: re.Match[str], literals: Optional[dic
     return _RE_BACKREF.sub(_sub, template)
 
 
+def is_skill_effect_regex(rule: CompiledRegexRule) -> bool:
+    """Return True when an r:/sr: rule belongs to unit skill-effect concatenation."""
+    src = rule.source.replace("\\", "/")
+    if (
+        src.startswith("Text/0_MasterDB/Units/")
+        or src.startswith("Text/Character/")
+        or src == "Text/0_MasterDB/Skills_Shared.txt"
+    ):
+        return True
+    return "Cast time:" in rule.replacement or "►" in rule.replacement
+
+
 @dataclass
 class ParsedCorpus:
     master_map: dict[str, str] = field(default_factory=dict)
@@ -378,6 +390,7 @@ class ParsedCorpus:
     regex_rules: list[CompiledRegexRule] = field(default_factory=list)
     ui_font_rules: dict[str, str] = field(default_factory=dict)
     ui_resizer_rules: dict[str, dict[str, Any]] = field(default_factory=dict)
+    dropped_resizer_rules: list[str] = field(default_factory=list)
     text_id_overrides: dict[str, str] = field(default_factory=dict)
     skipped_files: list[str] = field(default_factory=list)
     regex_compile_errors: list[str] = field(default_factory=list)
@@ -397,6 +410,11 @@ class ParsedCorpus:
 
     def build_regex_matcher(self) -> RegexMatcher:
         return RegexMatcher(self.regex_rules, self.global_map)
+
+    def build_const_regex_matcher(self) -> RegexMatcher:
+        """RegexMatcher for ConstText/UI path builds excluding unit skill-effect regexes."""
+        non_skill = [r for r in self.regex_rules if not is_skill_effect_regex(r)]
+        return RegexMatcher(non_skill, self.global_map)
 
     def lookup(
         self,
@@ -507,6 +525,13 @@ def _parse_resizer_file(file_path: Path, corpus: ParsedCorpus) -> None:
         norm_path = normalize_hierarchy_path(lhs)
         if not norm_path:
             continue
+        if norm_path == "ALERT/Label":
+            corpus.dropped_resizer_rules.append(f"{norm_path} (excluded generic relative path)")
+            continue
+        if not norm_path.startswith("_Game/") and norm_path != "_Game":
+            first_seg = norm_path.split("/", 1)[0]
+            if first_seg.startswith("Parts") or first_seg == "Root":
+                norm_path = f"**/{norm_path}"
 
         entry: dict[str, Any] = {}
         matched = False

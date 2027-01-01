@@ -201,6 +201,7 @@ jobs:
                       and str(caps.get("truth_version", "")) == truth_version
                       and str(caps.get("compiler_sha", "")) == compiler_sha
                       and caps.get("full_stories") is True
+                      and caps.get("composite_fonts") is True
                       and caps.get("texture_discovery_complete") is True
                   ):
                       print("pack-en-latest is already up to date with Re-TL, TruthVersion, and compiler_sha; skipping build.")
@@ -258,6 +259,12 @@ jobs:
           key: eris-master-db-${{ runner.os }}-${{ env.TRUTH_VERSION }}-${{ github.run_id }}
           restore-keys: eris-master-db-${{ runner.os }}-${{ env.TRUTH_VERSION }}-
 
+      - name: Cache pinned OFL font donors
+        uses: actions/cache@v4
+        with:
+          path: /tmp/eris-cache/font_donors
+          key: eris-font-donors-${{ hashFiles('compiler/data/font_donors.json') }}
+
       - name: Restore Android texture inventory across TruthVersions
         if: github.event_name == 'schedule' || (inputs.fetch_cdn_texture_scopes && !inputs.skip_textures)
         uses: actions/cache/restore@v4
@@ -286,6 +293,7 @@ jobs:
             --retl-dir /tmp/PriconneRe-TL \
             --fetch-master-db \
             --fetch-const-text --truth-version "$TRUTH_VERSION" \
+            --fetch-font-donors \
             --story-timelines-format=loose \
             --compiler-sha "$COMPILER_SHA" \
             --cache-dir /tmp/eris-cache \
@@ -334,12 +342,21 @@ jobs:
           caps = outer.get("capabilities") or {}
           if caps.get("truth_version") != os.environ["TRUTH_VERSION"] or caps.get("compiler_sha") != os.environ["COMPILER_SHA"]:
               raise SystemExit(f"Invalid capabilities metadata: {caps}")
+          if caps.get("proprietary_local_font") is True:
+              raise SystemExit("Proprietary local font build must never be published")
+          if os.environ.get("STAMP_ARCHIVES") == "true" and caps.get("composite_fonts") is not True:
+              raise SystemExit("Published packs must include OFL composite fonts")
           if "textures" in outer["tiers"]:
               raise SystemExit("Remote builds must not ship a textures ZIP")
           if os.environ.get("SKIP_TEXTURES") != "true" and not caps.get("textures_index"):
               raise SystemExit("Remote build missing pinned texture index")
           core_archive = outer["tiers"]["core"]["archive"]
           with zipfile.ZipFile(root / core_archive) as core:
+              if caps.get("composite_fonts") is True:
+                  cov = json.loads(core.read("fonts/composite-v1/coverage.json"))
+                  for fname, meta in cov.get("fonts", {}).items():
+                      if meta.get("license") != "OFL-1.1":
+                          raise SystemExit(f"Non-OFL composite font '{fname}': {meta.get('license')}")
               entries = json.loads(core.read("const_text.json"))
               counts = json.loads(core.read("eris-pack.json"))["counts"]
               if not entries or len(entries) != counts["const_text"] or len(entries) != report["counts"]["const_text"]:
