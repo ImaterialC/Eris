@@ -332,30 +332,193 @@ bool TextSettings::LoadFromFile(const std::string& filePath) {
     return true;
 }
 
+namespace {
+
+void WidgetIntervalX(const WidgetBox& box, float& outLeft, float& outRight) {
+    const int col = ((box.pivot % 3) + 3) % 3;
+    const float w = static_cast<float>(box.width);
+    if (col == 0) {
+        outLeft = box.x;
+        outRight = box.x + w;
+    } else if (col == 1) {
+        outLeft = box.x - w * 0.5f;
+        outRight = box.x + w * 0.5f;
+    } else {
+        outLeft = box.x - w;
+        outRight = box.x;
+    }
+}
+
+void WidgetIntervalY(const WidgetBox& box, float& outBottom, float& outTop) {
+    const int clampedPivot = std::clamp(box.pivot, 0, 8);
+    const int row = clampedPivot / 3;
+    const float h = static_cast<float>(box.height);
+    if (row == 0) {
+        outBottom = box.y - h;
+        outTop = box.y;
+    } else if (row == 1) {
+        outBottom = box.y - h * 0.5f;
+        outTop = box.y + h * 0.5f;
+    } else {
+        outBottom = box.y;
+        outTop = box.y + h;
+    }
+}
+
+}  // namespace
+
+InnerSpanResult ComputeInnerSpan(const WidgetBox& label,
+                                 const WidgetBox& bg,
+                                 const std::vector<WidgetBox>& obstacles,
+                                 bool allowRecenter) {
+    InnerSpanResult none{};
+    if (label.width < 16 || label.height < 10 || label.height > 44) return none;
+    // Only button/pill/badge/bar sprites qualify — excludes large cards (>96px tall)
+    // and full-row multi-column table bars (>600px wide).
+    if (bg.height <= 0 || bg.height > 96 || bg.width <= 0 || bg.width > 600) return none;
+    if (bg.width <= label.width + 8) return none;
+
+    float lx0 = 0.0f, lx1 = 0.0f, ly0 = 0.0f, ly1 = 0.0f;
+    float bx0 = 0.0f, bx1 = 0.0f, by0 = 0.0f, by1 = 0.0f;
+    WidgetIntervalX(label, lx0, lx1);
+    WidgetIntervalY(label, ly0, ly1);
+    WidgetIntervalX(bg, bx0, bx1);
+    WidgetIntervalY(bg, by0, by1);
+
+    // Require background to genuinely enclose the label.
+    if (bx0 > lx0 + 4.0f || bx1 < lx1 - 4.0f || by0 > ly0 + 4.0f || by1 < ly1 - 4.0f) return none;
+
+    const float pad = std::clamp(std::round(static_cast<float>(bg.width) * 0.05f), 3.0f, 12.0f);
+    float availLeft = bx0 + pad;
+    float availRight = bx1 - pad;
+    // Never shrink inside the label's authored box because of padding alone.
+    availLeft = std::min(availLeft, lx0);
+    availRight = std::max(availRight, lx1);
+
+    constexpr float kObstacleGap = 6.0f;
+    for (const auto& ob : obstacles) {
+        if (ob.width <= 0 || ob.height <= 0) continue;
+        float ox0 = 0.0f, ox1 = 0.0f, oy0 = 0.0f, oy1 = 0.0f;
+        WidgetIntervalX(ob, ox0, ox1);
+        WidgetIntervalY(ob, oy0, oy1);
+
+        // Ignore corner badges/headers that don't vertically overlap the label.
+        if (std::min(ly1, oy1) - std::max(ly0, oy0) <= 2.0f) continue;
+
+        // Ignore full-span background/highlight/overlay widgets spanning across the label.
+        if (ox0 < lx0 + 4.0f && ox1 > lx1 - 4.0f) continue;
+
+        if (ox1 <= lx0 + 8.0f) {
+            if (ob.isDynamicLabel) {
+                availLeft = std::max(availLeft, lx0);
+            } else {
+                availLeft = std::max(availLeft, ox1 + kObstacleGap);
+            }
+        } else if (ox0 >= lx1 - 8.0f) {
+            if (ob.isDynamicLabel) {
+                availRight = std::min(availRight, lx1);
+            } else {
+                availRight = std::min(availRight, ox0 - kObstacleGap);
+            }
+        }
+    }
+
+    if (availRight <= availLeft) return none;
+
+    const int col = ((label.pivot % 3) + 3) % 3;
+    int newWidth = 0;
+    float offsetX = 0.0f;
+
+    if (col == 1) {
+        // Centered pivot (Top / Center / Bottom).
+        const float symHalf = std::min(label.x - availLeft, availRight - label.x);
+        const int symWidth = symHalf > 0.0f ? static_cast<int>(std::floor(2.0f * symHalf)) : 0;
+        if (allowRecenter) {
+            const float fullW = availRight - availLeft;
+            const float targetCenter = (availLeft + availRight) * 0.5f;
+            const float rawDx = targetCenter - label.x;
+            const float maxShift = static_cast<float>(bg.width) * 0.25f;
+            const float clampedDx = std::clamp(rawDx, -maxShift, maxShift);
+            if (std::abs(clampedDx) < 2.0f) {
+                newWidth = symWidth;
+                offsetX = 0.0f;
+            } else {
+                const float shiftedCenter = label.x + clampedDx;
+                const float shiftedHalf = std::min(shiftedCenter - availLeft, availRight - shiftedCenter);
+                const int shiftedWidth = shiftedHalf > 0.0f ? static_cast<int>(std::floor(2.0f * shiftedHalf)) : 0;
+                newWidth = std::min(static_cast<int>(std::floor(fullW)), shiftedWidth);
+                offsetX = clampedDx;
+            }
+        } else {
+            newWidth = symWidth;
+            offsetX = 0.0f;
+        }
+    } else if (col == 0) {
+        // Left-aligned pivot: expand rightward only, zero localPosition shift.
+        newWidth = static_cast<int>(std::floor(availRight - lx0));
+        offsetX = 0.0f;
+    } else {
+        // Right-aligned pivot: expand leftward only, zero localPosition shift.
+        newWidth = static_cast<int>(std::floor(lx1 - availLeft));
+        offsetX = 0.0f;
+    }
+
+    if (newWidth <= label.width + 8) return none;
+    return {newWidth, offsetX};
+}
+
 bool FitTranslatedLabel(TextSetting& s, std::string_view path, int width, int height,
-                        int overflow, int maxLines) {
-    if (s.hasOverflow || overflow != 1 || width < 16 || height < 10) return false;
+                        int overflow, int maxLines,
+                        int containerWidth, float containerOffsetX) {
+    if (width < 16 || height < 10) return false;
     if (path == "story_dialogue" || path == "story_name" ||
         path.find("PartsMonsterDetailTextPlate/") != path.npos ||
         path.find("PartsUnitSkillDetailTextPlate/") != path.npos) {
         return false;
     }
-    const bool single = (maxLines == 1) || (height <= 36 && width <= 160);
-    s.hasOverflow = true;
-    s.overflow = 0; // ShrinkContent
-    if (!s.hasMaxLines && single) {
-        s.hasMaxLines = true;
-        s.maxLines = 1;
+
+    bool changed = false;
+    int effectiveWidth = width;
+
+    // 1. Container-aware width expansion for JP-starved single-line Shrink/Clamp buttons & pills.
+    if (containerWidth > width + 8 && !s.hasWidth && !s.hasWidthScale &&
+        (overflow == 0 || overflow == 1) && height <= 44 && maxLines <= 1) {
+        s.hasWidth = true;
+        s.width = containerWidth;
+        effectiveWidth = containerWidth;
+        changed = true;
+        if (std::abs(containerOffsetX) >= 2.0f && !s.hasOffsetX) {
+            s.hasOffsetX = true;
+            s.offsetX = containerOffsetX;
+        }
+    } else if (s.hasWidth) {
+        effectiveWidth = s.width;
+    } else if (s.hasWidthScale && s.widthScale > 0.0f) {
+        effectiveWidth = static_cast<int>(width * s.widthScale);
     }
-    if (!s.hasSpacingX && (single || width <= 200)) {
-        s.hasSpacingX = true;
-        s.spacingX = -1;
+
+    // 2. ClampContent (1) -> ShrinkContent (0) conversion (preserves ResizeFreely/ResizeHeight/ScalingWidth).
+    if (!s.hasOverflow && overflow == 1) {
+        const bool single = (maxLines == 1) || (height <= 36 && width <= 160);
+        s.hasOverflow = true;
+        s.overflow = 0; // ShrinkContent
+        if (!s.hasMaxLines && single) {
+            s.hasMaxLines = true;
+            s.maxLines = 1;
+        }
+        // Only tighten kerning on genuinely narrow pills/tabs (<=96px); never cramp wide buttons.
+        if (!s.hasSpacingX && effectiveWidth <= 96) {
+            s.hasSpacingX = true;
+            s.spacingX = -1;
+        }
+        if (!s.hasEllipsis) {
+            s.hasEllipsis = true;
+            s.ellipsis = false;
+        }
+        changed = true;
     }
-    if (!s.hasEllipsis) {
-        s.hasEllipsis = true;
-        s.ellipsis = false;
-    }
-    return true;
+
+    return changed;
 }
 
 bool TextSettings::GetSetting(std::string_view hierarchyPath, TextSetting& outSetting, std::string* matchedKey) const {

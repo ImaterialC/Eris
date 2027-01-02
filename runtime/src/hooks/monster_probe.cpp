@@ -5,6 +5,7 @@
 #include "data/translation_store.h"
 #include "hooks/ui_hook.h"
 #include "hooks/detail_metrics.h"
+#include "modules/mod_skill_detail.h"
 #include "modules/registry.h"
 #include "unity/font_manager.h"
 
@@ -39,6 +40,7 @@ using Clock = std::chrono::steady_clock;
 Object* (*detail)(void*, Object*, Object*, Method);
 Object* (*shadow)(void*, Object*, int32_t, Method);
 Object* (*split)(void*, String*, bool, Method);
+Object* (*colorSplit)(void*, String*, Method);
 void (*initialize)(Object*, Object*, int32_t, int32_t, Object*, Method);
 void (*setText)(Object*, String*, Method);
 
@@ -158,20 +160,39 @@ struct Block {
     int offset = -1;
 };
 
+struct PendingReflow {
+    Weak controller;
+    std::shared_ptr<Root> list, tags;
+    Method method = nullptr;
+    int enemy = 0, unit = 0, headers = 0;
+    Clock::time_point deadline{};
+
+    bool active() const { return deadline != Clock::time_point{}; }
+    void clear() {
+        controller.reset();
+        list.reset();
+        tags.reset();
+        method = nullptr;
+        enemy = unit = headers = 0;
+        deadline = {};
+    }
+};
+
 // Only the thread observed in UIPanel.LateUpdate may touch the capture or invoke Unity.
 // Buffer wrapper observations until Initialize supplies a unit ID and the same list.
 struct Capture {
     Weak list, checkedFont, sampleLabel;
     bool logging = false;
     int control = -1, marker = -1;
-    std::array<Block, 32> blocks{};
-    std::array<Weak, 128> lines{};
+    std::array<Block, 64> blocks{};
+    std::array<Weak, 256> lines{};
     int blockCount = 0, lineCount = 0;
     int unit = 0, open = 0, shadowUnit = 0;
     unsigned events = 0;
     bool truncated = false;
     unsigned inInit = 0, sampling = 0;
     Clock::time_point expires{};
+    PendingReflow pending;
 
     bool emit() {
         if (!logging) return false;
@@ -187,6 +208,7 @@ struct Capture {
         list.reset();
         checkedFont.reset();
         sampleLabel.reset();
+        pending.clear();
         for (int i = 0; i < lineCount; ++i) lines[i].reset();
         *this = Capture{};
     }
@@ -235,14 +257,19 @@ Object* Shadow(void* self, Object* enemy, int32_t unit, Method method) {
     return shadow(self, enemy, unit, method);
 }
 
-// x0 is dead in optimized JP callers. It can even hold a Boolean.
-Object* Split(void* opaque, String* input, bool flag, Method method) {
-    if (building != 1) return split(opaque, input, flag, method);
-    if (trace.blockCount == static_cast<int>(trace.blocks.size())) {
-        trace.truncated = true;
-        return split(opaque, input, flag, method);
+void RecordSplitResult(Block& b, Object* result) {
+    auto rows = Items<String*>(result, b.rows, b.rejection);
+    if (rows && b.rows > 0) {
+        if (b.rows > static_cast<int>(trace.lines.size()) - trace.lineCount) {
+            trace.truncated = true;
+        } else {
+            b.offset = trace.lineCount;
+            for (int i = 0; i < b.rows; ++i) trace.lines[trace.lineCount++].reset(rows[i]);
+        }
     }
-    auto& b = trace.blocks[trace.blockCount++];
+}
+
+void PrepareSplitBlock(Block& b, String* input, bool flag) {
     b.input = Describe(input);
     b.shadow = shadowDepth != 0;
     b.indent = flag;
@@ -254,16 +281,32 @@ Object* Split(void* opaque, String* input, bool flag, Method method) {
                 utf::Utf16ToUtf8(body), b.shadow))
             b.source.assign(source);
     }
-    auto result = split(opaque, input, flag, method);
-    auto rows = Items<String*>(result, b.rows, b.rejection);
-    if (rows && b.rows > 0) {
-        if (b.rows > static_cast<int>(trace.lines.size()) - trace.lineCount) {
-            trace.truncated = true;
-        } else {
-            b.offset = trace.lineCount;
-            for (int i = 0; i < b.rows; ++i) trace.lines[trace.lineCount++].reset(rows[i]);
-        }
+}
+
+// x0 is dead in optimized JP callers. It can even hold a Boolean.
+Object* Split(void* opaque, String* input, bool flag, Method method) {
+    if (building != 1) return split(opaque, input, flag, method);
+    if (trace.blockCount == static_cast<int>(trace.blocks.size())) {
+        trace.truncated = true;
+        return split(opaque, input, flag, method);
     }
+    auto& b = trace.blocks[trace.blockCount++];
+    PrepareSplitBlock(b, input, flag);
+    auto result = split(opaque, input, flag, method);
+    RecordSplitResult(b, result);
+    return result;
+}
+
+Object* ColorSplit(void* opaque, String* input, Method method) {
+    if (building != 1) return colorSplit(opaque, input, method);
+    if (trace.blockCount == static_cast<int>(trace.blocks.size())) {
+        trace.truncated = true;
+        return colorSplit(opaque, input, method);
+    }
+    auto& b = trace.blocks[trace.blockCount++];
+    PrepareSplitBlock(b, input, false);
+    auto result = colorSplit(opaque, input, method);
+    RecordSplitResult(b, result);
     return result;
 }
 
@@ -411,26 +454,40 @@ struct RowPlan {
     ui::DetailRow base;
     Object* stock = nullptr;
     Object *named = nullptr, *fallback = nullptr;
+    int viewportHeight = 304;
     float spacingX = 0;
     int style = 0;
     std::u16string symbol;
 
     const char* Prepare(Object* label) {
         const auto& l = metadata::Layout();
+        const int origWidth = Read<int>(label, l.uiWidget_width);
+        const int origHeight = Read<int>(label, l.uiWidget_height);
         if (!metadata::IsUnityObjectAlive(label) || label->klass != l.customUILabelClass ||
-            Read<int>(label, l.uiWidget_width) != 520 || Read<int>(label, l.uiWidget_height) != 28 ||
-            (pivot && Read<int>(label, pivot) != 4) || !ui::DetailPositionValid(label)) return "bad-plate-geometry";
+            origWidth < 200 || origWidth > 2048 || origHeight < 20 || origHeight > 40) return "bad-plate-geometry";
         auto path = ui::HierarchyPath(label);
         if (path.find("PartsMonsterDetailTextPlate") == path.npos ||
             path.find("ScrollView/") == path.npos) return "bad-path";
         auto p = Read<Object*>(label, panel);
         // The panel isn't assigned during the first SetText on a cold open.
-        // Only the pinned build and the verified plate geometry may use its prefab clip.
-        struct Range { float x, y, width, height; };
+        // Fall back to the v330 prefab clip (566x304) only when panel is null.
+        int viewportW = 566;
+        viewportHeight = 304;
+        int usableW = 0;
         if (p) {
             if (!metadata::IsUnityObjectAlive(p)) return "dead-panel";
-            auto range = Read<Range>(p, clip);
-            if (range.width != 566 || range.height != 304) return "bad-clip";
+            Vec4 range{};
+            std::memcpy(&range, clip.ConstPtr<Vec4>(p), sizeof(range));
+            if (!std::isfinite(range.z) || range.z < 100 || range.z > 4096 ||
+                !std::isfinite(range.w) || range.w < 24 || range.w > 4096) return "bad-clip";
+            viewportW = static_cast<int>(range.z);
+            viewportHeight = static_cast<int>(range.w);
+            float posX = 0.0f, scaleX = 1.0f;
+            if (pivot && ComputePanelRelativeX(label, p, posX, scaleX)) {
+                const float softX = clipSoftness ? Read<Vec2>(p, clipSoftness).x : 0.0f;
+                const int pv = Read<int>(label, pivot, -1);
+                usableW = modules::skill::UsableWidth(range.x, range.z, softX, pv, posX, scaleX);
+            }
         }
         stock = static_cast<Object*>(ui::OriginalFace(label));
         if (!stock) return "no-stock-font";
@@ -447,6 +504,10 @@ struct RowPlan {
         if (!metadata::IsUnityObjectAlive(label)) return "label-died";
         base.nativeSize = Read<int>(label, l.uiLabel_fontSize);
         int size = rule.EffectiveSize(base.nativeSize);
+        // Ignore stale legacy _01.resizer.txt 14px overrides when native prefab is >= 16px (20px).
+        if (rule.hasFontSize && rule.fontSize < 16 && base.nativeSize >= 16) {
+            size = base.nativeSize;
+        }
         bool fractional = Read<bool>(label, useFloat);
         spacingX = rule.hasSpacingX ? rule.spacingX :
             fractional ? Read<float>(label, floatX) : Read<int>(label, l.uiLabel_spacingX);
@@ -458,7 +519,13 @@ struct RowPlan {
         base.nativeX = spacingX;
         base.nativeY = spacingY;
         base.fontStyle = style;
-        layout = policy::Fit(566, rule.hasWidth ? rule.width : 0, size, spacingY);
+        if (rule.hasWidth) {
+            layout = policy::Fit(viewportW, rule.width, size, spacingY);
+        } else if (usableW > 0) {
+            layout = modules::skill::FitWidth(usableW, size, spacingY);
+        } else {
+            layout = policy::Fit(viewportW, 0, size, spacingY);
+        }
         symbol = utf::Utf8ToUtf16(modules::Builtins().Monster().shadow_bullet_symbol);
         auto& s = base.setting;
         s.font = rule.font;
@@ -503,7 +570,7 @@ struct RowPlan {
         if (!unity::fonts::CoversLabel(font, utf::Utf16ToUtf8(rendered))) return {};
         Metrics metrics{font, base.setting.fontSize, style, spacingX, {}};
         if (marker.empty() || !metrics.Prepare(rendered) || metrics.Measure(u' ') <= 0) return {};
-        return policy::Wrap(source, block.shadow, marker, layout.width - 4,
+        return policy::Wrap(source, block.shadow, marker, layout.width - 8,
                             [&](char16_t c) { return metrics.Measure(c); }, arrow);
     }
 };
@@ -664,7 +731,7 @@ void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Metho
         if (!out.Append(rows[cursor++])) return TraceReflow("append-tail-failed", cursor);
     // The 28px centered widget extends 2px past its 24px slot. Leave one
     // native trailing slot only on scrolling lists, for clipping and outlines.
-    if (out.count * 24 > 304 && !out.Append(api::Utf8ToString(" "))) return TraceReflow("append-pad-failed");
+    if (out.count * 24 > plan.viewportHeight && !out.Append(api::Utf8ToString(" "))) return TraceReflow("append-pad-failed");
     auto& pending = out.pending;
     if (!measurement.Current() || !Active() || !SameList(out.list, pending.installed) ||
         InstalledPlates(self, headers, pending.native) != originalPlates || !SameList(list, pending.native) ||
@@ -739,7 +806,7 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
     if (trace.logging) log::Debug("[Monster] unit=%d open=%d enemy=%d listMatch=1 shadowArg=%d blocks=%d rows=%d truncated=%d",
                unit, open, enemy, trace.shadowUnit, trace.blockCount, count, trace.truncated);
 
-    std::array<uint32_t, 32> blockHashes{};
+    std::array<uint32_t, 64> blockHashes{};
     size_t blockHashCount = 0;
     for (int i = 0; i < trace.blockCount; ++i) {
         auto& b = trace.blocks[i];
@@ -794,7 +861,27 @@ void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object*
     int tail = heights && count > 0 && n >= count ? heights[n - 1] : -1;
     if (trace.logging) log::Debug("[Monster] unit=%d open=%d plateSizes=%d lastPitch=%d%s%s", unit, open, n, tail,
                rejection ? " reason=" : "", rejection ? rejection : "");
-    if (active && heights && count > 0) Reflow(self, list, enemy, unit, tags, method, n - count);
+    if (active && heights && count > 0) {
+        if (trace.sampleLabel.handle) {
+            Reflow(self, list, enemy, unit, tags, method, n - count);
+        } else {
+            trace.pending.clear();
+            trace.pending.controller.reset(self);
+            trace.pending.list = std::make_shared<Root>(list);
+            if (tags) trace.pending.tags = std::make_shared<Root>(tags);
+            trace.pending.enemy = enemy;
+            trace.pending.unit = unit;
+            trace.pending.headers = n - count;
+            trace.pending.method = method;
+            if (trace.pending.controller.handle && trace.pending.list->handle &&
+                (!tags || trace.pending.tags->handle)) {
+                trace.pending.deadline = Clock::now() + std::chrono::seconds(2);
+            } else {
+                trace.pending.clear();
+                TraceReflow("pending-handle-failed");
+            }
+        }
+    }
 }
 
 void SampleLabel(Object* plate, int row, const char* stage) {
@@ -895,7 +982,7 @@ void SetText(Object* self, String* text, Method method) {
     Scope scope(trace.sampling);
     SampleLabel(self, row, "before");
     setText(self, text, method);
-    if (label && trace.inInit && metadata::IsUnityObjectAlive(label) &&
+    if (label && (trace.inInit || trace.pending.active()) && metadata::IsUnityObjectAlive(label) &&
         (!trace.sampleLabel.handle || metadata::IsUnityObjectAlive(Read<Object*>(label, panel))))
         trace.sampleLabel.reset(label);
     SampleLabel(self, row, "after");
@@ -1095,8 +1182,35 @@ void PanelTick() {
         (!Active() || bindings.failed || !bindings.Owns() || bindings.generation != unity::fonts::Generation())) {
         RestoreNative();
     }
-    if (!building && !trace.inInit && !trace.sampling && trace.expires != Clock::time_point{} &&
-        Clock::now() >= trace.expires) trace.clear();
+    if (!building && !trace.inInit && !trace.sampling && trace.pending.active()) {
+        if (trace.sampleLabel.handle) {
+            auto owner = trace.pending.controller.handle
+                             ? api::il2cpp_gchandle_get_target(trace.pending.controller.handle)
+                             : nullptr;
+            auto listRoot = std::move(trace.pending.list);
+            auto tagsRoot = std::move(trace.pending.tags);
+            const int enemy = trace.pending.enemy;
+            const int unit = trace.pending.unit;
+            const int headers = trace.pending.headers;
+            const auto method = trace.pending.method;
+            trace.pending.clear();
+            auto listObj = listRoot && listRoot->handle
+                               ? api::il2cpp_gchandle_get_target(listRoot->handle)
+                               : nullptr;
+            auto tagsObj = tagsRoot && tagsRoot->handle
+                               ? api::il2cpp_gchandle_get_target(tagsRoot->handle)
+                               : nullptr;
+            if (Active() && LiveController(owner) && listObj) {
+                Scope scope(trace.inInit);
+                Reflow(owner, listObj, enemy, unit, tagsObj, method, headers);
+            }
+        } else if (Clock::now() >= trace.pending.deadline) {
+            TraceReflow("no-sample-timeout");
+            trace.pending.clear();
+        }
+    }
+    if (!building && !trace.inInit && !trace.sampling && !trace.pending.active() &&
+        trace.expires != Clock::time_point{} && Clock::now() >= trace.expires) trace.clear();
 }
 
 void ObserveReturn(std::string_view table, int id, int column, const String* value, Return outcome) {
@@ -1214,6 +1328,21 @@ void InstallProbe(std::string_view traceFileContent, bool traceEnabled) {
         if (!hook::Install(b.target, b.detour, b.original, b.name) || !*b.original) {
             log::Warn("[Monster] Incomplete install at %s. Probe disabled.", b.name);
             return;
+        }
+    }
+    // Optional colorStringToLineStringList hook (fail-open if absent or aliased).
+    const auto colorSplitBind = Candidate(dialog, "colorStringToLineStringList", list,
+                                          {"System.String"}, ColorSplit, colorSplit);
+    if (colorSplitBind.target && platform::FunctionSpan(colorSplitBind.target) >= 16) {
+        bool shared = false;
+        for (const auto& b : bindings) {
+            if (b.target == colorSplitBind.target) {
+                shared = true;
+                break;
+            }
+        }
+        if (!shared) {
+            hook::Install(colorSplitBind.target, colorSplitBind.detour, colorSplitBind.original, colorSplitBind.name);
         }
     }
     enabled.store(true, std::memory_order_release);

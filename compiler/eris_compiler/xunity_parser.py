@@ -23,7 +23,7 @@ CREDIT_FILENAMES = frozenset({"caution splash screen.txt"})
 VERSION_FILENAMES = frozenset({"version.txt"})
 
 _RE_FONT_SUFFIX = re.compile(r"\(\s*font\s*=[^)]*\)", re.IGNORECASE)
-_RE_RICH_TAG_PCT3D = re.compile(r"(<[a-zA-Z][\w-]*)%3[Dd]")
+_RE_PCT3D = re.compile(r"%3[Dd]")
 _RE_BACKREF = re.compile(r"\$(?:\{(\d+)\}|(\d+)|(\$)|(&))")
 _RE_CHANGE_FONT_SIZE = re.compile(r"ChangeFontSize\(\s*(\d+)\s*\)", re.IGNORECASE)
 _RE_CHANGE_FONT_SCALE = re.compile(r"ChangeFontSizeByPercentage\(\s*([0-9]*\.?[0-9]+)\s*\)", re.IGNORECASE)
@@ -47,7 +47,7 @@ def split_unescaped_equals(line: str) -> Optional[tuple[str, str]]:
 def unescape_xunity(raw: str) -> str:
     s = raw.replace(r"\=", "=").replace(r'\"', '"')
     s = s.replace(r"\n", "\n").replace(r"\r", "\r").replace(r"\t", "\t")
-    s = _RE_RICH_TAG_PCT3D.sub(r"\1=", s)
+    s = _RE_PCT3D.sub("=", s)
     return s
 
 
@@ -380,6 +380,7 @@ def is_skill_effect_regex(rule: CompiledRegexRule) -> bool:
 class ParsedCorpus:
     master_map: dict[str, str] = field(default_factory=dict)
     ui_map: dict[str, str] = field(default_factory=dict)
+    joined_ui_aliases: dict[str, str] = field(default_factory=dict)
     credit_keys: set[str] = field(default_factory=set)
     credit_entries: dict[str, str] = field(default_factory=dict)
     home_guild_map: dict[str, str] = field(default_factory=dict)
@@ -501,6 +502,21 @@ def _register_pair(
     corpus.global_map[key] = val
     if tier < 5 or ("\n" not in key and len(key) <= 40):
         corpus.ui_map[key] = val
+    # Synthesize low-priority single-line aliases for short 2-line UI button labels
+    # (e.g. "データ\n連携=Data\nLink" -> "データ連携=Data Link"). Explicit keys always win.
+    if tier < 5 and "\n" in key and not re.search(r"\n\s*\n", key):
+        joined_key = key.replace("\n", "")
+        if (
+            1 <= len(joined_key) <= 16
+            and not any(ch in joined_key for ch in "。！？\t")
+        ):
+            joined_val = re.sub(r"\s+", " ", val.replace("\n", " ")).strip()
+            if (
+                joined_val
+                and joined_val != joined_key
+                and validate_placeholder_parity(joined_key, joined_val)
+            ):
+                corpus.joined_ui_aliases.setdefault(joined_key, joined_val)
     if tier == 1:
         corpus.credit_keys.add(key)
         corpus.credit_entries[key] = val
@@ -695,6 +711,11 @@ def parse_translation_corpus(
             if not key or not val or not val.strip():
                 continue
             _register_pair(corpus, owners, tier, rel_posix, top_cat, key, val)
+
+    for joined_key, joined_val in corpus.joined_ui_aliases.items():
+        if joined_key not in corpus.ui_map and joined_key not in corpus.global_map:
+            corpus.ui_map[joined_key] = joined_val
+            corpus.global_map[joined_key] = joined_val
 
     for key, value in corpus.global_map.items():
         corpus.master_map.setdefault(key, value)

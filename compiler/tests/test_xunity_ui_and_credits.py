@@ -251,3 +251,24 @@ def test_static_skill_regex_excluded_from_const_and_relative_resizers(tmp_path: 
     assert ts_json["**/Root/FrontArea/DialogCommonBig/Button/Text"] == {"font_size": 15}
     assert "ALERT/Label" not in ts_json and "**/ALERT/Label" not in ts_json
     assert any("ALERT/Label" in d for d in corpus.dropped_resizer_rules)
+
+
+def test_percent_equals_and_short_ui_aliases(tmp_path: Path) -> None:
+    assert unescape_xunity("{disp_order%3D2}【スキル１】") == "{disp_order=2}【スキル１】"
+    assert unescape_xunity("ネフィ%3Dネラ") == "ネフィ=ネラ"
+    text = tmp_path / "Text"
+    text.mkdir()
+    (text / "Opening Screen menu.txt").write_text(
+        "データ\\n連携=Data\\nLink\n"
+        "明示\\n設定=Old\\nValue\n"
+        "明示設定=Explicit\n"
+        "これは長い文章として扱うべきテキストです\\n次の行です。=Long\\nProse\n",
+        encoding="utf-8",
+    )
+    corpus = parse_translation_corpus(tmp_path)
+    assert corpus.ui_map["データ連携"] == "Data Link"
+    assert corpus.ui_map["明示設定"] == "Explicit"
+    assert "これは長い文章として扱うべきテキストです次の行です。" not in corpus.ui_map
+    build_ui_paths({}, set(), corpus, corpus.build_regex_matcher(), tmp_path / "out")
+    paths = json.loads((tmp_path / "out/ui_paths.json").read_text(encoding="utf-8"))
+    assert paths["*"]["データ連携"] == "Data Link"

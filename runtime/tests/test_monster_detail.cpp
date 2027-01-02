@@ -3,6 +3,7 @@
 #include "unity/font_manager.h"
 
 #include <cassert>
+#include <cmath>
 
 using namespace eris;
 using namespace eris::modules::monster;
@@ -48,6 +49,41 @@ static void TestLabelReuse() {
     assert(!saved && label.font == 5 && label.material == 6);
 }
 
+static void TestContainerFit() {
+    using namespace data;
+    const WidgetBox bg{0, 0, 276, 70, 4};
+    const WidgetBox icon{-93, 0, 76, 76, 4};
+    const WidgetBox corner{110, 29.5f, 12, 10, 4};
+    auto span = ComputeInnerSpan({24.4f, 0, 58, 24, 4}, bg, {icon, corner}, true);
+    assert(span.width == 175 && std::abs(span.offsetX - 14.1f) < 0.1f);
+    const WidgetBox achievement{23.7f, 0, 60, 24, 4};
+    const WidgetBox achievementIcon{-95, 0, 68, 50, 4};
+    span = ComputeInnerSpan(achievement, bg, {achievementIcon}, true);
+    assert(span.width == 181 && std::abs(span.offsetX - 11.8f) < 0.1f);
+    span = ComputeInnerSpan(achievement, bg, {achievementIcon}, false);
+    assert(span.width == 157 && span.offsetX == 0);
+    span = ComputeInnerSpan({0, 0, 40, 24, 4}, {0, 0, 58, 26, 4}, {}, true);
+    assert(span.width == 52 && span.offsetX == 0);
+    TextSetting pill{};
+    assert(FitTranslatedLabel(pill, "Weakness", 40, 24, 1, 1, span.width, span.offsetX));
+    assert(pill.width == 52 && pill.overflow == 0 && pill.spacingX == -1);
+    const WidgetBox rankNum{42, 0, 34, 24, 5};
+    const WidgetBox rankLabel{-42, 0, 52, 24, 3};
+    assert(ComputeInnerSpan(rankNum, {0, 0, 98, 28, 4}, {rankLabel}, true).width == 0);
+    const WidgetBox dynamic{-42, 0, 10, 24, 3, true};
+    assert(ComputeInnerSpan(rankNum, {0, 0, 98, 28, 4}, {dynamic}, true).width == 0);
+    assert(ComputeInnerSpan(achievement, {0, 0, 276, 97, 4}, {}, true).width == 0);
+    assert(ComputeInnerSpan(achievement, {0, 0, 601, 70, 4}, {}, true).width == 0);
+    const WidgetBox filter{-8, 0, 104, 24, 4};
+    const WidgetBox child{49, 0, 28, 24, 3};
+    const WidgetBox filterBg{0, 0, 144, 42, 4};
+    auto carved = ComputeInnerSpan(filter, filterBg, {child}, true);
+    auto overlay = ComputeInnerSpan(filter, filterBg, {child, {1, 0, 108, 24, 4}}, true);
+    assert(carved.width == overlay.width && carved.offsetX == overlay.offsetX);
+    TextSetting tab{};
+    assert(!FitTranslatedLabel(tab, "PartsCommonTab/Label", 160, 24, 2, 1, 200, 0));
+}
+
 static void TestFit() {
     using namespace data;
     TextSetting s;
@@ -77,6 +113,7 @@ static void TestFit() {
 int main() {
     TestLabelReuse();
     TestFit();
+    TestContainerFit();
     auto unit = [](char16_t) { return 1; };
     auto rows = Wrap(u"・one two", true, u"►", 6, unit);
     assert(rows.size() == 2 && rows[0].text == u"► one");

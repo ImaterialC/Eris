@@ -16,6 +16,7 @@
 #include "hooks/graphics_hook.h"
 #include "il2cpp/il2cpp_api.h"
 #include "il2cpp/metadata_resolver.h"
+#include "platform/services.h"
 #include "unity/font_manager.h"
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -66,6 +68,10 @@ using GetActiveSelfFn = bool (*)(Il2CppObject* go, const void* method);
 using SetActiveFn = void (*)(Il2CppObject* self, bool isActive, const void* method);
 using SetInfoFn = void (*)(Il2CppObject* self, const void* method);
 using SetAlertFn = void (*)(Il2CppObject* self, bool icon, int32_t textId, void* arg, const void* method);
+using CorrectIllegalCharsFn = Il2CppString* (*)(Il2CppObject* label, Il2CppString* str, const void* method);
+using SetTitleTextFn = void (*)(Il2CppObject* self, Il2CppString* title, const void* method);
+using GetChildCountFn = int32_t (*)(Il2CppObject* trans, const void* method);
+using GetChildFn = Il2CppObject* (*)(Il2CppObject* trans, int32_t index, const void* method);
 
 // Strict AAPCS64 / SysV x86_64 by-value HFA Vector3 calling convention (NO hidden return ptr).
 using GetLocalPositionFn = Vector3 (*)(void* transform, const void* method);
@@ -87,20 +93,53 @@ SetInfoFn o_PartsEquip_setInfo = nullptr;
 SetAlertFn o_PartsEquip_setAlert = nullptr;
 SetActiveFn o_SetActive_Go = nullptr;
 SetActiveFn o_SetActive_Mono = nullptr;
+CorrectIllegalCharsFn o_TextUtil_CorrectIllegalCharacters = nullptr;
+SetTitleTextFn o_PartsHeader_SetTitleText = nullptr;
 
 GetTransformFn p_Component_get_transform = nullptr;
 GetParentFn p_Transform_get_parent = nullptr;
 GetNameFn p_Object_get_name = nullptr;
 GetLocalPositionFn p_Transform_get_localPosition = nullptr;
 SetLocalPositionFn p_Transform_set_localPosition = nullptr;
+GetChildCountFn p_Transform_get_childCount = nullptr;
+GetChildFn p_Transform_GetChild = nullptr;
 const MethodInfo* rowSetPosition = nullptr;
 const MethodInfo* labelMarkChanged = nullptr;
 const MethodInfo* setFace = nullptr;
 const MethodInfo* activeEnabled = nullptr;
+const MethodInfo* goGetComponentByType = nullptr;
+const MethodInfo* rectUpdateAnchors = nullptr;
+const MethodInfo* labelGetPrintedSize = nullptr;
 GetGameObjectFn p_Component_get_gameObject = nullptr;
 GetActiveSelfFn p_GameObject_get_activeSelf = nullptr;
 
 FieldOffset useFloat, floatX, floatY, widgetChanged, correctIllegalCharacters;
+FieldOffset widgetPivot, rectLeftAnchor, rectRightAnchor, anchorTarget, anchorAbsolute;
+FieldOffset labelCalculatedSize, panelClipping, panelClipRange, panelClipSoftness;
+FieldOffset hdrTitleLabel, hdrTitleLabel2nd, hdrUnderLine, hdrLeftOffset, hdrRightOffset;
+
+Il2CppClass* g_uiWidgetClass = nullptr;
+Il2CppClass* g_uiSpriteClass = nullptr;
+Il2CppClass* g_uiLabelClass = nullptr;
+Il2CppClass* g_uiPanelClass = nullptr;
+
+// Immortal System.Type GC handles (initialized once at Install(), never freed during atexit).
+uintptr_t g_typeUIWidget = 0;
+uintptr_t g_typeUISprite = 0;
+uintptr_t g_typeUIPanel = 0;
+uintptr_t g_typeTweenPosition = 0;
+uintptr_t g_typeAnimation = 0;
+uintptr_t g_typeAnimator = 0;
+
+struct HeaderSnapshot {
+    int32_t origTitleWidth = 0;
+    int32_t origTitle2Overflow = 1;
+    int32_t origTitle2RightAbs = 360;
+    int32_t origUnderLineWidth = 346;
+    bool modified = false;
+};
+std::mutex g_headerMutex;
+std::unordered_map<void*, HeaderSnapshot> g_headerSnapshots;
 
 // A snapshot can outlive the original managed field assignment. Keep its
 // references rooted, and still check native Unity lifetime before restoring.
@@ -142,6 +181,10 @@ struct LabelLayoutSnapshot {
     bool useFloatSpacing = false;
     float fractionalX = 0, fractionalY = 0;
     int32_t rawSize = 0;
+    bool containerMeasured = false;
+    int32_t containerWidth = 0;
+    float containerOffsetX = 0.0f;
+    bool overflowGuarded = false;
 };
 
 struct TrackedLabelInfo {
@@ -647,7 +690,8 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
         hasSetting = data::TranslationStore::Instance().GetTextSetting(info.hierarchyPath, setting);
         const auto& original = info.origLayout;
         if (data::FitTranslatedLabel(setting, info.hierarchyPath, original.width, original.height,
-                                     original.overflow, original.maxLineCount)) hasSetting = true;
+                                     original.overflow, original.maxLineCount,
+                                     original.containerWidth, original.containerOffsetX)) hasSetting = true;
     }
 
     bool dirty = false;
@@ -720,7 +764,8 @@ void ReassertPodLayoutLocked(Il2CppObject* lbl, TrackedLabelInfo& info) {
     data::TextSetting setting;
     bool hasSetting = data::TranslationStore::Instance().GetTextSetting(info.hierarchyPath, setting);
     const auto& o = info.origLayout;
-    if (data::FitTranslatedLabel(setting, info.hierarchyPath, o.width, o.height, o.overflow, o.maxLineCount)) {
+    if (data::FitTranslatedLabel(setting, info.hierarchyPath, o.width, o.height, o.overflow, o.maxLineCount,
+                                 o.containerWidth, o.containerOffsetX)) {
         hasSetting = true;
     }
     if (hasSetting && ApplyLayoutPodFields(lbl, info, setting)) {
@@ -971,6 +1016,323 @@ static bool LookupCapture(const std::string& value, std::string& translated) {
            store.TranslateStoryFallback(value, translated);
 }
 
+bool IsSubclassOf(Il2CppClass* klass, Il2CppClass* base) {
+    if (!klass || !base) return false;
+    if (klass == base) return true;
+    if (!api::il2cpp_class_get_parent) return false;
+    for (auto* c = api::il2cpp_class_get_parent(klass); c; c = api::il2cpp_class_get_parent(c)) {
+        if (c == base) return true;
+    }
+    return false;
+}
+
+uintptr_t CacheSystemType(Il2CppClass* klass) {
+    if (!klass || !api::il2cpp_class_get_type || !api::il2cpp_type_get_object || !api::il2cpp_gchandle_new) {
+        return 0;
+    }
+    const void* type = api::il2cpp_class_get_type(klass);
+    if (!type) return 0;
+    Il2CppObject* typeObj = api::il2cpp_type_get_object(type);
+    if (!typeObj) return 0;
+    return api::il2cpp_gchandle_new(typeObj, false);
+}
+
+Il2CppObject* GetComponentByType(Il2CppObject* go, uintptr_t typeHandle) {
+    if (!go || !typeHandle || !goGetComponentByType || !api::il2cpp_runtime_invoke ||
+        !api::il2cpp_gchandle_get_target || !metadata::IsUnityObjectAlive(go)) {
+        return nullptr;
+    }
+    Il2CppObject* typeObj = api::il2cpp_gchandle_get_target(typeHandle);
+    if (!typeObj) return nullptr;
+    void* args[] = {typeObj};
+    Il2CppObject* error = nullptr;
+    Il2CppObject* comp = api::il2cpp_runtime_invoke(goGetComponentByType, go, args, &error);
+    if (error || !metadata::IsUnityObjectAlive(comp)) return nullptr;
+    return comp;
+}
+
+bool HasHorizontalAnchor(Il2CppObject* widget) {
+    if (!widget || !anchorTarget) return false;
+    auto checkAnchor = [&](FieldOffset anchorField) -> bool {
+        if (!anchorField) return false;
+        Il2CppObject* ap = *anchorField.Ptr<Il2CppObject*>(widget);
+        if (!ap) return false;
+        Il2CppObject* target = *anchorTarget.Ptr<Il2CppObject*>(ap);
+        return metadata::IsUnityObjectAlive(target);
+    };
+    return checkAnchor(rectLeftAnchor) || checkAnchor(rectRightAnchor);
+}
+
+bool ReadWidgetBox(Il2CppObject* widget, float x, float y, data::WidgetBox& out) {
+    const auto& L = metadata::Layout();
+    if (!widget || !L.uiWidget_width || !L.uiWidget_height || !metadata::IsUnityObjectAlive(widget)) return false;
+    const int32_t w = *L.uiWidget_width.Ptr<int32_t>(widget);
+    const int32_t h = *L.uiWidget_height.Ptr<int32_t>(widget);
+    if (w <= 0 || h <= 0) return false;
+    out.x = x;
+    out.y = y;
+    out.width = w;
+    out.height = h;
+    out.pivot = widgetPivot ? *widgetPivot.Ptr<int32_t>(widget) : 4;
+    out.isDynamicLabel = false;
+    if (g_uiLabelClass && IsSubclassOf(widget->klass, g_uiLabelClass)) {
+        const int32_t ov = L.uiLabel_overflow ? *L.uiLabel_overflow.Ptr<int32_t>(widget) : 0;
+        out.isDynamicLabel = (ov == 2 || w <= 16);
+    }
+    return true;
+}
+
+// Measures enclosing button/pill/badge UISprite inner span minus ALL active sibling
+// UIWidgets (+ 1-level child UIWidgets of sibling sub-containers). Must be called
+// OUTSIDE tracking mutexes.
+void MeasureContainerSpan(Il2CppObject* label, std::string_view path,
+                          int32_t& outWidth, float& outOffsetX) {
+    outWidth = 0;
+    outOffsetX = 0.0f;
+    const auto& L = metadata::Layout();
+    if (!label || !metadata::IsUnityObjectAlive(label) || !g_typeUIWidget || !g_typeUISprite ||
+        !p_Component_get_transform || !p_Transform_get_parent || !p_Transform_get_localPosition ||
+        !p_Transform_get_childCount || !p_Transform_GetChild || !p_Component_get_gameObject ||
+        !p_GameObject_get_activeSelf || !L.uiWidget_width || !L.uiWidget_height ||
+        !L.uiLabel_overflow || !L.uiLabel_maxLineCount) {
+        return;
+    }
+    if (path == "story_dialogue" || path == "story_name" ||
+        path.find("PartsMonsterDetailTextPlate/") != path.npos ||
+        path.find("PartsUnitSkillDetailTextPlate/") != path.npos) {
+        return;
+    }
+
+    const int32_t ov = *L.uiLabel_overflow.Ptr<int32_t>(label);
+    const int32_t w = *L.uiWidget_width.Ptr<int32_t>(label);
+    const int32_t h = *L.uiWidget_height.Ptr<int32_t>(label);
+    const int32_t ml = *L.uiLabel_maxLineCount.Ptr<int32_t>(label);
+    if ((ov != 0 && ov != 1) || w < 16 || h < 10 || h > 44 || ml > 1) return;
+    if (HasHorizontalAnchor(label)) return;
+
+    Il2CppObject* trans = p_Component_get_transform(label, nullptr);
+    if (!metadata::IsUnityObjectAlive(trans)) return;
+    Il2CppObject* parentTrans = p_Transform_get_parent(trans, nullptr);
+    if (!metadata::IsUnityObjectAlive(parentTrans)) return;
+
+    const Vector3 lp = p_Transform_get_localPosition(trans, nullptr);
+    if (!std::isfinite(lp.x) || !std::isfinite(lp.y)) return;
+
+    data::WidgetBox labelBox;
+    if (!ReadWidgetBox(label, lp.x, lp.y, labelBox)) return;
+
+    // 1. Find tightest enclosing button/pill/badge UISprite (bgH <= 96 && bgW <= 600)
+    //    on parent or direct active siblings.
+    Il2CppObject* chosenBg = nullptr;
+    data::WidgetBox chosenBgBox{};
+    int64_t bestArea = std::numeric_limits<int64_t>::max();
+
+    auto tryBgCandidate = [&](Il2CppObject* sprite, float bx, float by) {
+        if (!sprite || sprite == label) return;
+        data::WidgetBox cand{};
+        if (!ReadWidgetBox(sprite, bx, by, cand)) return;
+        if (cand.height <= 0 || cand.height > 96 || cand.width <= 0 || cand.width > 600) return;
+        if (cand.width <= labelBox.width + 8) return;
+        // Quick enclosure check using pivot-adjusted boxes.
+        auto xRange = [](const data::WidgetBox& b, float& x0, float& x1) {
+            const int col = ((b.pivot % 3) + 3) % 3;
+            x0 = col == 0 ? b.x : (col == 1 ? b.x - b.width * 0.5f : b.x - b.width);
+            x1 = x0 + b.width;
+        };
+        auto yRange = [](const data::WidgetBox& b, float& y0, float& y1) {
+            const int row = std::clamp(b.pivot, 0, 8) / 3;
+            y0 = row == 0 ? b.y - b.height : (row == 1 ? b.y - b.height * 0.5f : b.y);
+            y1 = y0 + b.height;
+        };
+        float lx0, lx1, ly0, ly1, bx0, bx1, by0, by1;
+        xRange(labelBox, lx0, lx1);
+        yRange(labelBox, ly0, ly1);
+        xRange(cand, bx0, bx1);
+        yRange(cand, by0, by1);
+        if (bx0 > lx0 + 4.0f || bx1 < lx1 - 4.0f || by0 > ly0 + 4.0f || by1 < ly1 - 4.0f) return;
+        const int64_t area = static_cast<int64_t>(cand.width) * static_cast<int64_t>(cand.height);
+        if (area < bestArea) {
+            bestArea = area;
+            chosenBg = sprite;
+            chosenBgBox = cand;
+        }
+    };
+
+    if (Il2CppObject* parentGo = p_Component_get_gameObject(parentTrans, nullptr)) {
+        if (Il2CppObject* parentSprite = GetComponentByType(parentGo, g_typeUISprite)) {
+            tryBgCandidate(parentSprite, 0.0f, 0.0f);
+        }
+    }
+
+    const int32_t siblingCount = std::min<int32_t>(p_Transform_get_childCount(parentTrans, nullptr), 16);
+    struct ActiveSibling {
+        Il2CppObject* trans = nullptr;
+        Il2CppObject* go = nullptr;
+        Vector3 pos{};
+    };
+    std::vector<ActiveSibling> siblings;
+    siblings.reserve(siblingCount > 0 ? static_cast<size_t>(siblingCount) : 0);
+
+    for (int32_t i = 0; i < siblingCount; ++i) {
+        Il2CppObject* sibTrans = p_Transform_GetChild(parentTrans, i, nullptr);
+        if (!sibTrans || sibTrans == trans || !metadata::IsUnityObjectAlive(sibTrans)) continue;
+        Il2CppObject* sibGo = p_Component_get_gameObject(sibTrans, nullptr);
+        if (!metadata::IsUnityObjectAlive(sibGo) || !p_GameObject_get_activeSelf(sibGo, nullptr)) continue;
+        const Vector3 sp = p_Transform_get_localPosition(sibTrans, nullptr);
+        if (!std::isfinite(sp.x) || !std::isfinite(sp.y)) continue;
+        siblings.push_back({sibTrans, sibGo, sp});
+        if (Il2CppObject* sibSprite = GetComponentByType(sibGo, g_typeUISprite)) {
+            tryBgCandidate(sibSprite, sp.x, sp.y);
+        }
+    }
+
+    if (!chosenBg) return;
+
+    // 2. Collect ALL active sibling UIWidgets (UISprite/UILabel/UITexture/UIWidget)
+    //    plus 1-level active child UIWidgets of non-widget sibling sub-containers.
+    std::vector<data::WidgetBox> obstacles;
+    obstacles.reserve(16);
+    constexpr size_t kMaxObstacles = 24;
+
+    for (const auto& sib : siblings) {
+        if (obstacles.size() >= kMaxObstacles) break;
+        if (Il2CppObject* wComp = GetComponentByType(sib.go, g_typeUIWidget)) {
+            if (wComp == chosenBg) continue;
+            data::WidgetBox ob{};
+            if (ReadWidgetBox(wComp, sib.pos.x, sib.pos.y, ob)) {
+                obstacles.push_back(ob);
+            }
+            continue;
+        }
+        // Non-widget sibling sub-container (e.g., NumIconNode/text, TalentIcons/TalentIcon_*).
+        const int32_t subCount = std::min<int32_t>(p_Transform_get_childCount(sib.trans, nullptr), 8);
+        for (int32_t j = 0; j < subCount && obstacles.size() < kMaxObstacles; ++j) {
+            Il2CppObject* subTrans = p_Transform_GetChild(sib.trans, j, nullptr);
+            if (!metadata::IsUnityObjectAlive(subTrans)) continue;
+            Il2CppObject* subGo = p_Component_get_gameObject(subTrans, nullptr);
+            if (!metadata::IsUnityObjectAlive(subGo) || !p_GameObject_get_activeSelf(subGo, nullptr)) continue;
+            Il2CppObject* subWidget = GetComponentByType(subGo, g_typeUIWidget);
+            if (!subWidget || subWidget == chosenBg) continue;
+            const Vector3 cp = p_Transform_get_localPosition(subTrans, nullptr);
+            if (!std::isfinite(cp.x) || !std::isfinite(cp.y)) continue;
+            data::WidgetBox ob{};
+            if (ReadWidgetBox(subWidget, sib.pos.x + cp.x, sib.pos.y + cp.y, ob)) {
+                obstacles.push_back(ob);
+            }
+        }
+    }
+
+    bool allowRecenter = true;
+    if (Il2CppObject* labelGo = p_Component_get_gameObject(label, nullptr)) {
+        if ((g_typeTweenPosition && GetComponentByType(labelGo, g_typeTweenPosition)) ||
+            (g_typeAnimation && GetComponentByType(labelGo, g_typeAnimation)) ||
+            (g_typeAnimator && GetComponentByType(labelGo, g_typeAnimator))) {
+            allowRecenter = false;
+        }
+    }
+
+    const auto res = data::ComputeInnerSpan(labelBox, chosenBgBox, obstacles, allowRecenter);
+    outWidth = res.width;
+    outOffsetX = res.offsetX;
+}
+
+// Computes the tightest horizontal space available to a single-line ResizeFreely(2)
+// label inside an enclosing clipped UIPanel or enclosing ancestor UISprite (<= 3 hops).
+bool ComputeResizeFreelyLimit(Il2CppObject* label, float& outMaxWidth) {
+    outMaxWidth = 0.0f;
+    const auto& L = metadata::Layout();
+    if (!label || !metadata::IsUnityObjectAlive(label) || !p_Component_get_transform ||
+        !p_Transform_get_parent || !p_Transform_get_localPosition || !p_Component_get_gameObject ||
+        !L.uiWidget_width || !L.uiWidget_height) {
+        return false;
+    }
+
+    Il2CppObject* cur = p_Component_get_transform(label, nullptr);
+    if (!metadata::IsUnityObjectAlive(cur)) return false;
+
+    const int32_t piv = widgetPivot ? *widgetPivot.Ptr<int32_t>(label) : 4;
+    const int col = ((piv % 3) + 3) % 3;
+
+    float relX = 0.0f;
+    float relY = 0.0f;
+    float bestLimit = 1e9f;
+    bool found = false;
+
+    auto applyBounds = [&](float leftBound, float rightBound) {
+        if (rightBound <= leftBound) return;
+        float avail = 0.0f;
+        if (col == 0) {
+            avail = rightBound - relX;
+        } else if (col == 1) {
+            avail = 2.0f * std::min(relX - leftBound, rightBound - relX);
+        } else {
+            avail = relX - leftBound;
+        }
+        if (avail >= 40.0f && avail < bestLimit) {
+            bestLimit = avail;
+            found = true;
+        }
+    };
+
+    for (int hop = 0; hop < 3; ++hop) {
+        const Vector3 lp = p_Transform_get_localPosition(cur, nullptr);
+        if (!std::isfinite(lp.x) || !std::isfinite(lp.y)) break;
+        relX += lp.x;
+        relY += lp.y;
+        Il2CppObject* parent = p_Transform_get_parent(cur, nullptr);
+        if (!metadata::IsUnityObjectAlive(parent)) break;
+        cur = parent;
+
+        Il2CppObject* pGo = p_Component_get_gameObject(parent, nullptr);
+        if (!metadata::IsUnityObjectAlive(pGo)) continue;
+
+        if (g_typeUIPanel && panelClipping && panelClipRange) {
+            if (Il2CppObject* pPanel = GetComponentByType(pGo, g_typeUIPanel)) {
+                const int32_t clipMode = *panelClipping.Ptr<int32_t>(pPanel);
+                if (clipMode != 0) {
+                    detail_ui::Vec4 cr{};
+                    std::memcpy(&cr, panelClipRange.ConstPtr<detail_ui::Vec4>(pPanel), sizeof(cr));
+                    float softX = 0.0f;
+                    if (panelClipSoftness) {
+                        detail_ui::Vec2 cs{};
+                        std::memcpy(&cs, panelClipSoftness.ConstPtr<detail_ui::Vec2>(pPanel), sizeof(cs));
+                        if (std::isfinite(cs.x) && cs.x > 0.0f) softX = cs.x;
+                    }
+                    if (std::isfinite(cr.x) && std::isfinite(cr.z) && cr.z >= 80.0f) {
+                        const float left = cr.x - cr.z * 0.5f + softX;
+                        const float right = cr.x + cr.z * 0.5f - softX;
+                        if (relX >= left - 4.0f && relX <= right + 4.0f) {
+                            applyBounds(left, right);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (g_typeUISprite) {
+            if (Il2CppObject* pSprite = GetComponentByType(pGo, g_typeUISprite)) {
+                data::WidgetBox sp{};
+                if (ReadWidgetBox(pSprite, 0.0f, 0.0f, sp) && sp.width >= 80 && sp.height >= 20) {
+                    const int sCol = ((sp.pivot % 3) + 3) % 3;
+                    const int sRow = std::clamp(sp.pivot, 0, 8) / 3;
+                    const float sx0 = sCol == 0 ? 0.0f : (sCol == 1 ? -sp.width * 0.5f : -static_cast<float>(sp.width));
+                    const float sx1 = sx0 + sp.width;
+                    const float sy0 = sRow == 0 ? -static_cast<float>(sp.height) : (sRow == 1 ? -sp.height * 0.5f : 0.0f);
+                    const float sy1 = sy0 + sp.height;
+                    if (relX >= sx0 - 4.0f && relX <= sx1 + 4.0f && relY >= sy0 - 4.0f && relY <= sy1 + 4.0f) {
+                        const float pad = std::clamp(std::round(static_cast<float>(sp.width) * 0.04f), 4.0f, 12.0f);
+                        applyBounds(sx0 + pad, sx1 - pad);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!found) return false;
+    outMaxWidth = bestLimit;
+    return true;
+}
+
 Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool isFromSetText) {
     if (!self || !inValue || inValue->length <= 0 || IsStoryLabel(self)) {
         return nullptr;
@@ -1053,8 +1415,10 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
                     store.GetTextSetting(info.hierarchyPath, prevSetting);
                     store.GetTextSetting(path, nextSetting);
                     const auto& o = info.origLayout;
-                    data::FitTranslatedLabel(prevSetting, info.hierarchyPath, o.width, o.height, o.overflow, o.maxLineCount);
-                    data::FitTranslatedLabel(nextSetting, path, o.width, o.height, o.overflow, o.maxLineCount);
+                    data::FitTranslatedLabel(prevSetting, info.hierarchyPath, o.width, o.height, o.overflow, o.maxLineCount,
+                                             o.containerWidth, o.containerOffsetX);
+                    data::FitTranslatedLabel(nextSetting, path, o.width, o.height, o.overflow, o.maxLineCount,
+                                             o.containerWidth, o.containerOffsetX);
                 }
                 keepLayout = (prevSetting == nextSetting);
             }
@@ -1079,9 +1443,27 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
 
     // 1. Provenance-first styling check (CJK-safe: works for Hanzi, Hangul, Cyrillic, Thai, Latin).
     if (provenByConstText || provenBySetText || provenByHash || isKnownLabelOutput) {
+        bool needContainerMeasure = false;
+        {
+            std::lock_guard<std::mutex> lock(g_trackedMutex);
+            auto it = g_trackedLabels.find(self);
+            if (it != g_trackedLabels.end() && it->second.cachedPtr == cachedPtr) {
+                needContainerMeasure = !it->second.origLayout.containerMeasured && !it->second.detail;
+            }
+        }
+        int32_t measuredW = 0;
+        float measuredDx = 0.0f;
+        if (needContainerMeasure && cfg.enable_text_settings) {
+            MeasureContainerSpan(self, hierarchyPath, measuredW, measuredDx);
+        }
         std::lock_guard<std::mutex> lock(g_trackedMutex);
         auto it = g_trackedLabels.find(self);
         if (it != g_trackedLabels.end() && it->second.cachedPtr == cachedPtr) {
+            if (needContainerMeasure) {
+                it->second.origLayout.containerMeasured = true;
+                it->second.origLayout.containerWidth = measuredW;
+                it->second.origLayout.containerOffsetX = measuredDx;
+            }
             auto& source = it->second.provenance;
             if (!isKnownLabelOutput || provenByConstText || provenBySetText)
                 source = provenByConstText ? "ConstText" : provenBySetText ? "SetText" :
@@ -1130,11 +1512,29 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
         if (!translated || !metadata::IsUnityObjectAlive(self) ||
             metadata::GetUnityCachedPtr(self) != cachedPtr) return nullptr;
         store.RecordTranslatedOutput(targetText);
+        bool needContainerMeasure = false;
+        {
+            std::lock_guard<std::mutex> lock(g_trackedMutex);
+            auto it = g_trackedLabels.find(self);
+            if (it != g_trackedLabels.end() && it->second.cachedPtr == cachedPtr) {
+                needContainerMeasure = !it->second.origLayout.containerMeasured && !it->second.detail;
+            }
+        }
+        int32_t measuredW = 0;
+        float measuredDx = 0.0f;
+        if (needContainerMeasure && cfg.enable_text_settings) {
+            MeasureContainerSpan(self, hierarchyPath, measuredW, measuredDx);
+        }
         {
             std::lock_guard<std::mutex> lock(g_trackedMutex);
             auto it = g_trackedLabels.find(self);
             if (it != g_trackedLabels.end() && it->second.cachedPtr == cachedPtr) {
                 auto& info = it->second;
+                if (needContainerMeasure) {
+                    info.origLayout.containerMeasured = true;
+                    info.origLayout.containerWidth = measuredW;
+                    info.origLayout.containerOffsetX = measuredDx;
+                }
                 info.provenance = source;
                 info.lastAppliedText = targetText;
                 ApplyTextSettingsToLabel(self, info, true);
@@ -1241,6 +1641,8 @@ struct LayoutTrace {
     const char* source = "stock";
     int id = 0;
     int entry = -1, before = -1, after = -1, original = -1;
+    int containerW = 0;
+    float containerDx = 0.0f;
     bool bound = false;
 
     void emit(Il2CppObject* label) const {
@@ -1250,6 +1652,9 @@ struct LayoutTrace {
         else if (path.find("PartsStoryPlate") != path.npos || path.find("storyTitleLabel") != path.npos ||
                  path.find("storyDetailLabel") != path.npos || path.find("EventStory") != path.npos) screen = 2;
         else if (path.find("PartsFooter/") != path.npos || path.find("BottomRightAnchor/") != path.npos) screen = 3;
+        else if (path.find("ViewMenuTop/") != path.npos) screen = 4;
+        else if (path.find("GUIGroup_Weak/") != path.npos) screen = 5;
+        else if (path.find("ChallengeInfo/") != path.npos) screen = 6;
         else return;
         const auto& l = metadata::Layout();
         auto read = [&](FieldOffset f) { return f ? *f.Ptr<int32_t>(label) : -1; };
@@ -1263,12 +1668,12 @@ struct LayoutTrace {
             face = *l.uiLabel_bitmapFont.Ptr<Il2CppObject*>(label);
         {
             static std::mutex mutex;
-            static std::array<std::unordered_set<size_t>, 4> seen;
+            static std::array<std::unordered_set<size_t>, 7> seen;
             std::lock_guard<std::mutex> lock(mutex);
             auto& bucket = seen[screen];
             if (bucket.size() >= 64) return;
             size_t hash = std::hash<std::string>{}(path + source);
-            for (int n : {original, entry, before, after, size, processed, width, overflow, spacing, id})
+            for (int n : {original, entry, before, after, size, processed, width, overflow, spacing, id, containerW})
                 hash = hash * 31 + static_cast<unsigned>(n);
             if (!bucket.insert(hash ^ std::hash<void*>{}(face)).second) return;
         }
@@ -1279,10 +1684,12 @@ struct LayoutTrace {
         if (p_Object_get_name && metadata::IsUnityObjectAlive(face))
             name = api::StringToUtf8(p_Object_get_name(face, nullptr));
         log::Debug("[Layout] path=%s key=%s source=%s id=%d original=%d requested=%d entry=%d "
-                   "pre=%d post=%d final=%d mFinalFontSize=%d font=%s custom=%d overflow=%d spacingX=%d width=%d",
+                   "pre=%d post=%d final=%d mFinalFontSize=%d font=%s custom=%d overflow=%d spacingX=%d "
+                   "width=%d containerW=%d containerDx=%.1f",
                    path.c_str(), key.empty() ? "-" : key.c_str(), source, id, original,
                    setting.hasFontSize ? setting.fontSize : -1, entry, before, after, size, processed,
-                   name.empty() ? "-" : name.c_str(), int(bound), overflow, spacing, width);
+                   name.empty() ? "-" : name.c_str(), int(bound), overflow, spacing, width,
+                   containerW, containerDx);
     }
 };
 
@@ -1380,6 +1787,55 @@ void Hook_UILabel_ProcessText2(Il2CppObject* self, bool legacyMode, bool full, c
     const bool drift = record.before != record.after || faceDrifted ||
                        overflow != read(L.uiLabel_overflow) || spacing != read(L.uiLabel_spacingX);
     if (faceDrifted) LayoutChange::RequestFont(self);
+
+    // Rule 2.2: Post-ProcessText ResizeFreely(2) container-overflow guard.
+    // Fires strictly when a single-line translated ResizeFreely label genuinely
+    // overflows an enclosing clipped UIPanel or ancestor UISprite frame.
+    bool checkResizeOverflow = false;
+    std::string resizePath;
+    if (labelCalculatedSize && L.uiLabel_overflow && L.uiWidget_width &&
+        read(L.uiLabel_overflow) == 2 && config::Snapshot().enable_text_settings) {
+        std::lock_guard<std::mutex> lock(g_trackedMutex);
+        auto it = g_trackedLabels.find(self);
+        if (it != g_trackedLabels.end() && it->second.cachedPtr == cached) {
+            const auto& info = it->second;
+            if (info.isTranslated && !info.detail && info.origLayout.valid &&
+                !info.origLayout.overflowGuarded && info.origLayout.overflow == 2 &&
+                info.origLayout.height <= 36 && info.origLayout.maxLineCount <= 1 &&
+                info.lastAppliedText.find('\n') == std::string::npos &&
+                info.hierarchyPath != "story_dialogue" && info.hierarchyPath != "story_name") {
+                checkResizeOverflow = true;
+                resizePath = info.hierarchyPath;
+            }
+        }
+    }
+    if (checkResizeOverflow && cached == metadata::GetUnityCachedPtr(self)) {
+        data::TextSetting explicitRule;
+        data::TranslationStore::Instance().GetTextSetting(resizePath, explicitRule);
+        if (!explicitRule.hasOverflow) {
+            detail_ui::Vec2 calc{};
+            std::memcpy(&calc, labelCalculatedSize.ConstPtr<detail_ui::Vec2>(self), sizeof(calc));
+            float maxAvail = 0.0f;
+            if (std::isfinite(calc.x) && ComputeResizeFreelyLimit(self, maxAvail) &&
+                calc.x > maxAvail + 2.0f && maxAvail >= 40.0f &&
+                cached == metadata::GetUnityCachedPtr(self)) {
+                const int32_t clampedW = static_cast<int32_t>(std::floor(maxAvail));
+                std::lock_guard<std::mutex> lock(g_trackedMutex);
+                auto it = g_trackedLabels.find(self);
+                if (it != g_trackedLabels.end() && it->second.cachedPtr == cached && !it->second.detail) {
+                    *L.uiWidget_width.Ptr<int32_t>(self) = clampedW;
+                    *L.uiLabel_overflow.Ptr<int32_t>(self) = 0; // ShrinkContent
+                    if (L.uiLabel_maxLineCount) *L.uiLabel_maxLineCount.Ptr<int32_t>(self) = 1;
+                    if (L.uiLabel_overflowEllipsis) *L.uiLabel_overflowEllipsis.Ptr<bool>(self) = false;
+                    if (L.uiLabel_shouldBeProcessed) *L.uiLabel_shouldBeProcessed.Ptr<bool>(self) = true;
+                    it->second.origLayout.overflowGuarded = true;
+                    it->second.hasAppliedSettings = true;
+                    LayoutChange::Request(self);
+                }
+            }
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lock(g_trackedMutex);
         auto it = g_trackedLabels.find(self);
@@ -1394,7 +1850,11 @@ void Hook_UILabel_ProcessText2(Il2CppObject* self, bool legacyMode, bool full, c
         record.path = info.hierarchyPath;
         record.source = info.provenance;
         record.id = info.constTextId;
-        if (info.origLayout.valid) record.original = info.origLayout.fontSize;
+        if (info.origLayout.valid) {
+            record.original = info.origLayout.fontSize;
+            record.containerW = info.origLayout.containerWidth;
+            record.containerDx = info.origLayout.containerOffsetX;
+        }
         record.bound = unity::fonts::IsCustom(font());
     }
     if (cached == metadata::GetUnityCachedPtr(self)) record.emit(self);
@@ -1427,33 +1887,34 @@ void Hook_UILabel_set_text(Il2CppObject* self, Il2CppString* value, const void* 
     if (o_UILabel_set_text) o_UILabel_set_text(self, value, method);
 }
 
-// v330 CorrectIllegalCharactersForUILabel calls Wrap and writes its result
-// back through UILabel.set_text before the outer font change. Keep the raw
-// paragraph (including authored breaks) for NGUI to wrap with the final face.
-struct BioWrapScope {
+// Rule 1: Universal Japanese kinsoku bypass across ALL CustomUILabels.
+// Never run JP-width line-breaking on non-Japanese text (replaces PR #40's
+// single-path /Label_charaDetail BioWrapScope).
+Il2CppString* Hook_TextUtil_CorrectIllegalCharacters(Il2CppObject* label, Il2CppString* str, const void* method) {
+    if (str && str->length > 0 && !utf::ContainsJapanese(api::StringToUtf8(str))) {
+        return str;
+    }
+    return o_TextUtil_CorrectIllegalCharacters ? o_TextUtil_CorrectIllegalCharacters(label, str, method) : str;
+}
+
+struct KinsokuBypassScope {
     Il2CppObject* label;
     void* identity = nullptr;
 
-    BioWrapScope(Il2CppObject* self, Il2CppString* value) : label(self) {
-        if (!correctIllegalCharacters || !value || value->length <= 0 ||
+    KinsokuBypassScope(Il2CppObject* self, bool shouldBypass) : label(self) {
+        if (!shouldBypass || !correctIllegalCharacters || !self ||
             self->klass != metadata::Layout().customUILabelClass ||
             !*correctIllegalCharacters.Ptr<bool>(self)) return;
         const auto ptr = metadata::GetUnityCachedPtr(self);
         if (!ptr) return;
-        std::lock_guard<std::mutex> lock(g_trackedMutex);
-        auto it = g_trackedLabels.find(self);
-        if (it == g_trackedLabels.end()) return;
-        const auto& info = it->second;
-        constexpr std::string_view leaf = "/Label_charaDetail";
-        const std::string_view path = info.hierarchyPath;
-        if (info.cachedPtr != ptr || !info.isTranslated || path.size() < leaf.size() ||
-            path.substr(path.size() - leaf.size()) != leaf ||
-            utf::ContainsJapanese(info.lastAppliedText)) return;
         identity = ptr;
         *correctIllegalCharacters.Ptr<bool>(self) = false;
     }
 
-    ~BioWrapScope() {
+    KinsokuBypassScope(Il2CppObject* self, Il2CppString* value)
+        : KinsokuBypassScope(self, value && value->length > 0 && !utf::ContainsJapanese(api::StringToUtf8(value))) {}
+
+    ~KinsokuBypassScope() {
         if (identity && metadata::GetUnityCachedPtr(label) == identity)
             *correctIllegalCharacters.Ptr<bool>(label) = true;
     }
@@ -1483,7 +1944,7 @@ void Hook_CustomUILabel_set_text(Il2CppObject* self, Il2CppString* value, const 
         }
     }
     if (curText && value && api::StringsEqual(curText, value)) return;
-    BioWrapScope wrap(self, value);
+    KinsokuBypassScope wrap(self, value);
     if (o_CustomUILabel_set_text) o_CustomUILabel_set_text(self, value, method);
 }
 
@@ -1499,6 +1960,7 @@ void Hook_CustomUILabel_SetText(Il2CppObject* self, Il2CppString* str, void* arg
         bool isTranslatedTemplate =
             (str == t_lastConstText.returnedPtr && t_lastConstText.wasTranslated) ||
             (!strUtf8.empty() && store.WasTranslatedOutput(strUtf8));
+        bool templateIsNonJp = !strUtf8.empty() && !utf::ContainsJapanese(strUtf8);
 
         if (!isTranslatedTemplate && !strUtf8.empty() &&
             config::Snapshot().enable_ui_translation && utf::ContainsJapanese(strUtf8)) {
@@ -1522,6 +1984,7 @@ void Hook_CustomUILabel_SetText(Il2CppObject* self, Il2CppString* str, void* arg
                     store.RecordTranslatedOutput(candidate);
                     str = trTemplate;
                     isTranslatedTemplate = true;
+                    templateIsNonJp = !utf::ContainsJapanese(candidate);
                 }
             }
         }
@@ -1532,6 +1995,7 @@ void Hook_CustomUILabel_SetText(Il2CppObject* self, Il2CppString* str, void* arg
             explicit ScopeGuard(SetTextScope* next) : prev(t_setTextScope) { t_setTextScope = next; }
             ~ScopeGuard() { t_setTextScope = prev; }
         } guard(&scope);
+        KinsokuBypassScope wrap(self, isTranslatedTemplate && templateIsNonJp);
         const auto ptr = metadata::GetUnityCachedPtr(self);
         if (o_CustomUILabel_SetText) o_CustomUILabel_SetText(self, str, args, method);
         // IL2CPP may inline the final setter. Record the formatted value too.
@@ -1544,6 +2008,206 @@ void Hook_CustomUILabel_SetText(Il2CppObject* self, Il2CppString* str, void* arg
     }
 
     if (o_CustomUILabel_SetText) o_CustomUILabel_SetText(self, str, args, method);
+}
+
+// Rule 3.1: Universal PartsHeaderBackButton.SetTitleText(string) hook.
+// Prevents Cygames's 2-label drop-cap splitter ("メ" + "ニュー" -> "メNew"),
+// respects TitleLabel_2nd's live NGUI anchor to TitleLabel (never mutates
+// localPosition), caps title & underLine clear of SlideRight HUD (min_gx=-114),
+// and restores per-instance snapshot cleanly on untranslated JP reuse.
+void InvokeUpdateAnchors(Il2CppObject* rect) {
+    if (!rectUpdateAnchors || !api::il2cpp_runtime_invoke || !metadata::IsUnityObjectAlive(rect)) return;
+    Il2CppObject* err = nullptr;
+    api::il2cpp_runtime_invoke(rectUpdateAnchors, rect, nullptr, &err);
+}
+
+void Hook_PartsHeader_SetTitleText(Il2CppObject* self, Il2CppString* rawTitle, const void* method) {
+    const auto& L = metadata::Layout();
+    auto forwardNative = [&] {
+        if (o_PartsHeader_SetTitleText) o_PartsHeader_SetTitleText(self, rawTitle, method);
+    };
+
+    if (!self || !metadata::IsUnityObjectAlive(self) || !hdrTitleLabel || !hdrTitleLabel2nd ||
+        !hdrUnderLine || !L.uiWidget_width || !L.uiLabel_overflow || !rectRightAnchor || !anchorAbsolute) {
+        return forwardNative();
+    }
+
+    void* headerPtr = metadata::GetUnityCachedPtr(self);
+    Il2CppObject* titleLbl = *hdrTitleLabel.Ptr<Il2CppObject*>(self);
+    Il2CppObject* title2Lbl = *hdrTitleLabel2nd.Ptr<Il2CppObject*>(self);
+    Il2CppObject* underLine = *hdrUnderLine.Ptr<Il2CppObject*>(self);
+    if (!headerPtr || !metadata::IsUnityObjectAlive(titleLbl) ||
+        !metadata::IsUnityObjectAlive(title2Lbl) || !metadata::IsUnityObjectAlive(underLine)) {
+        return forwardNative();
+    }
+    Il2CppObject* rightAp = *rectRightAnchor.Ptr<Il2CppObject*>(title2Lbl);
+    if (!rightAp) return forwardNative();
+
+    auto restoreIfModified = [&] {
+        HeaderSnapshot snap{};
+        bool shouldRestore = false;
+        {
+            std::lock_guard<std::mutex> lock(g_headerMutex);
+            auto it = g_headerSnapshots.find(headerPtr);
+            if (it != g_headerSnapshots.end() && it->second.modified) {
+                snap = it->second;
+                it->second.modified = false;
+                shouldRestore = true;
+            }
+        }
+        if (!shouldRestore) return;
+        *L.uiWidget_width.Ptr<int32_t>(titleLbl) = snap.origTitleWidth;
+        *anchorAbsolute.Ptr<int32_t>(rightAp) = snap.origTitle2RightAbs;
+        *L.uiLabel_overflow.Ptr<int32_t>(title2Lbl) = snap.origTitle2Overflow;
+        *L.uiWidget_width.Ptr<int32_t>(underLine) = snap.origUnderLineWidth;
+        InvokeUpdateAnchors(title2Lbl);
+        MarkChanged(titleLbl);
+        MarkChanged(title2Lbl);
+        MarkChanged(underLine);
+    };
+
+    const auto cfg = config::Snapshot();
+    if (!cfg.enable_ui_translation || !rawTitle || rawTitle->length <= 0) {
+        restoreIfModified();
+        return forwardNative();
+    }
+
+    // Collapse embedded newlines and double spaces for header lookup.
+    std::string normalized;
+    {
+        const std::string raw = api::StringToUtf8(rawTitle);
+        normalized.reserve(raw.size());
+        bool prevSpace = false;
+        for (char c : raw) {
+            if (c == '\r') continue;
+            if (c == '\n' || c == ' ') {
+                if (!prevSpace && !normalized.empty()) normalized.push_back(' ');
+                prevSpace = true;
+            } else {
+                normalized.push_back(c);
+                prevSpace = false;
+            }
+        }
+        while (!normalized.empty() && normalized.back() == ' ') normalized.pop_back();
+    }
+    if (normalized.empty()) {
+        restoreIfModified();
+        return forwardNative();
+    }
+
+    auto& store = data::TranslationStore::Instance();
+    std::string finalTitle;
+    bool useTranslated = false;
+
+    if (store.WasTranslatedOutput(normalized) || !utf::ContainsJapanese(normalized)) {
+        finalTitle = normalized;
+        useTranslated = true;
+    } else {
+        std::string cand;
+        if ((store.TranslateUIPath("*", normalized, cand) ||
+             (cfg.ui_regex && modules::Builtins().Regex().Translate(normalized, cand, LookupCapture)) ||
+             (story::AllowUiFallback() && store.TranslateStoryFallback(normalized, cand))) &&
+            !cand.empty() && !text::HasIntroducedPlaceholder(normalized, cand)) {
+            finalTitle = std::move(cand);
+            useTranslated = true;
+        }
+    }
+
+    if (!useTranslated) {
+        restoreIfModified();
+        return forwardNative();
+    }
+
+    HeaderSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> lock(g_headerMutex);
+        if (g_headerSnapshots.size() >= 64) {
+            g_headerSnapshots.clear();
+        }
+        auto [it, inserted] = g_headerSnapshots.try_emplace(headerPtr);
+        if (inserted) {
+            it->second.origTitleWidth = *L.uiWidget_width.Ptr<int32_t>(titleLbl);
+            it->second.origTitle2Overflow = *L.uiLabel_overflow.Ptr<int32_t>(title2Lbl);
+            it->second.origTitle2RightAbs = *anchorAbsolute.Ptr<int32_t>(rightAp);
+            it->second.origUnderLineWidth = *L.uiWidget_width.Ptr<int32_t>(underLine);
+        }
+        it->second.modified = true;
+        snap = it->second;
+    }
+
+    Il2CppString* emptyStr = api::Utf8ToString("");
+    Il2CppString* titleStr = api::Utf8ToString(finalTitle);
+    if (!emptyStr || !titleStr) {
+        restoreIfModified();
+        return forwardNative();
+    }
+
+    // 1. Collapse TitleLabel so TitleLabel_2nd's live leftAnchor (TitleLabel@1.0+0)
+    //    slides cleanly to TitleLabel's left edge on BOTH PartsBackButton & PartsTitleOnly.
+    *L.uiWidget_width.Ptr<int32_t>(titleLbl) = 0;
+    if (titleLbl->klass == L.customUILabelClass && o_CustomUILabel_set_text) {
+        o_CustomUILabel_set_text(titleLbl, emptyStr, nullptr);
+    } else if (o_UILabel_set_text) {
+        o_UILabel_set_text(titleLbl, emptyStr, nullptr);
+    }
+    MarkChanged(titleLbl);
+
+    // 2. Cap TitleLabel_2nd rightAnchor.absolute & underLine clear of SlideRight HUD (min_gx = -114.0).
+    //    PartsBackButton: TitleLabel gx=-555, underLine gx=-560 -> maxTitleW=395, maxUnderLineW=430.
+    //    PartsTitleOnly:  TitleLabel gx=-564, underLine gx=-636 -> maxTitleW=360, maxUnderLineW=505.
+    const bool isTitleOnly = (snap.origTitle2RightAbs > 0 && snap.origTitle2RightAbs <= 400);
+    const int32_t maxTitleW = std::min<int32_t>(snap.origTitle2RightAbs > 0 ? snap.origTitle2RightAbs : 395, 395);
+    const int32_t maxUnderLineW = isTitleOnly ? 505 : 430;
+
+    *anchorAbsolute.Ptr<int32_t>(rightAp) = maxTitleW;
+    *L.uiWidget_width.Ptr<int32_t>(title2Lbl) = maxTitleW;
+    *L.uiLabel_overflow.Ptr<int32_t>(title2Lbl) = 0; // ShrinkContent
+    if (L.uiLabel_overflowEllipsis) *L.uiLabel_overflowEllipsis.Ptr<bool>(title2Lbl) = false;
+    InvokeUpdateAnchors(title2Lbl);
+
+    store.RecordTranslatedOutput(finalTitle);
+    {
+        LayoutChange changes(title2Lbl);
+        EvaluateLabelText(title2Lbl, titleStr, true);
+        KinsokuBypassScope wrap(title2Lbl, titleStr);
+        if (title2Lbl->klass == L.customUILabelClass && o_CustomUILabel_set_text) {
+            o_CustomUILabel_set_text(title2Lbl, titleStr, nullptr);
+        } else if (o_UILabel_set_text) {
+            o_UILabel_set_text(title2Lbl, titleStr, nullptr);
+        }
+        // Re-assert capped width & ShrinkContent in case native set_text touched them.
+        *anchorAbsolute.Ptr<int32_t>(rightAp) = maxTitleW;
+        *L.uiWidget_width.Ptr<int32_t>(title2Lbl) = maxTitleW;
+        *L.uiLabel_overflow.Ptr<int32_t>(title2Lbl) = 0;
+        LayoutChange::Request(title2Lbl);
+    }
+
+    // 3. Size underLine using the post-font-binding printed width, clamped below SlideRight.
+    if (!metadata::IsUnityObjectAlive(title2Lbl) || !metadata::IsUnityObjectAlive(underLine)) return;
+    float printedW = 0.0f;
+    if (labelGetPrintedSize && api::il2cpp_runtime_invoke && api::il2cpp_object_unbox) {
+        Il2CppObject* err = nullptr;
+        if (Il2CppObject* box = api::il2cpp_runtime_invoke(labelGetPrintedSize, title2Lbl, nullptr, &err);
+            !err && box) {
+            if (const auto* sz = static_cast<const detail_ui::Vec2*>(api::il2cpp_object_unbox(box));
+                sz && std::isfinite(sz->x) && sz->x > 0.0f) {
+                printedW = sz->x;
+            }
+        }
+    }
+    if (printedW <= 0.0f && labelCalculatedSize) {
+        detail_ui::Vec2 calc{};
+        std::memcpy(&calc, labelCalculatedSize.ConstPtr<detail_ui::Vec2>(title2Lbl), sizeof(calc));
+        if (std::isfinite(calc.x) && calc.x > 0.0f) printedW = calc.x;
+    }
+    printedW = std::min<float>(printedW, static_cast<float>(maxTitleW));
+
+    const int32_t leftOff = hdrLeftOffset ? *hdrLeftOffset.Ptr<int32_t>(self) : (isTitleOnly ? 72 : 5);
+    const int32_t rightOff = hdrRightOffset ? *hdrRightOffset.Ptr<int32_t>(self) : 32;
+    const int32_t minUnderLineW = std::min<int32_t>(snap.origUnderLineWidth > 0 ? snap.origUnderLineWidth : 160, 160);
+    const int32_t desiredUlW = leftOff + static_cast<int32_t>(std::ceil(printedW)) + rightOff;
+    *L.uiWidget_width.Ptr<int32_t>(underLine) = std::clamp<int32_t>(desiredUlW, minUnderLineW, maxUnderLineW);
+    MarkChanged(underLine);
 }
 
 void Hook_UIText_set_text(Il2CppObject* self, Il2CppString* value, const void* method) {
@@ -2026,10 +2690,52 @@ bool Install() {
         api::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "Component", "get_gameObject", 0));
     p_GameObject_get_activeSelf = reinterpret_cast<GetActiveSelfFn>(
         api::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject", "get_activeSelf", 0));
+    p_Transform_get_childCount = reinterpret_cast<GetChildCountFn>(
+        api::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "Transform", "get_childCount", 0));
+    p_Transform_GetChild = reinterpret_cast<GetChildFn>(
+        api::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "Transform", "GetChild", 1));
 
     auto label = api::GetClass("Assembly-CSharp.dll", "", "UILabel");
     auto widget = api::GetClass("Assembly-CSharp.dll", "", "UIWidget");
+    auto sprite = api::GetClass("Assembly-CSharp.dll", "", "UISprite");
+    auto uiPanel = api::GetClass("Assembly-CSharp.dll", "", "UIPanel");
+    auto uiRect = api::GetClass("Assembly-CSharp.dll", "", "UIRect");
+    auto gameObject = api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject");
+    g_uiLabelClass = label;
+    g_uiWidgetClass = widget;
+    g_uiSpriteClass = sprite;
+    g_uiPanelClass = uiPanel;
+    g_typeUIWidget = CacheSystemType(widget);
+    g_typeUISprite = CacheSystemType(sprite);
+    g_typeUIPanel = CacheSystemType(uiPanel);
+    g_typeTweenPosition = CacheSystemType(api::GetClass("Assembly-CSharp.dll", "", "TweenPosition"));
+    g_typeAnimation = CacheSystemType(api::GetClass("UnityEngine.AnimationModule.dll", "UnityEngine", "Animation"));
+    g_typeAnimator = CacheSystemType(api::GetClass("UnityEngine.AnimationModule.dll", "UnityEngine", "Animator"));
+    goGetComponentByType = api::Resolve(gameObject, "GetComponent", false, "UnityEngine.Component", {"System.Type"});
+    rectUpdateAnchors = api::Resolve(uiRect ? uiRect : widget, "UpdateAnchors", false, "System.Void", {});
+    labelGetPrintedSize = api::Resolve(label, "get_printedSize", false, "UnityEngine.Vector2", {});
+
     widgetChanged = metadata::TypedField(widget, "mChanged", "System.Boolean");
+    widgetPivot = metadata::TypedField(widget, "mPivot", "UIWidget+Pivot");
+    if (!widgetPivot) widgetPivot = metadata::TypedField(widget, "mPivot", "UIWidget.Pivot");
+    labelCalculatedSize = metadata::TypedField(label, "mCalculatedSize", "UnityEngine.Vector2");
+    panelClipRange = metadata::TypedField(uiPanel, "mClipRange", "UnityEngine.Vector4");
+    panelClipSoftness = metadata::TypedField(uiPanel, "mClipSoftness", "UnityEngine.Vector2");
+    panelClipping = metadata::TypedField(uiPanel, "mClipping", "UIDrawCall+Clipping");
+    if (!panelClipping) panelClipping = metadata::TypedField(uiPanel, "mClipping", "UIDrawCall.Clipping");
+
+    if (auto* rectOwner = uiRect ? uiRect : widget) {
+        rectLeftAnchor = metadata::ResolveField(rectOwner, {"leftAnchor"});
+        rectRightAnchor = metadata::ResolveField(rectOwner, {"rightAnchor"});
+        if (api::il2cpp_class_get_field_from_name && api::il2cpp_field_get_type && api::il2cpp_class_from_type) {
+            if (auto* af = api::il2cpp_class_get_field_from_name(rectOwner, "leftAnchor")) {
+                if (auto* apClass = api::il2cpp_class_from_type(api::il2cpp_field_get_type(af))) {
+                    anchorTarget = metadata::TypedField(apClass, "target", "UnityEngine.Transform");
+                    anchorAbsolute = metadata::TypedField(apClass, "absolute", "System.Int32");
+                }
+            }
+        }
+    }
     auto custom = metadata::Layout().customUILabelClass;
     if (custom && api::il2cpp_class_instance_size && api::il2cpp_class_get_field_from_name &&
         api::il2cpp_field_get_flags) {
@@ -2106,6 +2812,33 @@ bool Install() {
         hook::Install(api::FindMethodAddr(L.customUILabelClass, "SetText", 2, "_str"),
                       reinterpret_cast<void*>(&Hook_CustomUILabel_SetText),
                       reinterpret_cast<void**>(&o_CustomUILabel_SetText), "CustomUILabel.SetText(string,object[])");
+    }
+
+    // Rule 1: Universal Japanese kinsoku bypass on Elements.TextUtil.CorrectIllegalCharactersForUILabel (fail-open).
+    if (Il2CppClass* textUtil = api::GetClass("Assembly-CSharp.dll", "Elements", "TextUtil")) {
+        const MethodInfo* m = api::Resolve(textUtil, "CorrectIllegalCharactersForUILabel", true,
+                                           "System.String", {"Elements.CustomUILabel", "System.String"});
+        if (void* addr = api::GetMethodPointer(m); addr && platform::FunctionSpan(addr) >= 16) {
+            hook::Install(addr, reinterpret_cast<void*>(&Hook_TextUtil_CorrectIllegalCharacters),
+                          reinterpret_cast<void**>(&o_TextUtil_CorrectIllegalCharacters),
+                          "TextUtil.CorrectIllegalCharactersForUILabel");
+        }
+    }
+
+    // Rule 3.1: Universal PartsHeaderBackButton.SetTitleText(string) hook (fail-open).
+    if (Il2CppClass* hdrClass = api::GetClass("Assembly-CSharp.dll", "Elements", "PartsHeaderBackButton")) {
+        hdrTitleLabel = metadata::ResolveField(hdrClass, {"titleLabel"});
+        hdrTitleLabel2nd = metadata::ResolveField(hdrClass, {"titleLabel2nd"});
+        hdrUnderLine = metadata::ResolveField(hdrClass, {"underLine"});
+        hdrLeftOffset = metadata::TypedField(hdrClass, "leftOffset", "System.Int32");
+        hdrRightOffset = metadata::TypedField(hdrClass, "rightOffset", "System.Int32");
+        const MethodInfo* setTitle = api::Resolve(hdrClass, "SetTitleText", false, "System.Void", {"System.String"});
+        if (void* addr = api::GetMethodPointer(setTitle);
+            addr && hdrTitleLabel && hdrTitleLabel2nd && hdrUnderLine && platform::FunctionSpan(addr) >= 16) {
+            hook::Install(addr, reinterpret_cast<void*>(&Hook_PartsHeader_SetTitleText),
+                          reinterpret_cast<void**>(&o_PartsHeader_SetTitleText),
+                          "PartsHeaderBackButton.SetTitleText(string)");
+        }
     }
 
     // Optional PartsEquipmentDetail anti-flicker hooks (only when metadata resolved alertTable).

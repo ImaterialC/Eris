@@ -83,6 +83,8 @@ extern int (*il2cpp_field_get_flags)(FieldInfo*);
 extern void (*il2cpp_field_static_get_value)(FieldInfo*, void*);
 extern const void* (*il2cpp_field_get_type)(FieldInfo*);
 extern Il2CppClass* (*il2cpp_class_from_type)(const void*);
+extern const void* (*il2cpp_class_get_type)(Il2CppClass*);
+extern Il2CppObject* (*il2cpp_type_get_object)(const void*);
 extern void (*il2cpp_gc_wbarrier_set_field)(Il2CppObject*, void**, void*);
 extern Il2CppObject* (*il2cpp_gchandle_get_target)(uintptr_t);
 extern uintptr_t (*il2cpp_gchandle_new_weakref)(Il2CppObject*, bool);

@@ -261,7 +261,11 @@ struct Plan {
         const int origSize = Read<int>(label, l.uiLabel_fontSize);
         const bool hasExplicitSize = rule.hasFontSize || rule.hasFontSizeDelta ||
                                      (rule.hasFontSizeScale && rule.fontSizeScale != 1.0f);
-        const int size = hasExplicitSize ? rule.EffectiveSize(origSize) : policy::kDefaultFontSize;
+        const int nativeDefault = (origSize >= 8 && origSize <= 48) ? origSize : policy::kDefaultFontSize;
+        int size = hasExplicitSize ? rule.EffectiveSize(nativeDefault) : nativeDefault;
+        if (rule.hasFontSize && rule.fontSize < 16 && nativeDefault >= 16) {
+            size = nativeDefault;
+        }
         const bool fractional = Read<bool>(label, useFloat);
         spacing = rule.hasSpacingX ? rule.spacingX :
             fractional ? Read<float>(label, floatX) : Read<int>(label, l.uiLabel_spacingX);
