@@ -2,7 +2,7 @@
 
 This directory is the canonical, permanent home for **Project Eris** research, architecture decision records (ADRs), specifications, and technical references.
 
-> **Governance:** Transient inter-AI coordination messages (e.g., via `ImaterialC/A`) are strictly temporary couriers and are **not** part of Eris. Every verified research finding, architectural decision, and active plan lives permanently in `ImaterialC/Eris/docs/`. All repository files, documentation, code, and comments use **English**.
+> **Governance:** Transient inter-AI coordination, plans, reports, handovers, and temporary documents go in `https://github.com/ImaterialC/A` (`D:\A\Eris\`). **`A` is a communication hub only:** ALWAYS commit and push directly to `main`; **NEVER create branches, PRs, extra clones, or `git worktree`s for `A`**, and clean up any temporary files before finishing. Every verified research finding, architectural decision, and active specification lives permanently in `ImaterialC/Eris/docs/`. All repository files, documentation, code, and comments use **English**.
 
 ## Index
 
