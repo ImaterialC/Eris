@@ -40,7 +40,8 @@ std::unordered_set<void*> g_guardedFaces;
 std::unordered_map<void*, std::shared_ptr<const CoverageTable>> g_compositeCoverage;
 void* g_defaultFont = nullptr;
 std::string g_defaultFontName;
-std::atomic<bool> g_loaded{false};
+std::atomic<bool> g_loaded{false}, g_enabled{false}, g_settings{false};
+std::unordered_map<void*, uintptr_t> knownFaces; // weak across generations
 
 void ResolveMethods() {
     const auto& layout = metadata::Layout();
@@ -77,14 +78,44 @@ bool IsFontClassOrSubclass(Il2CppClass* klass, Il2CppClass* fontClass) {
 
 }  // namespace
 
+bool Loading() { return loading; }
+
+unsigned Generation() {
+    return !loading && g_loaded.load() ? g_generation.load() : 0;
+}
+
 void EnsureLoaded() {
-    if (!metadata::VersionReady()) return;
-    bool expected = false;
-    if (g_loaded.compare_exchange_strong(expected, true)) {
-        if (config::Snapshot().enable_custom_font) {
-            Reload();
-        }
-    }
+    if (loading || !metadata::VersionReady()) return;
+    const auto cfg = config::Snapshot();
+    if (!g_loaded.load() || g_enabled.load() != cfg.enable_custom_font) Reload();
+    if (g_settings.exchange(cfg.enable_text_settings) != cfg.enable_text_settings) ++g_generation;
+}
+
+bool IsCustom(void* face) {
+    if (!face || loading) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = knownFaces.find(face);
+    return it != knownFaces.end() && api::il2cpp_gchandle_get_target(it->second) == face;
+}
+
+bool IsComposite(void* face) {
+    if (!face || !Generation()) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_compositeCoverage.count(face) != 0;
+}
+
+Candidates Select(const std::string& name, bool translated) {
+    Candidates result;
+    result.generation = Generation();
+    if (!result.generation || !config::Snapshot().enable_custom_font) return result;
+    auto base = GetDefaultFont();
+    const bool composite = IsComposite(base);
+    if (!composite && !translated) return result;
+    auto named = name.empty() ? nullptr : GetFont(name);
+    if (composite && !IsComposite(named)) named = nullptr;
+    result.base = base;
+    result.named = named != base ? named : nullptr;
+    return result;
 }
 
 void Init() {
@@ -142,30 +173,23 @@ bool ParseCoverageJson(std::string_view jsonText,
     return !out.empty();
 }
 
-void Reload() {
-    if (loading || !metadata::VersionReady()) return;
-    loading = true;
-    struct LoadingScope { ~LoadingScope() { loading = false; } } scope;
-    ++g_generation;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    for (auto handle : g_fontHandles) api::il2cpp_gchandle_free(handle);
-    g_fontHandles.clear();
-    g_loadedFonts.clear();
-    g_availableNames.clear();
-    g_guardedFaces.clear();
-    g_compositeCoverage.clear();
-    g_defaultFont = nullptr;
+namespace {
+struct FontLoad {
+    decltype(g_fontHandles) handles;
+    decltype(g_loadedFonts) fonts;
+    decltype(g_availableNames) names;
+    decltype(g_guardedFaces) guarded;
+    decltype(g_compositeCoverage) coverage;
+};
 
+void Load(FontLoad& next) {
     const auto cfg = config::Snapshot();
-    if (!cfg.enable_custom_font) {
-        return;
-    }
-
     ResolveMethods();
     const auto& layout = metadata::Layout();
-    if (!loadMethod || !loadAssets || !unload || !getMaterial || !layout.fontClass ||
+    if (!loadMethod || !loadAssets || !unload || !layout.fontClass ||
         !api::il2cpp_runtime_invoke || !api::il2cpp_object_unbox ||
-        !api::il2cpp_gchandle_new || !api::il2cpp_gchandle_free) {
+        !api::il2cpp_gchandle_new || !api::il2cpp_gchandle_free ||
+        !api::il2cpp_gchandle_new_weakref || !api::il2cpp_gchandle_get_target) {
         log::Warn("[Font] AssetBundle or Font APIs unresolved; custom font loading disabled.");
         return;
     }
@@ -302,29 +326,23 @@ void Reload() {
 
                 auto handle = api::il2cpp_gchandle_new(asset, false);
                 if (!handle) continue;
-                g_fontHandles.push_back(handle);
+                next.handles.push_back(handle);
                 if (setFlags) {
                     int32_t flags = 61; // HideAndDontSave
                     void* flagArgs[] = {&flags};
                     Invoke(setFlags, asset, flagArgs);
                 }
 
-                g_loadedFonts[text::ToLowerAscii(fontName)] = asset;
-                g_loadedFonts[lowerBase] = asset;
-                g_loadedFonts[lowerStem] = asset;
+                next.fonts[text::ToLowerAscii(fontName)] = asset;
+                next.fonts[lowerBase] = asset;
+                next.fonts[lowerStem] = asset;
                 if (covTable) {
-                    g_compositeCoverage[asset] = covTable;
+                    next.coverage[asset] = covTable;
                 } else if (path.parent_path() == glyphDir) {
-                    g_guardedFaces.insert(asset);
+                    next.guarded.insert(asset);
                 }
-                g_availableNames.push_back(fontName);
+                next.names.push_back(fontName);
                 loadedAny = true;
-                if (!g_defaultFont) {
-                    g_defaultFont = asset;
-                    if (g_defaultFontName.empty()) {
-                        g_defaultFontName = fontName;
-                    }
-                }
                 log::Info("[Font] Loaded Unity Font '%s' from '%s' (Unity %s).",
                           fontName.c_str(), baseName.c_str(), hdr.unity_version.c_str());
             }
@@ -336,19 +354,53 @@ void Reload() {
         Invoke(unload, bundle, unloadArgs);
     }
 
-    if (!g_defaultFontName.empty()) {
-        auto it = g_loadedFonts.find(text::ToLowerAscii(g_defaultFontName));
-        if (it != g_loadedFonts.end() && metadata::IsUnityObjectAlive(it->second)) {
-            g_defaultFont = it->second;
-        } else g_defaultFont = nullptr;
-    }
+}
+} // namespace
 
-    if (g_defaultFont) {
-        log::Info("[Font] Default replacement font active: '%s' (%zu available).",
-                  g_defaultFontName.c_str(), g_availableNames.size());
-    } else {
-        log::Info("[Font] No compatible custom font AssetBundles loaded.");
+void Reload() {
+    if (loading || !metadata::VersionReady()) return;
+    loading = true;
+    struct LoadingScope { ~LoadingScope() { loading = false; } } scope;
+    g_loaded.store(false);
+    const bool enabled = config::Snapshot().enable_custom_font;
+    FontLoad next;
+    if (enabled) Load(next);
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (auto it = knownFaces.begin(); it != knownFaces.end();) {
+            if (api::il2cpp_gchandle_get_target(it->second) == it->first) { ++it; continue; }
+            api::il2cpp_gchandle_free(it->second);
+            it = knownFaces.erase(it);
+        }
+        bool valid = true;
+        for (auto handle : next.handles) {
+            auto face = api::il2cpp_gchandle_get_target(handle);
+            if (!face) { valid = false; break; }
+            if (knownFaces.count(face)) continue;
+            auto weak = api::il2cpp_gchandle_new_weakref(face, false);
+            if (!weak) { valid = false; break; }
+            knownFaces.emplace(face, weak);
+        }
+        if (!valid) {
+            for (auto handle : next.handles) api::il2cpp_gchandle_free(handle);
+            next = {};
+        }
+        g_fontHandles.swap(next.handles);
+        g_loadedFonts.swap(next.fonts);
+        g_availableNames.swap(next.names);
+        g_guardedFaces.swap(next.guarded);
+        g_compositeCoverage.swap(next.coverage);
+        if (g_defaultFontName.empty() && !g_availableNames.empty()) g_defaultFontName = g_availableNames.front();
+        auto it = g_loadedFonts.find(text::ToLowerAscii(g_defaultFontName));
+        g_defaultFont = it != g_loadedFonts.end() ? it->second : nullptr;
+        g_enabled.store(enabled);
+        ++g_generation;
+        g_loaded.store(true);
+        log::Info("[Font] generation=%u default=%s available=%zu composite=%zu", g_generation.load(),
+                  g_defaultFont ? g_defaultFontName.c_str() : "-", g_availableNames.size(), g_compositeCoverage.size());
     }
+    // Active labels root their own face until they restore or rebind.
+    for (auto handle : next.handles) api::il2cpp_gchandle_free(handle);
 }
 
 bool HasCustomFont() {
@@ -400,6 +452,7 @@ void SetDefaultFontName(const std::string& name) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_defaultFontName == name) return;
     g_defaultFontName = name;
+    ++g_generation;
     auto it = g_loadedFonts.find(text::ToLowerAscii(g_defaultFontName));
     g_defaultFont = (it != g_loadedFonts.end() && metadata::IsUnityObjectAlive(it->second)) ? it->second : nullptr;
     log::Info("[Font] Default font set to '%s'.", name.c_str());
@@ -432,6 +485,7 @@ int Glyph(void* font, char16_t code) {
 
 
 bool CoversLabel(void* font, std::string_view value) {
+    if (loading) return false;
     if (!metadata::IsUnityObjectAlive(font)) return false;
     // Cache successful BMP probes for the currently selected, rooted face.
     // Missing or failed probes are retried when the label is recycled.

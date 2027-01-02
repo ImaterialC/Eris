@@ -166,9 +166,11 @@ struct Handle {
     ~Handle() { Reset(); }
     Object* Get() const { return id ? api::il2cpp_gchandle_get_target(id) : nullptr; }
     bool Reset(void* value = nullptr, bool strong = false) {
-        if (id) api::il2cpp_gchandle_free(id);
-        id = value ? (strong ? api::il2cpp_gchandle_new : api::il2cpp_gchandle_new_weakref)(
+        auto next = value ? (strong ? api::il2cpp_gchandle_new : api::il2cpp_gchandle_new_weakref)(
             static_cast<Object*>(value), false) : 0;
+        if (value && !next) return false;
+        if (id) api::il2cpp_gchandle_free(id);
+        id = next;
         return id != 0;
     }
 };
@@ -198,6 +200,19 @@ bool ReadRows(Object* list, Rows& rows) {
     return true;
 }
 
+bool MatchesItem(Object* list, size_t index, int kind, String* text) {
+    void* array = nullptr;
+    int32_t count = 0;
+    if (!list || list->klass != schema.list || !metadata::ReadListHeader(list, schema.tuple, &array, &count) ||
+        count <= 0 || count > 512 || index >= static_cast<size_t>(count) ||
+        api::il2cpp_array_element_size(static_cast<Il2CppArray*>(array)->klass) != schema.stride) return false;
+    auto data = static_cast<const unsigned char*>(metadata::ArrayData(array)) + index * schema.stride;
+    Item actual;
+    std::memcpy(&actual.kind, data + schema.kind.offset, sizeof(actual.kind));
+    std::memcpy(&actual.text, data + schema.text.offset, sizeof(actual.text));
+    return actual.kind == kind && actual.text == text;
+}
+
 bool NativeLayout(Object* controller, Object* list, Rows& rows) {
     if (!metadata::IsUnityObjectAlive(controller) || Read<Object*>(controller, schema.rows) != list ||
         !ReadRows(list, rows)) return false;
@@ -215,7 +230,7 @@ bool NativeLayout(Object* controller, Object* list, Rows& rows) {
 struct Plan {
     modules::monster::Layout layout{};
     ui::DetailRow base;
-    Object *custom{}, *stock{};
+    Object *named{}, *fallback{}, *stock{};
     int viewportHeight{};
     int wrapBudget{};
     float spacing{};
@@ -230,15 +245,17 @@ struct Plan {
         if (!std::isfinite(width) || width < 100 || width > 4096 || !std::isfinite(height) ||
             height < 24 || height > 4096) return "rejected-viewport";
         viewportHeight = static_cast<int>(height);
-        stock = StockFont(label);
+        stock = static_cast<Object*>(ui::OriginalFace(label));
         if (stock && unity::fonts::Glyph(stock, u'A') != 1) stock = nullptr;
         auto cfg = config::Snapshot();
         data::TextSetting rule;
         if (cfg.enable_text_settings) data::TranslationStore::Instance().GetTextSetting(path, rule);
-        if (cfg.enable_custom_font && api::il2cpp_gc_wbarrier_set_field)
-            custom = static_cast<Object*>(unity::fonts::GetFont(rule.font));
-        if (!metadata::IsUnityObjectAlive(custom) || custom->klass != l.fontClass) custom = nullptr;
-        if (!custom && !stock) return "rejected-font";
+        if (!stock || !unity::fonts::Generation()) return "rejected-font";
+        auto candidates = unity::fonts::Select(rule.font, true);
+        named = static_cast<Object*>(candidates.named);
+        fallback = static_cast<Object*>(candidates.base);
+        base.stock = stock;
+        base.generation = candidates.generation;
         if (!metadata::IsUnityObjectAlive(label)) return "label-lost";
         const int origSize = Read<int>(label, l.uiLabel_fontSize);
         const bool hasExplicitSize = rule.hasFontSize || rule.hasFontSizeDelta ||
@@ -267,6 +284,10 @@ struct Plan {
                                     : 1.0f;
         wrapBudget = std::max(120, static_cast<int>(std::floor((layout.width - 8) / safeDrift)));
         base.skill = true;
+        base.nativeSize = origSize;
+        base.nativeX = spacing;
+        base.nativeY = spacingY;
+        base.fontStyle = style;
         auto& s = base.setting;
         s.font = rule.font;
         s.hasFontSize = s.hasWidth = s.hasHeight = s.hasOverflow = s.hasMaxLines = true;
@@ -285,18 +306,24 @@ struct Plan {
     }
 
     std::vector<policy::Row> Wrap(const std::string& text) const {
-        Metrics faces[] = {{custom, base.setting.fontSize, style, spacing, {}},
+        Metrics faces[] = {{named, base.setting.fontSize, style, spacing, {}},
+                           {fallback, base.setting.fontSize, style, spacing, {}},
                            {stock, base.setting.fontSize, style, spacing, {}}};
         Metrics* metrics = nullptr;
+        auto prepare = [&](int index, std::u16string_view line) {
+            metrics = &faces[index];
+            auto source = std::u16string(line) + u" ";
+            if (!metrics->font || base.generation != unity::fonts::Generation() ||
+                !unity::fonts::CoversLabel(metrics->font, utf::Utf16ToUtf8(source)) ||
+                !metrics->Prepare(source)) return false;
+            for (auto ch : source)
+                if (metrics->Measure(ch) <= 0) return false;
+            return true;
+        };
         return policy::Wrap(utf::Utf8ToUtf16(text), wrapBudget,
-            [&](bool useStock, std::u16string_view line) {
-                metrics = &faces[useStock ? 1 : 0];
-                auto font = metrics->font;
-                if (!font || (line.find(u'►') != line.npos && unity::fonts::Glyph(font, u'►') != 1))
-                    return false;
-                auto source = std::u16string(line) + u" ";
-                return unity::fonts::CoversLabel(font, utf::Utf16ToUtf8(source)) && metrics->Prepare(source);
-            }, [&](char16_t c) { return metrics->Measure(c); });
+            [&](bool original, std::u16string_view line) { return prepare(original ? 2 : 0, line); },
+            [&](char16_t c) { return metrics->Measure(c); },
+            [&](bool, std::u16string_view line) { return prepare(1, line); });
     }
 };
 
@@ -315,7 +342,10 @@ struct Sample {
 };
 
 struct Popup {
-    Handle controller, original, replacement, firstSplit;
+    Handle controller, original, replacement, firstSplit, stockRoot;
+    Plan firstPlan;
+    unsigned epoch = 0;
+    bool failed = false, warned = false;
     std::unordered_map<Object*, Sample> samples;
     Styles styles;
     std::string description;
@@ -341,7 +371,8 @@ struct Popup {
         }
         auto item = std::find_if(rows.begin(), rows.end(),
             [text](Item row) { return row.kind == 1 && row.text == text; });
-        if (item == rows.end()) {
+        if (item == rows.end() || std::find_if(item + 1, rows.end(),
+                [text](Item row) { return row.kind == 1 && row.text == text; }) != rows.end()) {
             missing = "tuple-mismatch";
             return nullptr;
         }
@@ -354,10 +385,16 @@ struct Popup {
         return &sample;
     }
 
+    void Retire() {
+        auto previous = std::exchange(samples, {});
+        auto revision = ++epoch;
+        probeCount = 0;
+        failed = false;
+        for (auto& [label, sample] : previous)
+            if (revision == epoch && !samples.count(label) && sample.Owns(label)) ui::ReleaseDetailRow(label);
+    }
+
     void Clear() {
-        for (auto& [label, sample] : samples)
-            if (sample.Owns(label)) ui::FinishDetailRow(label, false);
-        samples.clear();
         styles.clear();
         rows.clear();
         nativeRows.clear();
@@ -373,6 +410,10 @@ struct Popup {
         driftRetried = false;
         pendingDriftRebuild = false;
         driftScale = 1.0f;
+        firstPlan = {};
+        stockRoot.Reset();
+        warned = false;
+        Retire();
     }
 };
 thread_local Popup popup;
@@ -424,7 +465,8 @@ struct Replacement {
         for (auto& row : rows) {
             if (!pad(plan.layout.Slot(index))) return false;
             auto style = plan.base;
-            style.stockFont = row.stock;
+            style.face = row.stock ? plan.stock : row.face == policy::Face::Named ? plan.named : plan.fallback;
+            style.role = row.stock ? "stock" : row.face == policy::Face::Named ? "named" : "base";
             style.measuredWidth = row.measuredWidth;
             style.setting.offsetY = -plan.layout.Inset(index) - (plan.layout.pitch - 24) * 0.5f;
             if (!Append({1, api::Utf8ToString(utf::Utf16ToUtf8(row.text))}, &style)) return false;
@@ -440,8 +482,36 @@ bool Same(const Rows& a, const Rows& b) {
         [](Item x, Item y) { return x.kind == y.kind && x.text == y.text; });
 }
 
+void RestoreNative(Object* previous = nullptr) {
+    auto controller = popup.controller.Get();
+    auto original = popup.original.Get();
+    auto owns = [&] {
+        return controller && controller == popup.controller.Get() && metadata::IsUnityObjectAlive(controller) &&
+               (popup.OwnsList() || (previous && Read<Object*>(controller, schema.rows) == previous));
+    };
+    if (original && popup.replacement.id && owns()) {
+        popup.styles.clear();
+        popup.pendingDriftRebuild = false;
+        popup.rows = popup.nativeRows;
+        auto revision = popup.epoch + 1;
+        popup.Retire();
+        if (revision != popup.epoch) return;
+        Rows source;
+        if (owns() && ReadRows(original, source) && Same(source, popup.nativeRows)) {
+            popup.replacement.Reset();
+            void* args[] = {original};
+            Rows restored;
+            if (!InvokeVoid(schema.init, controller, args) || !NativeLayout(controller, original, restored) ||
+                !Same(restored, popup.nativeRows)) log::Warn("[Skill] Failed to restore native list");
+            if (revision != popup.epoch) return;
+        } else if (owns()) log::Warn("[Skill] Original rows changed, declining restore");
+    }
+    popup.Clear();
+}
+
 bool Rebuild(Object* controller, const Plan& plan) {
-    const auto& native = popup.nativeRows.empty() ? popup.rows : popup.nativeRows;
+    auto revision = popup.epoch;
+    const auto native = popup.nativeRows.empty() ? popup.rows : popup.nativeRows;
     Rows desc;
     if (native.empty() || native.front().kind != 0) return false;
     if (!popup.description.empty() && !policy::EffectTitle(api::StringToUtf8(native.front().text))) {
@@ -488,25 +558,25 @@ bool Rebuild(Object* controller, const Plan& plan) {
         && !out.Append({1, api::Utf8ToString(" ")})) return false;
     Rows staged, current;
     Object* expectedList = popup.replacement.id ? popup.replacement.Get() : popup.original.Get();
-    if (!ReadRows(out.list, staged) || !Same(staged, out.expected) ||
+    Rows original;
+    if (revision != popup.epoch || !ReadRows(out.list, staged) || !Same(staged, out.expected) ||
+        !ReadRows(popup.original.Get(), original) || !Same(original, popup.nativeRows) ||
         !NativeLayout(controller, expectedList, current) || !Same(current, popup.rows) || !Active() ||
-        !popup.replacement.Reset(out.list)) return false;
+        plan.base.generation != unity::fonts::Generation() || !popup.replacement.Reset(out.list, true)) return false;
     popup.styles.swap(out.styles);
     popup.rows.swap(out.expected);
-    // Native Initialize computes the size list and refreshes recycled plates.
+    popup.Retire();
+    if (++revision != popup.epoch) return false;
     void* args[] = {out.list};
     Rows actual;
-    if (!InvokeVoid(schema.init, controller, args) || !NativeLayout(controller, out.list, actual) ||
-        !Same(actual, popup.rows)) {
+    if (!metadata::IsUnityObjectAlive(controller) || Read<Object*>(controller, schema.rows) != expectedList ||
+        !InvokeVoid(schema.init, controller, args) || popup.failed || !Active() ||
+        !NativeLayout(controller, out.list, actual) || !Same(actual, popup.rows)) {
         Trace("rollback");
-        popup.replacement.Reset();
-        popup.rows.swap(out.expected);
-        popup.styles.clear();
-        args[0] = popup.original.Get();
-        if (metadata::IsUnityObjectAlive(controller) && !InvokeVoid(schema.init, controller, args))
-            log::Warn("[Skill] Failed to restore native list");
+        if (revision == popup.epoch) RestoreNative(expectedList);
         return false;
     }
+    if (revision != popup.epoch) return false;
     for (const auto& output : out.outputs) data::TranslationStore::Instance().RecordTranslatedOutput(output);
     Trace("applied", actual.size());
     return true;
@@ -516,6 +586,16 @@ void TryLayout() {
     if (!popup.ticks || busy || collecting) return;
     if (!Active() || !popup.OwnsList()) {
         popup.Clear();
+        return;
+    }
+    if (popup.driftRetried) {
+        busy = true;
+        popup.ticks = 0;
+        auto plan = popup.firstPlan;
+        plan.wrapBudget = std::max(120, static_cast<int>(std::floor((plan.layout.width - 8) / popup.driftScale)));
+        Trace("wrap-width", plan.wrapBudget);
+        if (!Rebuild(popup.controller.Get(), plan)) Trace("retry-failed");
+        busy = false;
         return;
     }
     // v330 passes Item2 directly to Initialize, but SetText formats it and
@@ -529,7 +609,7 @@ void TryLayout() {
         ++live;
         auto current = Read<String*>(candidate, metadata::Layout().uiLabel_text);
         auto input = popup.rows[sample.index].text;
-        if (!api::StringsEqual(input, current)) continue;
+        if (!api::StringsEqual(input, current) || !input->length) continue;
         ++equal;
         viewport = Read<Object*>(candidate, panel);
         if (!metadata::IsUnityObjectAlive(viewport)) continue;
@@ -544,6 +624,7 @@ void TryLayout() {
     if (!label) {
         Trace(!live ? popup.missing : !equal ? "text-mismatch" : "panel-null", live);
     } else {
+        ui::LabelScope guard(label);
         auto path = ui::HierarchyPath(label);
         if (events < 64) {
             ++events;
@@ -552,20 +633,17 @@ void TryLayout() {
         }
         Plan plan;
         if (auto reason = plan.Prepare(label, viewport, path, popup.driftScale)) Trace(reason);
-        else {
+        else if (guard.Current() && popup.stockRoot.Reset(plan.stock, true)) {
+            popup.firstPlan = plan;
             Trace("wrap-width", plan.wrapBudget);
             if (!Rebuild(popup.controller.Get(), plan)) Trace("native-rows");
         }
-    }
-    // Keep description/firstSplit intact until drift retry finishes or is skipped.
-    if (popup.driftRetried) {
-        popup.firstSplit.Reset();
-        popup.description.clear();
     }
     busy = false;
 }
 
 void Display(Object* self, Method method) {
+    if (uiThread && (busy || collecting) && popup.controller.id) popup.Clear();
     if (busy || collecting || !Active() || !self || self->klass != schema.dialog ||
         !metadata::IsUnityObjectAlive(self)) return display(self, method);
     auto controller = Read<Object*>(self, schema.owner);
@@ -619,40 +697,52 @@ void Initialize(Object* self, Object* list, Method method) {
 }
 
 void Plate(Object* self, int32_t kind, String* text, Method method) {
-    if (!uiThread || !popup.controller.id || !self || self->klass != schema.plate || !metadata::IsUnityObjectAlive(self))
+    if (!uiThread || !self || self->klass != schema.plate || !metadata::IsUnityObjectAlive(self))
         return plateInit(self, kind, text, method);
     auto label = Read<Object*>(self, schema.label);
     if (!metadata::IsUnityObjectAlive(label) || label->klass != metadata::Layout().customUILabelClass) {
         if (kind == 1) popup.missing = "label-missing";
         return plateInit(self, kind, text, method);
     }
-    // Publish detailText before SetText and its nested setters run, including
-    // on native misses, spacer rows and every subsequent pool rebind.
-    auto sample = kind == 1 && text && Active() ? popup.Capture(self, label, text) : nullptr;
+    const auto revision = popup.epoch;
+    auto identity = metadata::GetUnityCachedPtr(self);
+    auto sample = popup.controller.id && kind == 1 && text && Active() ? popup.Capture(self, label, text) : nullptr;
     if (!sample) popup.samples.erase(label);
-    auto style = sample ? popup.styles.find(sample->index) : popup.styles.end();
-    const bool styled = style != popup.styles.end();
-    if (styled) ui::BindDetailRow(label, api::StringToUtf8(text), &style->second);
-    else ui::FinishDetailRow(label, false);
+    const size_t index = sample ? sample->index : popup.rows.size();
+    const bool styled = popup.styles.count(index) != 0;
+    const auto style = styled ? popup.styles.at(index) : ui::DetailRow{};
+    auto expected = styled ? api::StringToUtf8(text) : std::string{};
+    ui::LabelScope guard(label, true);
     plateInit(self, kind, text, method);
-    if (styled && metadata::IsUnityObjectAlive(self) && Read<Object*>(self, schema.label) == label) {
-        ui::FinishDetailRow(label, Active());
-        if (popup.probeCount < 4) {
-            ++popup.probeCount;
-            EmitDetailProbe("Skill", label, style->second.setting.fontSize, style->second.measuredWidth);
+    if (!styled || revision != popup.epoch || !guard.Current()) return;
+    auto owns = [&] {
+        if (!Active() || revision != popup.epoch || !popup.OwnsList() ||
+            metadata::GetUnityCachedPtr(self) != identity || Read<Object*>(self, schema.label) != label ||
+            !popup.samples.count(label) || popup.samples.at(label).index != index ||
+            popup.samples.at(label).plate.Get() != self) return false;
+        return MatchesItem(popup.replacement.Get(), index, kind, text);
+    };
+    auto result = ui::CommitDetailRow(label, guard, expected, style, owns);
+    if (revision != popup.epoch || result.superseded) return;
+    if (!result.finalSize) {
+        popup.failed = true;
+        return;
+    }
+    const int written = style.setting.fontSize;
+    if (written > 0 && result.finalSize > written) {
+        float ratio = static_cast<float>(result.finalSize) / written;
+        if (!popup.driftRetried && std::isfinite(ratio) && ratio <= 2.5f) {
+            popup.driftRetried = popup.pendingDriftRebuild = true;
+            popup.driftScale = ratio;
+            log::Warn("[Skill] size-drift written=%d final=%d scale=%.3f", written, result.finalSize, ratio);
+        } else if (!popup.pendingDriftRebuild && !popup.warned) {
+            popup.warned = true;
+            log::Warn("[Skill] persistent or unsupported drift written=%d final=%d", written, result.finalSize);
         }
-        if (!popup.driftRetried && !popup.pendingDriftRebuild && finalFontSize &&
-            style->second.setting.fontSize > 0) {
-            const int actualFinal = Read<int>(label, finalFontSize, 0);
-            const int written = style->second.setting.fontSize;
-            if (actualFinal > written) {
-                popup.driftRetried = true;
-                popup.pendingDriftRebuild = true;
-                popup.driftScale = static_cast<float>(actualFinal) / static_cast<float>(written);
-                log::Warn("[Skill] size-drift written=%d final=%d scale=%.3f, scheduling rescaled rebuild",
-                          written, actualFinal, popup.driftScale);
-            }
-        }
+    }
+    if (popup.probeCount < 4) {
+        ++popup.probeCount;
+        EmitDetailProbe("Skill", label, style, result, index, popup.driftRetried && !popup.pendingDriftRebuild ? 2 : 1);
     }
 }
 }  // namespace
@@ -669,22 +759,19 @@ void PanelTick() {
     if (!Installed()) return;
     uiThread = true;
     if (busy || collecting || !popup.controller.id) return;
+    if (!popup.OwnsList() || !Active() || popup.failed ||
+        (popup.replacement.id && popup.firstPlan.base.generation != unity::fonts::Generation())) {
+        busy = true;
+        RestoreNative();
+        busy = false;
+        return;
+    }
     if (popup.pendingDriftRebuild) {
         popup.pendingDriftRebuild = false;
         popup.ticks = 1;
         return TryLayout();
     }
-    if (popup.ticks) return TryLayout();
-    auto controller = popup.controller.Get();
-    bool live = popup.OwnsList();
-    if (live && Active()) return;
-    busy = true;
-    if (live && popup.replacement.id && popup.original.Get()) {
-        void* args[] = {popup.original.Get()};
-        if (!InvokeVoid(schema.init, controller, args)) log::Warn("[Skill] Failed to restore native list");
-    }
-    popup.Clear();
-    busy = false;
+    if (popup.ticks) TryLayout();
 }
 
 void Install() {

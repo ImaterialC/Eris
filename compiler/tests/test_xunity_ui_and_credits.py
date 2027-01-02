@@ -179,12 +179,20 @@ def test_detail_resize_survives_skipped_font_and_later_scale(tmp_path: Path) -> 
 
 def test_static_skill_regex_excluded_from_const_and_relative_resizers(tmp_path: Path) -> None:
     from eris_compiler.builders.dynamic import build_dynamic
+    from eris_compiler.builders.master import build_master
     from eris_compiler.builders.ui_and_const import build_ui_and_const
 
     text = tmp_path / "Text"
     (text / "Character").mkdir(parents=True)
     (text / "Character/Miyako.txt").write_text(
         'r:"^一定時間無敵状態になる$"=Cast time: 0.00s.\\n►Becomes immune to all damage for 6s.\n',
+        encoding="utf-8",
+    )
+    (text / "0_MasterDB").mkdir(parents=True)
+    (text / "0_MasterDB/action_test.txt").write_text(
+        "アクション説明文=Action description\n"
+        "拘束成功=Bind Success\n"
+        "►ボス説明=►Boss comment\n",
         encoding="utf-8",
     )
     (text / "ui.txt").write_text('r:"^第(\\d+)話$"=Episode $1\n', encoding="utf-8")
@@ -202,9 +210,33 @@ def test_static_skill_regex_excluded_from_const_and_relative_resizers(tmp_path: 
         encoding="utf-8",
     )
     corpus = parse_translation_corpus(tmp_path)
+    matcher = corpus.build_regex_matcher()
     out = tmp_path / "out"
-    build_ui_and_const(dumps, corpus, corpus.build_regex_matcher(), FontRegistry(), "", out)
+    build_ui_and_const(dumps, corpus, matcher, FontRegistry(), "", out)
     build_dynamic(tmp_path, out, corpus)
+
+    master_rows = {
+        "skill_action": {
+            "123300102": {"19": "一定時間無敵状態になる"},
+            "123300103": {"019": "アクション説明文"},
+            "131100307": {"20": "拘束成功"},
+        },
+        "labyrinth_skill_action_replace": {
+            "9001": {"19": "一定時間無敵状態になる"},
+            "9002": {"019": "アクション説明文"},
+        },
+        "unit_enemy_data": {
+            "1001": {"12": "►ボス説明"},
+        },
+    }
+    build_master(master_rows, {}, set(), corpus, matcher, out)
+    master_json = json.loads((out / "master.json").read_text(encoding="utf-8"))
+    assert "skill_action" in master_json
+    assert "123300102" not in master_json["skill_action"]
+    assert "123300103" not in master_json["skill_action"]
+    assert master_json["skill_action"]["131100307"] == {"20": "Bind Success"}
+    assert "labyrinth_skill_action_replace" not in master_json
+    assert master_json["unit_enemy_data"]["1001"] == {"12": "►Boss comment"}
 
     const_json = json.loads((out / "const_text.json").read_text(encoding="utf-8"))
     ui_json = json.loads((out / "ui_paths.json").read_text(encoding="utf-8"))

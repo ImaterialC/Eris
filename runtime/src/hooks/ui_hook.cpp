@@ -1,4 +1,7 @@
 #include "hooks/ui_hook.h"
+#include "hooks/detail_metrics.h"
+
+#include <list>
 #include "hooks/texture_hook.h"
 #include "modules/registry.h"
 #include "hooks/monster_probe.h"
@@ -98,32 +101,14 @@ struct SavedRef {
     SavedRef() = default;
     SavedRef(const SavedRef&) = delete;
     ~SavedRef() { if (handle) api::il2cpp_gchandle_free(handle); }
-    bool capture(Il2CppObject* lbl, FieldOffset field) {
-        auto obj = field ? *field.Ptr<Il2CppObject*>(lbl) : nullptr;
-        if (!obj) return true;
-        handle = api::il2cpp_gchandle_new(obj, false);
-        return handle != 0;
+    bool reset(Il2CppObject* obj = nullptr, bool weak = false) {
+        auto next = obj ? (weak ? api::il2cpp_gchandle_new_weakref : api::il2cpp_gchandle_new)(obj, false) : 0;
+        if (obj && !next) return false;
+        if (handle) api::il2cpp_gchandle_free(handle);
+        handle = next;
+        return true;
     }
-    void restore(Il2CppObject* lbl, FieldOffset field) const {
-        if (!field) return;
-        auto obj = handle ? api::il2cpp_gchandle_get_target(handle) : nullptr;
-        if (!metadata::IsUnityObjectAlive(obj)) obj = nullptr;
-        api::il2cpp_gc_wbarrier_set_field(lbl, field.Ptr<void*>(lbl), obj);
-    }
-};
-struct FontRefs {
-    SavedRef bitmap, direct, material, custom, dynamic;
-    void restore(Il2CppObject* lbl) const {
-        if (!metadata::IsUnityObjectAlive(lbl)) return;
-        const auto& l = metadata::Layout();
-        bitmap.restore(lbl, l.uiLabel_bitmapFont);
-        direct.restore(lbl, l.uiLabel_trueTypeFont);
-        material.restore(lbl, l.uiLabel_material);
-        if (lbl->klass == l.customUILabelClass) {
-            custom.restore(lbl, l.customLabel_trueTypeFont);
-            dynamic.restore(lbl, l.customLabel_dynamicFont);
-        }
-    }
+    Il2CppObject* get() const { return handle ? api::il2cpp_gchandle_get_target(handle) : nullptr; }
 };
 
 struct LabelLayoutSnapshot {
@@ -140,7 +125,6 @@ struct LabelLayoutSnapshot {
     bool useFloatSpacing = false;
     float fractionalX = 0, fractionalY = 0;
     int32_t rawSize = 0;
-    std::unique_ptr<FontRefs> fonts;
 };
 
 struct TrackedLabelInfo {
@@ -158,6 +142,8 @@ struct TrackedLabelInfo {
     bool hasAppliedOffset = false;
     bool hasOrigLocalPos = false;
     Vector3 origLocalPos{};
+    void *child = nullptr, *parent = nullptr;
+    float ownedY = 0;
     LabelLayoutSnapshot origLayout;
     std::optional<DetailRow> detail;
 };
@@ -203,17 +189,15 @@ thread_local Il2CppObject* t_currentPartsEquip = nullptr;
 
 // Nested setters and ProcessText may run synchronously for the same label.
 // Flush once at the outer hook boundary, after all tracking locks are released.
-void MarkChanged(Il2CppObject* label) {
-    static thread_local bool invoking = false;
-    if (invoking || !labelMarkChanged || !api::il2cpp_runtime_invoke || !metadata::IsUnityObjectAlive(label)) return;
-    invoking = true;
+bool MarkChanged(Il2CppObject* label) {
+    if (!labelMarkChanged || !api::il2cpp_runtime_invoke || !metadata::IsUnityObjectAlive(label)) return false;
     Il2CppObject* error = nullptr;
     api::il2cpp_runtime_invoke(labelMarkChanged, label, nullptr, &error);
-    invoking = false;
     if (error) {
         static std::once_flag warned;
         std::call_once(warned, [] { log::Warn("[Layout] invoke_failed=UILabel.MarkAsChanged"); });
     }
+    return !error;
 }
 
 struct LayoutChange {
@@ -222,6 +206,19 @@ struct LayoutChange {
     Il2CppObject* label;
     void* identity;
     bool dirty = false;
+    std::vector<std::function<void()>> offsets;
+
+    // Only value captures escape the tracking locks. Reacquire by identity
+    // when saving the baseline, never keep a map reference across Unity calls.
+    static void Offset(Il2CppObject* obj, std::function<void()> work) {
+        for (auto p = active; p; p = p->prior) {
+            if (p->label == obj) {
+                p->offsets.push_back(std::move(work));
+                return;
+            }
+        }
+        work();
+    }
 
     explicit LayoutChange(Il2CppObject* obj) : label(obj), identity(metadata::GetUnityCachedPtr(obj)) {
         active = this;
@@ -236,6 +233,10 @@ struct LayoutChange {
     }
     ~LayoutChange() {
         active = prior;
+        for (auto& work : offsets) {
+            if (!identity || identity != metadata::GetUnityCachedPtr(label)) return;
+            work();
+        }
         if (!dirty || !identity || identity != metadata::GetUnityCachedPtr(label)) return;
         for (auto p = prior; p; p = p->prior) {
             if (p->label == label) {
@@ -243,6 +244,7 @@ struct LayoutChange {
                 return;
             }
         }
+        LabelScope guard(label);
         MarkChanged(label);
     }
 };
@@ -286,8 +288,8 @@ std::string ComputeHierarchyPath(Il2CppObject* component) {
 
 bool IsDetailRow(Il2CppObject* label, std::string_view path) {
     return skill::IsDetailLabel(label) ||
-           (path.size() >= 12 && path.substr(path.size() - 12) == "/DetailLabel" &&
-            path.find("PartsMonsterDetailTextPlate/") != path.npos);
+           path.find("PartsUnitSkillDetailTextPlate/") != path.npos ||
+           path.find("PartsMonsterDetailTextPlate/") != path.npos;
 }
 
 bool ReadCustomLabelTextId(Il2CppObject* obj, int32_t& outCurId) {
@@ -347,7 +349,8 @@ void SetLabelPosition(Il2CppObject* transform, Vector3 pos, bool monsterRow) {
         Il2CppObject* error = nullptr;
         api::il2cpp_runtime_invoke(rowSetPosition, transform, args, &error);
         if (!error) return;
-        log::Warn("[Monster] invoke_failed=Transform.set_localPosition");
+        log::Warn("[Detail] invoke_failed=Transform.set_localPosition");
+        return;
     }
     p_Transform_set_localPosition(transform, pos, nullptr);
 }
@@ -366,7 +369,8 @@ void RestoreLayout(Il2CppObject* lbl, TrackedLabelInfo& info) {
     }
     auto& o = info.origLayout;
 
-    if (L.uiLabel_fontSize)         *L.uiLabel_fontSize.Ptr<int32_t>(lbl) = o.rawSize;
+    if (L.uiLabel_fontSize && L.uiLabel_bitmapFont && !*L.uiLabel_bitmapFont.Ptr<void*>(lbl))
+        *L.uiLabel_fontSize.Ptr<int32_t>(lbl) = o.rawSize;
     if (L.uiLabel_alignment)        *L.uiLabel_alignment.Ptr<int32_t>(lbl) = o.alignment;
     if (L.uiLabel_maxLineCount)     *L.uiLabel_maxLineCount.Ptr<int32_t>(lbl) = o.maxLineCount;
     if (L.uiLabel_overflow)         *L.uiLabel_overflow.Ptr<int32_t>(lbl) = o.overflow;
@@ -378,15 +382,23 @@ void RestoreLayout(Il2CppObject* lbl, TrackedLabelInfo& info) {
     if (useFloat) *useFloat.Ptr<bool>(lbl) = o.useFloatSpacing;
     if (floatX) *floatX.Ptr<float>(lbl) = o.fractionalX;
     if (floatY) *floatY.Ptr<float>(lbl) = o.fractionalY;
-    unity::fonts::RestoreStockFont(lbl, o.fonts);
     if (L.uiLabel_shouldBeProcessed) *L.uiLabel_shouldBeProcessed.Ptr<bool>(lbl) = true;
 
     if (info.hasAppliedOffset && info.hasOrigLocalPos && p_Component_get_transform && p_Transform_set_localPosition) {
-        if (auto trans = p_Component_get_transform(lbl, nullptr); metadata::IsUnityObjectAlive(trans)) {
-            auto pos = info.origLocalPos;
-            if (info.detail && p_Transform_get_localPosition)
-                pos.x = p_Transform_get_localPosition(trans, nullptr).x;
-            SetLabelPosition(trans, pos, info.detail.has_value());
+        auto pos = info.origLocalPos;
+        if (!info.detail) {
+            LayoutChange::Offset(lbl, [lbl, pos] {
+                auto trans = p_Component_get_transform(lbl, nullptr);
+                if (metadata::IsUnityObjectAlive(trans)) SetLabelPosition(trans, pos, false);
+            });
+        } else if (auto trans = p_Component_get_transform(lbl, nullptr); metadata::IsUnityObjectAlive(trans)) {
+            auto current = p_Transform_get_localPosition(trans, nullptr);
+            if (metadata::GetUnityCachedPtr(trans) == info.child && info.parent &&
+                metadata::GetUnityCachedPtr(p_Transform_get_parent(trans, nullptr)) == info.parent &&
+                std::abs(current.y - info.ownedY) < 0.001f) {
+                current.y = pos.y;
+                SetLabelPosition(trans, current, true);
+            }
         }
         info.hasAppliedOffset = false;
     }
@@ -394,39 +406,6 @@ void RestoreLayout(Il2CppObject* lbl, TrackedLabelInfo& info) {
     info.hasOrigLocalPos = false;
     info.origLayout = {};
     if (!info.detail) LayoutChange::Request(lbl);
-}
-
-bool ApplyFontToLabel(Il2CppObject* lbl, void* customFont, bool& dirty, LabelLayoutSnapshot* snapshot = nullptr) {
-    const auto& L = metadata::Layout();
-    if (!metadata::IsUnityObjectAlive(lbl) || !metadata::IsUnityObjectAlive(customFont) ||
-        !api::il2cpp_gc_wbarrier_set_field || !L.uiLabel_trueTypeFont || !L.uiLabel_bitmapFont) return false;
-    auto material = unity::fonts::GetFontMaterial(customFont);
-    if (!metadata::IsUnityObjectAlive(material) || !metadata::IsUnityObjectAlive(lbl) ||
-        !metadata::IsUnityObjectAlive(customFont)) return false;
-    bool custom = lbl->klass == L.customUILabelClass;
-    if (snapshot && !snapshot->fonts) {
-        if (!api::il2cpp_gchandle_new || !api::il2cpp_gchandle_free || !api::il2cpp_gchandle_get_target) return false;
-        auto refs = std::make_unique<FontRefs>();
-        if (!refs->bitmap.capture(lbl, L.uiLabel_bitmapFont) ||
-            !refs->direct.capture(lbl, L.uiLabel_trueTypeFont) ||
-            !refs->material.capture(lbl, L.uiLabel_material) ||
-            (custom && (!refs->custom.capture(lbl, L.customLabel_trueTypeFont) ||
-                        !refs->dynamic.capture(lbl, L.customLabel_dynamicFont)))) return false;
-        snapshot->fonts = std::move(refs);
-    }
-    auto assign = [&](FieldOffset field, void* obj) {
-        if (!field || *field.Ptr<void*>(lbl) == obj) return;
-        api::il2cpp_gc_wbarrier_set_field(lbl, field.Ptr<void*>(lbl), obj);
-        dirty = true;
-    };
-    assign(L.uiLabel_trueTypeFont, customFont);
-    assign(L.uiLabel_bitmapFont, nullptr);
-    assign(L.uiLabel_material, material);
-    if (custom) {
-        assign(L.customLabel_trueTypeFont, customFont);
-        assign(L.customLabel_dynamicFont, customFont);
-    }
-    return true;
 }
 
 void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool isTranslated) {
@@ -456,16 +435,9 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
     }
 
     bool dirty = false;
-    void* font = nullptr;
-    if (cfg.enable_custom_font && (!info.detail || !info.detail->stockFont)) {
-        font = unity::fonts::GetFont(setting.font);
-    }
-    const bool bound = font && unity::fonts::CoversLabel(font, info.lastAppliedText) &&
-                       ApplyFontToLabel(lbl, font, dirty, &info.origLayout);
-    if (!bound && unity::fonts::RestoreStockFont(lbl, info.origLayout.fonts)) dirty = true;
-
     if (hasSetting) {
-        if (L.uiLabel_fontSize && (setting.hasFontSize || setting.hasFontSizeDelta ||
+        if (L.uiLabel_fontSize && L.uiLabel_bitmapFont && !*L.uiLabel_bitmapFont.Ptr<void*>(lbl) &&
+            (setting.hasFontSize || setting.hasFontSizeDelta ||
             (setting.hasFontSizeScale && setting.fontSizeScale != 1.0f))) {
             auto newSize = setting.EffectiveSize(info.origLayout.fontSize);
             if (*L.uiLabel_fontSize.Ptr<int32_t>(lbl) != newSize) {
@@ -534,21 +506,49 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
 
         if ((setting.hasOffsetX || setting.hasOffsetY) &&
             p_Component_get_transform && p_Transform_get_localPosition && p_Transform_set_localPosition) {
-            if (auto trans = p_Component_get_transform(lbl, nullptr); metadata::IsUnityObjectAlive(trans)) {
-                if (!info.hasOrigLocalPos) {
-                    info.origLocalPos = p_Transform_get_localPosition(trans, nullptr);
-                    info.hasOrigLocalPos = true;
-                }
-                Vector3 pos = info.origLocalPos;
-                if (setting.hasOffsetX) pos.x += setting.offsetX;
-                if (setting.hasOffsetY) pos.y += setting.offsetY;
-                auto current = p_Transform_get_localPosition(trans, nullptr);
-                if (info.detail) pos.x = current.x;
-                if (current.x != pos.x || current.y != pos.y) {
-                    SetLabelPosition(trans, pos, info.detail.has_value());
-                    if (info.detail) dirty = true;
-                }
+            if (!info.detail) {
+                const float dx = setting.hasOffsetX ? setting.offsetX : 0;
+                const float dy = setting.hasOffsetY ? setting.offsetY : 0;
+                LayoutChange::Offset(lbl, [lbl, identity = info.cachedPtr, path = info.hierarchyPath, dx, dy] {
+                    auto trans = p_Component_get_transform(lbl, nullptr);
+                    if (!metadata::IsUnityObjectAlive(trans)) return;
+                    auto current = p_Transform_get_localPosition(trans, nullptr);
+                    auto pos = current;
+                    auto capture = [&](TrackedLabelInfo& state) {
+                        if (state.cachedPtr != identity || state.hierarchyPath != path ||
+                            !state.origLayout.valid || !state.hasAppliedOffset) return false;
+                        if (!state.hasOrigLocalPos) state.origLocalPos = current;
+                        state.hasOrigLocalPos = true;
+                        pos = state.origLocalPos;
+                        return true;
+                    };
+                    if (path == "story_dialogue" || path == "story_name") {
+                        std::lock_guard<std::mutex> lock(g_storyLabelsMutex);
+                        auto it = g_storyLabelStates.find(lbl);
+                        if (it == g_storyLabelStates.end() || !capture(it->second.info)) return;
+                    } else {
+                        std::lock_guard<std::mutex> lock(g_trackedMutex);
+                        auto it = g_trackedLabels.find(lbl);
+                        if (it == g_trackedLabels.end() || !capture(it->second)) return;
+                    }
+                    pos.x += dx;
+                    pos.y += dy;
+                    if (current.x != pos.x || current.y != pos.y) SetLabelPosition(trans, pos, false);
+                });
                 info.hasAppliedOffset = true;
+            } else if (auto trans = p_Component_get_transform(lbl, nullptr); metadata::IsUnityObjectAlive(trans)) {
+                auto pos = p_Transform_get_localPosition(trans, nullptr);
+                if (metadata::GetUnityCachedPtr(trans) == info.child && info.parent &&
+                    metadata::GetUnityCachedPtr(p_Transform_get_parent(trans, nullptr)) == info.parent &&
+                    std::abs(pos.y - info.origLocalPos.y) < 0.001f) {
+                    info.ownedY = info.origLocalPos.y + setting.offsetY;
+                    info.hasAppliedOffset = true;
+                    if (pos.y != info.ownedY) {
+                        pos.y = info.ownedY;
+                        SetLabelPosition(trans, pos, true);
+                        dirty = true;
+                    }
+                }
             }
         }
     }
@@ -558,11 +558,10 @@ void ApplyTextSettingsToLabel(Il2CppObject* lbl, TrackedLabelInfo& info, bool is
     }
     if (dirty && !info.detail) LayoutChange::Request(lbl);
     info.hasAppliedSettings = info.hasAppliedSettings || dirty || info.hasAppliedOffset ||
-                              info.detail.has_value() || info.origLayout.fonts != nullptr;
+                              info.detail.has_value();
 }
 
 void ApplyStoryLabelSettings(Il2CppObject* lbl, const char* settingTag) {
-    if (config::Snapshot().enable_custom_font) unity::fonts::EnsureLoaded();
     const auto& l = metadata::Layout();
     auto value = l.uiLabel_text ? *l.uiLabel_text.Ptr<Il2CppString*>(lbl) : nullptr;
     auto ptr = metadata::GetUnityCachedPtr(lbl);
@@ -604,12 +603,9 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
     const auto cfg = config::Snapshot();
     const auto& L = metadata::Layout();
 
-    // AssetBundle loading can call Unity code. Keep it outside the label lock.
-    if (cfg.enable_custom_font) unity::fonts::EnsureLoaded();
-    if (metadata::GetUnityCachedPtr(self) != cachedPtr) return nullptr;
     // Parents can change above an otherwise unchanged label or transform.
     auto path = ComputeHierarchyPath(self);
-    const bool detailRow = IsDetailRow(self, path);
+    if (IsDetailRow(self, path)) return nullptr;
     const bool matchedLastConstText = (isFromSetText && inValue == t_lastConstText.returnedPtr);
     const bool provenByConstText = matchedLastConstText && t_lastConstText.wasTranslated;
     const bool provenBySetText =
@@ -660,17 +656,6 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
                 info.constTextId = t_lastConstText.textId;
             }
         }
-        if (info.detail) {
-            if (currentStr == info.lastAppliedText &&
-                (info.detail->skill ? modules::Builtins().SkillStatus() : modules::Builtins().MonsterStatus())
-                    == modules::Health::Ready) {
-                ApplyTextSettingsToLabel(self, info, true);
-                return nullptr;
-            }
-            RestoreLayout(self, info);
-            info.detail.reset();
-            info.lastAppliedText.clear();
-        }
         if (info.hierarchyPath != path) {
             bool keepLayout = false;
             if (!info.detail && info.hasAppliedSettings && info.origLayout.valid &&
@@ -694,14 +679,6 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
                 info.hasCustomTextId = false;
                 info.constTextId = 0;
             }
-        }
-
-        // Native rows (including the measurement pass and unmatched JP blocks)
-        // must not inherit a global font, resize or translation from another label.
-        if (detailRow) {
-            RestoreLayout(self, info);
-            info.lastAppliedText.clear();
-            return nullptr;
         }
 
         isKnownLabelOutput = (!info.lastAppliedText.empty() && currentStr == info.lastAppliedText);
@@ -790,7 +767,7 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
         store.QueueDumpUIPath(hierarchyPath, currentStr);
     }
 
-    // 4. Untranslated label: keep stock JP font and original layout untouched.
+    // 4. Translation misses undo layout only. Face selection is independent.
     {
         std::lock_guard<std::mutex> lock(g_trackedMutex);
         auto it = g_trackedLabels.find(self);
@@ -809,17 +786,315 @@ Il2CppString* EvaluateLabelText(Il2CppObject* self, Il2CppString* inValue, bool 
     return nullptr;
 }
 
+// These hooks run on the Unity thread. Keep weak identities in a round-robin
+// queue, independent of translated layout ownership and story membership.
+thread_local LabelScope* currentScope = nullptr;
+thread_local std::unordered_map<Il2CppObject*, TrackedLabelInfo> committedRows;
+const MethodInfo *setFace = nullptr, *frameCount = nullptr, *activeEnabled = nullptr;
+FieldOffset panelWidgets;
+Il2CppClass *widgetType = nullptr, *labelType = nullptr;
+
+struct Watch {
+    SavedRef owner, stock, applied;
+    void* identity = nullptr;
+    std::string path, text;
+    unsigned generation = 0;
+    bool ready = false, translated = false;
+    std::list<Il2CppObject*>::iterator position;
+};
+thread_local std::list<Il2CppObject*> rotation;
+thread_local std::unordered_map<Il2CppObject*, std::shared_ptr<Watch>> watches;
+
+bool SameWatch(Il2CppObject* label, const Watch& w) {
+    auto it = watches.find(label);
+    return it != watches.end() && it->second.get() == &w && w.owner.get() == label &&
+           w.identity && metadata::GetUnityCachedPtr(label) == w.identity;
+}
+
+void Forget(Il2CppObject* label) {
+    auto it = watches.find(label);
+    if (it == watches.end()) return;
+    rotation.erase(it->second->position);
+    watches.erase(it);
+}
+
+std::shared_ptr<Watch> Observe(Il2CppObject* label) {
+    if (!label || !setFace || !api::il2cpp_gchandle_new_weakref || !api::il2cpp_gchandle_new ||
+        !api::il2cpp_gchandle_get_target || !api::il2cpp_gchandle_free) return {};
+    auto identity = metadata::GetUnityCachedPtr(label);
+    if (!identity) return {};
+    if (auto it = watches.find(label); it != watches.end()) {
+        if (SameWatch(label, *it->second)) return it->second;
+        Forget(label);
+    }
+    if (watches.size() >= kMaxTrackedLabels) return {};
+    auto watch = std::make_shared<Watch>();
+    if (!watch->owner.reset(label, true)) return {};
+    watch->identity = identity;
+    watch->position = rotation.insert(rotation.end(), label);
+    watches.emplace(label, watch);
+    return watch;
+}
+
+bool ActiveLabel(Il2CppObject* label) {
+    if (!activeEnabled || !metadata::IsUnityObjectAlive(label)) return false;
+    Il2CppObject* error = nullptr;
+    auto box = api::il2cpp_runtime_invoke(activeEnabled, label, nullptr, &error);
+    auto result = !error && box ? static_cast<uint8_t*>(api::il2cpp_object_unbox(box)) : nullptr;
+    return result && *result == 1;
+}
+
+Il2CppObject* Direct(Il2CppObject* label) {
+    const auto& l = metadata::Layout();
+    if (!l.uiLabel_trueTypeFont || !l.uiLabel_bitmapFont || !metadata::IsUnityObjectAlive(label) ||
+        *l.uiLabel_bitmapFont.Ptr<void*>(label)) return nullptr;
+    auto face = *l.uiLabel_trueTypeFont.Ptr<Il2CppObject*>(label);
+    return metadata::IsUnityObjectAlive(face) && face->klass == l.fontClass ? face : nullptr;
+}
+
+bool Supported(Il2CppObject* label) {
+    const auto& l = metadata::Layout();
+    return Direct(label) && l.uiLabel_material && !*l.uiLabel_material.Ptr<void*>(label) &&
+           !(l.uiLabel_isRuby && *l.uiLabel_isRuby.Ptr<bool>(label)) &&
+           !(l.uiLabel_isDot && *l.uiLabel_isDot.Ptr<bool>(label));
+}
+
+Il2CppObject* Stock(Il2CppObject* label, Watch& w) {
+    auto face = Direct(label);
+    if (unity::fonts::Loading() && !w.applied.handle) return nullptr;
+    if (face && face == w.applied.get()) {
+        auto original = w.stock.get();
+        return metadata::IsUnityObjectAlive(original) ? original : nullptr;
+    }
+    if (w.applied.handle || face != w.stock.get()) {
+        w.applied.reset();
+        w.stock.reset();
+        w.generation = 0;
+        // A cloned Eris binding has no known native predecessor.
+        if (!face || unity::fonts::Loading() || unity::fonts::IsCustom(face) || !w.stock.reset(face)) return nullptr;
+    }
+    return face;
+}
+
+bool InvokeFace(Il2CppObject* label, Il2CppObject* face) {
+    if (!setFace || !Direct(label) || !metadata::IsUnityObjectAlive(face)) return false;
+    void* args[] = {face};
+    Il2CppObject* error = nullptr;
+    api::il2cpp_runtime_invoke(setFace, label, args, &error);
+    return !error && Direct(label) == face;
+}
+
+bool RestoreFace(Il2CppObject* label, Watch& w) {
+    if (!w.applied.handle || !SameWatch(label, w)) return true;
+    LabelScope guard(label);
+    auto original = Stock(label, w);
+    if (!w.applied.handle) return true;
+    w.generation = 0;
+    if (!original || !InvokeFace(label, original) || !guard.Current() || !SameWatch(label, w)) {
+        log::Warn("[Font] restore failed or superseded");
+        return false;
+    }
+    w.applied.reset();
+    return true;
+}
+
+bool BindFace(Il2CppObject* label, Watch& w, Il2CppObject* face, unsigned generation) {
+    if (!SameWatch(label, w) || generation != unity::fonts::Generation()) return false;
+    auto original = Stock(label, w);
+    if (!original || !face) return false;
+    if (face == original) return RestoreFace(label, w);
+    if (!Supported(label) || !unity::fonts::IsCustom(face)) return false;
+    if (Direct(label) == face) return true;
+    LabelScope guard(label);
+    SavedRef previous;
+    if (!previous.reset(w.applied.get()) || !w.applied.reset(face)) return false;
+    bool ok = InvokeFace(label, face);
+    if (!guard.Current() || !SameWatch(label, w)) return false;
+    if (ok && generation == unity::fonts::Generation()) return true;
+    if (previous.handle && Direct(label) == previous.get()) std::swap(previous.handle, w.applied.handle);
+    RestoreFace(label, w);
+    log::Warn("[Font] setter exception, changed generation or unexpected binding");
+    return false;
+}
+
+std::string LabelText(Il2CppObject* label) {
+    auto field = metadata::Layout().uiLabel_text;
+    auto text = field ? *field.Ptr<Il2CppString*>(label) : nullptr;
+    return text ? api::StringToUtf8(text) : std::string{};
+}
+
+void Reconcile(Il2CppObject* label, const std::shared_ptr<Watch>& w) {
+    if (!w || !w->ready || !unity::fonts::Generation() || LabelScope::Guarded(label) ||
+        !SameWatch(label, *w) || committedRows.count(label)) return;
+    LabelScope guard(label);
+    if (!ActiveLabel(label) || !guard.Current() || !SameWatch(label, *w)) return;
+    const auto hierarchy = ComputeHierarchyPath(label);
+    if (!guard.Current() || !SameWatch(label, *w)) return;
+    auto path = hierarchy;
+    if (path.empty() || IsDetailRow(label, path)) {
+        RestoreFace(label, *w);
+        return;
+    }
+    auto value = LabelText(label);
+    bool translated = false;
+    {
+        std::lock_guard<std::mutex> lock(g_storyLabelsMutex);
+        if (label == g_storyNameLabel) path = "story_name";
+        else if (label == g_storyTextLabel) path = "story_dialogue";
+        translated = g_storyLabels.count(label) != 0;
+    }
+    if (!translated) {
+        std::lock_guard<std::mutex> lock(g_trackedMutex);
+        auto it = g_trackedLabels.find(label);
+        translated = it != g_trackedLabels.end() && it->second.cachedPtr == w->identity &&
+                     !value.empty() && it->second.lastAppliedText == value;
+    }
+    auto original = Stock(label, *w);
+    if (!original || !Supported(label) || value.empty()) {
+        RestoreFace(label, *w);
+        return;
+    }
+    if (w->generation == unity::fonts::Generation() && path == w->path &&
+        value == w->text && translated == w->translated) return;
+    data::TextSetting rule;
+    if (config::Snapshot().enable_text_settings)
+        data::TranslationStore::Instance().GetTextSetting(path, rule);
+    auto faces = unity::fonts::Select(rule.font, translated);
+    auto chosen = original;
+    for (auto face : {faces.named, faces.base}) {
+        if (face && unity::fonts::CoversLabel(face, value)) {
+            chosen = static_cast<Il2CppObject*>(face);
+            break;
+        }
+    }
+    if (!guard.Current() || !SameWatch(label, *w) || LabelText(label) != value ||
+        Stock(label, *w) != original || !BindFace(label, *w, chosen, faces.generation)) return;
+    if (!guard.Current() || !SameWatch(label, *w)) return;
+    if (LabelText(label) != value || ComputeHierarchyPath(label) != hierarchy) {
+        RestoreFace(label, *w);
+        return;
+    }
+    w->text = std::move(value);
+    w->path = std::move(path);
+    w->translated = translated;
+    w->generation = faces.generation;
+}
+
+// Reconcile only after the outermost setter. The first observation waits for
+// LateUpdate so SetPreinFont can finish caching the game's original binding.
+struct SetterScope {
+    static inline thread_local SetterScope* top = nullptr;
+    SetterScope* prior = top;
+    Il2CppObject* label;
+    std::shared_ptr<Watch> watch;
+    explicit SetterScope(Il2CppObject* obj) : label(obj), watch(Observe(obj)) { top = this; }
+    ~SetterScope() {
+        top = prior;
+        for (auto p = prior; p; p = p->prior) if (p->label == label) return;
+        Reconcile(label, watch);
+    }
+};
+
+struct PanelCursor {
+    SavedRef owner;
+    void* identity = nullptr;
+    unsigned generation = 0;
+    int next = 0, count = -1;
+    void* array = nullptr;
+};
+thread_local std::unordered_map<Il2CppObject*, PanelCursor> panels;
+
+void ScanPanel(Il2CppObject* panel, int& budget) {
+    if (!panelWidgets || !widgetType || !labelType || !api::il2cpp_class_get_parent ||
+        !api::il2cpp_gchandle_new_weakref || !metadata::IsUnityObjectAlive(panel)) return;
+    if (panels.size() >= 512 && !panels.count(panel)) {
+        for (auto it = panels.begin(); it != panels.end();) {
+            if (!metadata::IsUnityObjectAlive(it->second.owner.get())) it = panels.erase(it);
+            else ++it;
+        }
+        if (panels.size() >= 512) return;
+    }
+    auto& cursor = panels[panel];
+    auto identity = metadata::GetUnityCachedPtr(panel);
+    if (cursor.owner.get() != panel || cursor.identity != identity) {
+        if (!cursor.owner.reset(panel, true)) return;
+        cursor.identity = identity;
+        cursor.generation = 0;
+    }
+    auto list = *panelWidgets.Ptr<void*>(panel);
+    void* array = nullptr;
+    int32_t count = 0;
+    if (!metadata::ReadListHeader(list, widgetType, &array, &count)) {
+        static std::once_flag warned;
+        if (list) std::call_once(warned, [] { log::Warn("[Font] panel widget list unverified"); });
+        return;
+    }
+    if (cursor.generation != unity::fonts::Generation() || cursor.array != array || cursor.count != count) {
+        cursor.generation = unity::fonts::Generation();
+        cursor.next = 0;
+        cursor.array = array;
+        cursor.count = count;
+    }
+    auto items = static_cast<Il2CppObject**>(metadata::ArrayData(array));
+    while (budget > 0 && cursor.next < count) {
+        --budget;
+        auto obj = items[cursor.next++];
+        for (auto c = obj ? obj->klass : nullptr; c; c = api::il2cpp_class_get_parent(c)) {
+            if (c == labelType) { Observe(obj); break; }
+        }
+    }
+}
+
+void TickFonts(Il2CppObject* panel) {
+    if (!setFace || !frameCount || unity::fonts::Loading()) return;
+    static thread_local int lastFrame = -1, budget = 0;
+    Il2CppObject* error = nullptr;
+    auto box = api::il2cpp_runtime_invoke(frameCount, nullptr, nullptr, &error);
+    auto frame = !error && box ? static_cast<int*>(api::il2cpp_object_unbox(box)) : nullptr;
+    if (!frame) return;
+    const bool first = *frame != lastFrame;
+    if (first) {
+        lastFrame = *frame;
+        budget = 256;
+        unity::fonts::EnsureLoaded();
+    }
+    if (!unity::fonts::Generation()) return;
+    ScanPanel(panel, budget);
+    if (!first) return;
+    auto remaining = std::min<size_t>(64, rotation.size());
+    while (remaining-- && !rotation.empty()) {
+        auto label = rotation.front();
+        rotation.splice(rotation.end(), rotation, rotation.begin());
+        auto w = watches.at(label);
+        if (!SameWatch(label, *w)) {
+            Forget(label);
+            committedRows.erase(label);
+            std::lock_guard<std::mutex> lock(g_trackedMutex);
+            g_trackedLabels.erase(label);
+            continue;
+        }
+        w->ready = true;
+        Reconcile(label, w);
+    }
+}
+
 void Hook_UIPanel_LateUpdate(Il2CppObject* self, const void* method) {
+    metadata::TickVersion();
+    TickFonts(self);
     texture::Tick();
     monster::PanelTick();
     skill::PanelTick();
-    metadata::TickVersion();
     graphics::MaintainMenuFps();
     if (o_UIPanel_LateUpdate) o_UIPanel_LateUpdate(self, method);
 }
 
 void Hook_UILabel_OnDisable(Il2CppObject* self, const void* method) {
-    BindDetailRow(self, {}, nullptr);
+    LabelScope guard(self);
+    ReleaseDetailRow(self);
+    if (auto it = watches.find(self); it != watches.end()) {
+        auto w = it->second;
+        if (guard.Current() && !w->applied.handle && SameWatch(self, *w)) Forget(self);
+    }
     if (o_UILabel_OnDisable) o_UILabel_OnDisable(self, method);
 }
 
@@ -873,6 +1148,11 @@ struct LayoutTrace {
 };
 
 void Hook_UILabel_ProcessText2(Il2CppObject* self, bool legacyMode, bool full, const void* method) {
+    if (LabelScope::Guarded(self) || committedRows.count(self)) {
+        if (o_UILabel_ProcessText2) o_UILabel_ProcessText2(self, legacyMode, full, method);
+        return;
+    }
+    Observe(self);
     LayoutChange changes(self);
     const auto& L = metadata::Layout();
     auto cached = changes.identity;
@@ -910,8 +1190,7 @@ void Hook_UILabel_ProcessText2(Il2CppObject* self, bool legacyMode, bool full, c
         auto it = g_trackedLabels.find(self);
         if (it == g_trackedLabels.end() || it->second.cachedPtr != cached) return;
         auto& info = it->second;
-        // Monster plates can reset position or width even without size drift.
-        if (info.hasAppliedSettings && (drift || info.detail)) {
+        if (info.hasAppliedSettings && drift) {
             auto current = *L.uiLabel_text.Ptr<Il2CppString*>(self);
             if (current && info.lastAppliedText == api::StringToUtf8(current))
                 ApplyTextSettingsToLabel(self, info, true);
@@ -921,12 +1200,17 @@ void Hook_UILabel_ProcessText2(Il2CppObject* self, bool legacyMode, bool full, c
         record.source = info.provenance;
         record.id = info.constTextId;
         if (info.origLayout.valid) record.original = info.origLayout.fontSize;
-        record.bound = info.origLayout.fonts != nullptr;
+        record.bound = unity::fonts::IsCustom(font());
     }
     if (cached == metadata::GetUnityCachedPtr(self)) record.emit(self);
 }
 
 void Hook_UILabel_set_text(Il2CppObject* self, Il2CppString* value, const void* method) {
+    if (LabelScope::Guarded(self)) {
+        if (o_UILabel_set_text) o_UILabel_set_text(self, value, method);
+        return;
+    }
+    SetterScope setter(self);
     if (!metadata::IsUnityObjectAlive(self) || IsStoryLabel(self)) {
         if (o_UILabel_set_text) o_UILabel_set_text(self, value, method);
         return;
@@ -934,7 +1218,7 @@ void Hook_UILabel_set_text(Il2CppObject* self, Il2CppString* value, const void* 
     const auto& L = metadata::Layout();
     LayoutChange changes(self);
     Il2CppString* curText = L.uiLabel_text ? *L.uiLabel_text.Ptr<Il2CppString*>(self) : nullptr;
-    if (!value || value->length <= 0) BindDetailRow(self, {}, nullptr);
+    if (!value || value->length <= 0) ReleaseDetailRow(self);
     else {
         if (Il2CppString* newText = EvaluateLabelText(self, value, true)) {
             value = newText;
@@ -945,6 +1229,11 @@ void Hook_UILabel_set_text(Il2CppObject* self, Il2CppString* value, const void* 
 }
 
 void Hook_CustomUILabel_set_text(Il2CppObject* self, Il2CppString* value, const void* method) {
+    if (LabelScope::Guarded(self)) {
+        if (o_CustomUILabel_set_text) o_CustomUILabel_set_text(self, value, method);
+        return;
+    }
+    SetterScope setter(self);
     if (!metadata::IsUnityObjectAlive(self) || IsStoryLabel(self)) {
         if (o_CustomUILabel_set_text) o_CustomUILabel_set_text(self, value, method);
         return;
@@ -952,7 +1241,7 @@ void Hook_CustomUILabel_set_text(Il2CppObject* self, Il2CppString* value, const 
     const auto& L = metadata::Layout();
     LayoutChange changes(self);
     Il2CppString* curText = L.uiLabel_text ? *L.uiLabel_text.Ptr<Il2CppString*>(self) : nullptr;
-    if (!value || value->length <= 0) BindDetailRow(self, {}, nullptr);
+    if (!value || value->length <= 0) ReleaseDetailRow(self);
     else {
         if (Il2CppString* newText = EvaluateLabelText(self, value, true)) {
             value = newText;
@@ -963,6 +1252,11 @@ void Hook_CustomUILabel_set_text(Il2CppObject* self, Il2CppString* value, const 
 }
 
 void Hook_CustomUILabel_SetText(Il2CppObject* self, Il2CppString* str, void* args, const void* method) {
+    if (LabelScope::Guarded(self)) {
+        if (o_CustomUILabel_SetText) o_CustomUILabel_SetText(self, str, args, method);
+        return;
+    }
+    SetterScope setter(self);
     if (metadata::IsUnityObjectAlive(self) && args && str && str->length > 0 && !IsStoryLabel(self)) {
         auto& store = data::TranslationStore::Instance();
         const std::string strUtf8 = api::StringToUtf8(str);
@@ -1176,7 +1470,8 @@ std::string HierarchyPath(void* label) {
 }
 
 bool CanPositionRows() {
-    return p_Component_get_transform && p_Transform_get_localPosition && p_Transform_set_localPosition &&
+    return p_Component_get_transform && p_Transform_get_parent && p_Transform_get_localPosition &&
+           p_Transform_set_localPosition && labelMarkChanged && activeEnabled &&
            o_UILabel_ProcessText2 && o_UILabel_OnDisable;
 }
 
@@ -1194,45 +1489,117 @@ bool TranslateSkill(const std::string& key, std::string& translated) {
            modules::Builtins().Regex().Translate(key, translated, LookupCapture);
 }
 
-void BindDetailRow(void* label, const std::string& value, const DetailRow* style) {
-    if (!label) return;
-    if (style && config::Snapshot().enable_custom_font) unity::fonts::EnsureLoaded();
-    auto lbl = static_cast<Il2CppObject*>(label);
-    std::lock_guard<std::mutex> lock(g_trackedMutex);
-    auto it = g_trackedLabels.find(lbl);
-    if (it != g_trackedLabels.end()) {
-        RestoreLayout(lbl, it->second);
-        g_trackedLabels.erase(it);
+LabelScope::LabelScope(void* object, bool rebind)
+    : previous(currentScope), label(object), identity(metadata::GetUnityCachedPtr(object)) {
+    currentScope = this;
+    if (label && rebind) {
+        for (auto p = previous; p; p = p->previous)
+            if (p->label == label) p->current = false;
+        ReleaseDetailRow(label);
     }
-    if (!style || value.empty() || !metadata::IsUnityObjectAlive(lbl)) return;
-    auto& info = g_trackedLabels[lbl];
-    info.cachedPtr = metadata::GetUnityCachedPtr(lbl);
-    info.detail = *style;
-    info.lastAppliedText = value;
-    ApplyTextSettingsToLabel(lbl, info, true);
+}
+LabelScope::~LabelScope() { currentScope = previous; }
+bool LabelScope::Current() const {
+    return current && identity && metadata::GetUnityCachedPtr(label) == identity;
+}
+bool LabelScope::Guarded(void* object) {
+    for (auto p = currentScope; p; p = p->previous)
+        if (p->label == object && p->identity == metadata::GetUnityCachedPtr(object)) return true;
+    return false;
 }
 
-void FinishDetailRow(void* label, bool active) {
-    auto lbl = static_cast<Il2CppObject*>(label);
-    if (!metadata::IsUnityObjectAlive(lbl)) return;
-    {
+void* OriginalFace(void* object) {
+    auto label = static_cast<Il2CppObject*>(object);
+    if (!Supported(label) || unity::fonts::Loading()) return nullptr;
+    auto watch = Observe(label);
+    return watch ? Stock(label, *watch) : nullptr;
+}
+
+void ReleaseDetailRow(void* object) {
+    auto label = static_cast<Il2CppObject*>(object);
+    if (!label) return;
+    LabelScope guard(label);
+    auto node = committedRows.extract(label);
+    if (node.empty()) {
         std::lock_guard<std::mutex> lock(g_trackedMutex);
-        auto it = g_trackedLabels.find(lbl);
-        if (it == g_trackedLabels.end() || !it->second.detail ||
-            it->second.cachedPtr != metadata::GetUnityCachedPtr(lbl)) return;
-        const auto& L = metadata::Layout();
-        auto text = L.uiLabel_text ? *L.uiLabel_text.Ptr<Il2CppString*>(lbl) : nullptr;
-        if (active && text && api::StringToUtf8(text) == it->second.lastAppliedText) {
-            // Reuse the original plate snapshot, never accumulate offsets.
-            ApplyTextSettingsToLabel(lbl, it->second, true);
-        } else {
-            RestoreLayout(lbl, it->second);
-            g_trackedLabels.erase(it);
-        }
+        node = g_trackedLabels.extract(label);
     }
-    // Raw mWidth preserves the measured pixel width. Notify NGUI even if
-    // set_text skipped equal strings. Its callbacks can re-enter ProcessText.
-    MarkChanged(lbl);
+    if (!node.empty()) RestoreLayout(label, node.mapped());
+    if (!guard.Current()) return;
+    auto it = watches.find(label);
+    auto watch = it != watches.end() ? it->second : nullptr;
+    if (watch) RestoreFace(label, *watch);
+}
+
+RowResult CommitDetailRow(void* object, const LabelScope& scope, const std::string& expected,
+                          const DetailRow& style, const std::function<bool()>& owns) {
+    auto label = static_cast<Il2CppObject*>(object);
+    const auto& l = metadata::Layout();
+    auto valid = [&] {
+        return scope.Current() && owns() && ActiveLabel(label) && scope.Current() && owns() &&
+               !unity::fonts::Loading() && style.generation == unity::fonts::Generation() &&
+               Supported(label) && !expected.empty() && LabelText(label) == expected &&
+               detail_ui::Read<int>(label, detail_ui::fontStyle) == style.fontStyle;
+    };
+    auto fail = [&]() -> RowResult {
+        if (scope.Current()) ReleaseDetailRow(label);
+        return {0, 0, !scope.Current()};
+    };
+    if (!valid() || !style.stock || !style.face || OriginalFace(label) != style.stock) return fail();
+    auto watch = Observe(label);
+    TrackedLabelInfo info;
+    info.cachedPtr = metadata::GetUnityCachedPtr(label);
+    info.detail = style;
+    info.lastAppliedText = expected;
+    auto& baseline = info.origLayout;
+    CaptureLayout(label, baseline);
+    const auto& rule = style.setting;
+    float x = baseline.useFloatSpacing ? baseline.fractionalX : baseline.spacingX;
+    float y = baseline.useFloatSpacing ? baseline.fractionalY : baseline.spacingY;
+    auto trans = p_Component_get_transform(label, nullptr);
+    if (!metadata::IsUnityObjectAlive(trans)) return fail();
+    info.child = metadata::GetUnityCachedPtr(trans);
+    info.parent = metadata::GetUnityCachedPtr(p_Transform_get_parent(trans, nullptr));
+    info.origLocalPos = p_Transform_get_localPosition(trans, nullptr);
+    info.hasOrigLocalPos = true;
+    if (!info.parent || !std::isfinite(info.origLocalPos.y) || !valid()) return fail();
+    if (!watch || baseline.rawSize != style.nativeSize ||
+        (!rule.hasSpacingX && x != style.nativeX) || (!rule.hasSpacingY && y != style.nativeY) ||
+        !BindFace(label, *watch, static_cast<Il2CppObject*>(style.face), style.generation) ||
+        !valid() || Direct(label) != style.face || !SameWatch(label, *watch)) return fail();
+
+    ApplyTextSettingsToLabel(label, info, true);
+    if (!scope.Current()) return fail();
+    const float ownedY = info.ownedY;
+    const auto parent = info.parent;
+    const auto child = info.child;
+    bool positioned = info.hasAppliedOffset;
+    committedRows.emplace(label, std::move(info));
+    if (!positioned) return fail();
+    if (!valid() || !MarkChanged(label) || !valid() || !committedRows.count(label)) return fail();
+    Il2CppObject* error = nullptr;
+    auto box = api::il2cpp_runtime_invoke(detail_ui::getPrintedSize, label, nullptr, &error);
+    auto size = !error && box ? static_cast<const detail_ui::Vec2*>(api::il2cpp_object_unbox(box)) : nullptr;
+    if (!size || !std::isfinite(size->x) || !std::isfinite(size->y)) return fail();
+    float width = size->x;
+    if (!valid() || !SameWatch(label, *watch) || !committedRows.count(label) ||
+        Direct(label) != style.face || detail_ui::Read<bool>(label, l.uiLabel_shouldBeProcessed, true) ||
+        detail_ui::Read<int>(label, l.uiLabel_fontSize) != rule.fontSize ||
+        detail_ui::Read<int>(label, l.uiWidget_width) != rule.width ||
+        detail_ui::Read<int>(label, l.uiLabel_overflow) != rule.overflow) return fail();
+    trans = p_Component_get_transform(label, nullptr);
+    if (metadata::GetUnityCachedPtr(trans) != child ||
+        metadata::GetUnityCachedPtr(p_Transform_get_parent(trans, nullptr)) != parent ||
+        !(std::abs(p_Transform_get_localPosition(trans, nullptr).y - ownedY) < 0.001f)) return fail();
+    LabelLayoutSnapshot actual;
+    CaptureLayout(label, actual);
+    if ((actual.useFloatSpacing ? actual.fractionalX : actual.spacingX) != style.nativeX ||
+        (actual.useFloatSpacing ? actual.fractionalY : actual.spacingY) != style.nativeY ||
+        actual.height != rule.height || actual.maxLineCount != 1 || actual.alignment != rule.alignment ||
+        actual.overflowEllipsis) return fail();
+    int finalSize = detail_ui::Read<int>(label, detail_ui::finalFontSize);
+    if (finalSize <= 0) return fail();
+    return {finalSize, width, false};
 }
 
 void SetStoryLabels(void* textLabel, void* nameLabel) {
@@ -1259,6 +1626,11 @@ void ClearStoryLabels() {
         if (!label || state.info.cachedPtr != metadata::GetUnityCachedPtr(label)) continue;
         LayoutChange changes(label);
         RestoreLayout(label, state.info);
+        if (auto it = watches.find(label); it != watches.end()) {
+            auto w = it->second;
+            RestoreFace(label, *w);
+            w->generation = 0;
+        }
     }
 }
 
@@ -1332,6 +1704,21 @@ bool Install() {
         api::GetMethodAddr("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject", "get_activeSelf", 0));
 
     auto label = api::GetClass("Assembly-CSharp.dll", "", "UILabel");
+    labelType = label;
+    widgetType = api::GetClass("Assembly-CSharp.dll", "", "UIWidget");
+    panelWidgets = metadata::TypedField(api::GetClass("Assembly-CSharp.dll", "", "UIPanel"),
+                                       "widgets", "System.Collections.Generic.List<UIWidget>");
+    if (!panelWidgets) log::Warn("[Font] UIPanel.widgets unavailable, pre-hook coverage unverified");
+    frameCount = api::Resolve(api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Time"),
+                              "get_frameCount", true, "System.Int32", {});
+    activeEnabled = api::Resolve(api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Behaviour"),
+                                 "get_isActiveAndEnabled", false, "System.Boolean", {});
+    auto setter = api::ResolveDeclaredInstance(label, "set_trueTypeFont", "System.Void", {"UnityEngine.Font"});
+    if (setter && api::GetMethodPointer(setter) && frameCount && activeEnabled && api::il2cpp_runtime_invoke &&
+        api::il2cpp_object_unbox && api::il2cpp_gchandle_get_target && api::il2cpp_gchandle_free &&
+        setter == api::Resolve(label, "set_trueTypeFont", false, "System.Void", {"UnityEngine.Font"}))
+        setFace = setter;
+    else log::Warn("[Font] setter or UI lifecycle metadata unavailable, retaining native faces");
     labelMarkChanged = api::Resolve(label, "MarkAsChanged", false, "System.Void", {});
     rowSetPosition = api::Resolve(api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Transform"),
                                   "set_localPosition", false, "System.Void", {"UnityEngine.Vector3"});

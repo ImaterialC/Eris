@@ -9,6 +9,18 @@ from eris_compiler.guards import has_unexpanded_backreferences, validate_placeho
 from eris_compiler.xunity_parser import ParsedCorpus, RegexMatcher
 
 
+ACTION_TABLES = frozenset({"skill_action", "labyrinth_skill_action_replace"})
+
+
+def protected_action_cell(table: str, column: str) -> bool:
+    if table not in ACTION_TABLES:
+        return False
+    # Reject ambiguous strtol prefixes and int32 aliases as well as description 19.
+    digits = column.lstrip("0") or "0"
+    return (not column.isascii() or not column.isdecimal() or len(digits) > 10
+            or int(digits) > 2**31 - 1 or digits == "19")
+
+
 def _valid_translation(source: str, value: str) -> bool:
     return bool(
         value
@@ -49,6 +61,8 @@ def build_master(
             row_out: dict[str, str] = {}
             for col_str, jp_text in sorted(cells.items()):
                 if tbl_name == "unit_data" and str(col_str) == "2":
+                    continue
+                if protected_action_cell(tbl_name, str(col_str)):
                     continue
                 if not isinstance(jp_text, str) or not jp_text:
                     continue

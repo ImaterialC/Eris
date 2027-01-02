@@ -45,6 +45,11 @@ int main() {
     assert(rows[0].stock && rows[1].stock && rows[2].text == u" " && !rows[3].stock);
     auto heading = skill::Wrap(u"Apply [Ice Dragon Mark]", 17, face, advance);
     assert(heading.size() == 2 && heading[1].text == u"[Ice Dragon Mark]");
+    assert(!heading[0].stock && !heading[1].stock);
+    // Multi-line bullet block keeps the measured face across all wrapped segments.
+    const auto multiBullet = skill::Wrap(u"► Deal heavy frost damage over time", 14, face, advance);
+    assert(multiBullet.size() >= 2);
+    for (const auto& seg : multiBullet) assert(seg.stock);
     assert(skill::Wrap(u"unbreakable", 8, face, advance).empty());
     assert(skill::Wrap(u"► Heal", 12, [](bool, auto) { return false; }, advance).empty());
 

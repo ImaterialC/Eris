@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from eris_compiler import master_deobfuscator as master
+from eris_compiler.builders.master import ACTION_TABLES, protected_action_cell
 from eris_compiler.guards import has_unexpanded_backreferences, normalize_newlines, normalize_playername
 from eris_compiler.unityfs import is_font_bundle_compatible, parse_unityfs_header_bytes
 
@@ -440,15 +441,32 @@ def _validate_core_contents(
     # 5. Backreference scan across dictionaries + credit preservation check.
     backref_errors: list[str] = []
     ui_obj: Optional[dict[str, Any]] = None
-    for dict_file in ("master.json", "const_text.json", "ui_paths.json", "story.json"):
+    shards = sorted(name for name in names if name.startswith("master/") and name.count("/") == 1
+                    and name.lower().endswith(".json") and name[7:-5] in ACTION_TABLES)
+    for dict_file in ("master.json", "const_text.json", "ui_paths.json", "story.json", *shards):
         if dict_file not in names:
             errors.append(f"[core] Missing required dictionary '{dict_file}'")
             continue
         try:
-            parsed = json.loads(zf.read(dict_file).decode("utf-8"))
+            is_master = dict_file == "master.json" or dict_file in shards
+            parsed = json.loads(zf.read(dict_file).decode("utf-8"),
+                                object_pairs_hook=master.unique if is_master else None)
         except Exception as exc:
             errors.append(f"[core] Invalid JSON in '{dict_file}': {exc}")
             continue
+        if is_master:
+            tables = {dict_file[7:-5]: parsed} if dict_file in shards else parsed
+            if isinstance(tables, dict):
+                for table in sorted(ACTION_TABLES):
+                    rows = tables.get(table)
+                    if not isinstance(rows, dict):
+                        continue
+                    for row, cells in rows.items():
+                        if isinstance(cells, dict):
+                            for column in cells:
+                                if protected_action_cell(table, column):
+                                    errors.append(f"[core] Protected or invalid action cell in {dict_file}: "
+                                                  f"{table}[{row}][{column}]")
         if dict_file == "ui_paths.json" and isinstance(parsed, dict):
             ui_obj = parsed
         if dict_file == "story.json" and isinstance(parsed, dict) and ui_obj:

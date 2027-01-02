@@ -22,6 +22,9 @@
 #include <climits>
 #include <cstring>
 #include <mutex>
+#include <memory>
+#include <optional>
+#include <utility>
 #include <type_traits>
 
 namespace eris::hooks::monster {
@@ -292,27 +295,70 @@ int UniqueRow(const String* text) {
 using unity::fonts::Glyph;
 
 struct BoundRow {
-    Weak text, label;
+    Weak text, label, plate;
+    int index = 0;
     ui::DetailRow style;
 };
+
+// Match the installed List<string> by identity, not by declaration order.
+FieldOffset InstalledField(Object* self, Object* list) {
+    FieldOffset result;
+    if (!LiveController(self) || !list || !api::il2cpp_class_get_fields || !api::il2cpp_field_get_flags ||
+        !api::il2cpp_field_get_type || !api::il2cpp_field_get_offset) return {};
+    const size_t bytes = api::il2cpp_class_instance_size(self->klass);
+    for (auto c = self->klass; c; c = api::il2cpp_class_get_parent(c)) {
+        void* it = nullptr;
+        while (auto f = api::il2cpp_class_get_fields(c, &it)) {
+            if ((api::il2cpp_field_get_flags(f) & 0x10) ||
+                api::TypeName(api::il2cpp_field_get_type(f)) != "System.Collections.Generic.List<System.String>") continue;
+            size_t offset = api::il2cpp_field_get_offset(f);
+            if (offset < sizeof(Object) || offset % alignof(Object*) || offset + sizeof(Object*) > bytes) continue;
+            FieldOffset candidate{offset, true};
+            if (Read<Object*>(self, candidate) != list) continue;
+            if (result) return {};
+            result = candidate;
+        }
+    }
+    return result;
+}
+
+thread_local unsigned bindingEpoch = 0;
 struct RowBindings {
-    Weak controller;
+    Weak controller, list;
+    FieldOffset field;
+    std::shared_ptr<Root> original, tags;
+    Method method = nullptr;
+    int enemy = 0, unit = 0, headers = 0;
+    unsigned generation = 0;
+    bool failed = false;
+    std::vector<String*> native;
     std::vector<BoundRow> rows;
     int probeCount = 0;
 
+    bool Owns() const {
+        auto owner = controller.handle ? api::il2cpp_gchandle_get_target(controller.handle) : nullptr;
+        return LiveController(owner) && field && list.matches(Read<Object*>(owner, field));
+    }
+
     void clear() {
-        Scope scope(trace.sampling); // MarkAsChanged can enter other UI hooks.
+        auto old = std::exchange(rows, {});
+        auto revision = controller.handle ? ++bindingEpoch : bindingEpoch;
         controller.reset();
+        list.reset();
+        original.reset();
+        tags.reset();
+        native.clear();
+        failed = false;
         probeCount = 0;
-        for (auto& row : rows) {
+        for (auto& row : old) {
+            auto label = row.label.handle ? api::il2cpp_gchandle_get_target(row.label.handle) : nullptr;
+            auto plate = row.plate.handle ? api::il2cpp_gchandle_get_target(row.plate.handle) : nullptr;
             row.text.reset();
-            if (row.label.handle) {
-                auto label = api::il2cpp_gchandle_get_target(row.label.handle);
-                row.label.reset();
-                if (label) ui::FinishDetailRow(label, false);
-            }
+            row.label.reset();
+            row.plate.reset();
+            if (revision == bindingEpoch && label && metadata::IsUnityObjectAlive(plate) &&
+                Read<Object*>(plate, detailText) == label) ui::ReleaseDetailRow(label);
         }
-        rows.clear();
     }
 };
 thread_local RowBindings bindings;
@@ -321,7 +367,7 @@ struct RowPlan {
     policy::Layout layout{};
     ui::DetailRow base;
     Object* stock = nullptr;
-    Object* custom = nullptr;
+    Object *named = nullptr, *fallback = nullptr;
     float spacingX = 0;
     int style = 0;
     std::u16string symbol;
@@ -343,16 +389,19 @@ struct RowPlan {
             auto range = Read<Range>(p, clip);
             if (range.width != 566 || range.height != 304) return false;
         }
-        stock = StockFont(label);
-        if (!stock || Glyph(stock, u'A') != 1) return false;
+        stock = static_cast<Object*>(ui::OriginalFace(label));
+        if (!stock || !unity::fonts::Generation() || Glyph(stock, u'A') != 1) return false;
         auto cfg = config::Snapshot();
         data::TextSetting rule;
         if (cfg.enable_text_settings) data::TranslationStore::Instance().GetTextSetting(path, rule);
-        if (cfg.enable_custom_font && api::il2cpp_gc_wbarrier_set_field)
-            custom = static_cast<Object*>(unity::fonts::GetFont(rule.font));
-        if (!metadata::IsUnityObjectAlive(custom) || custom->klass != l.fontClass) custom = nullptr;
+        auto candidates = unity::fonts::Select(rule.font, true);
+        named = static_cast<Object*>(candidates.named);
+        fallback = static_cast<Object*>(candidates.base);
+        base.stock = stock;
+        base.generation = candidates.generation;
         if (!metadata::IsUnityObjectAlive(label)) return false;
-        int size = rule.EffectiveSize(Read<int>(label, l.uiLabel_fontSize));
+        base.nativeSize = Read<int>(label, l.uiLabel_fontSize);
+        int size = rule.EffectiveSize(base.nativeSize);
         bool fractional = Read<bool>(label, useFloat);
         spacingX = rule.hasSpacingX ? rule.spacingX :
             fractional ? Read<float>(label, floatX) : Read<int>(label, l.uiLabel_spacingX);
@@ -361,6 +410,9 @@ struct RowPlan {
         style = Read<int>(label, fontStyle);
         if (size < 8 || size > 48 || style < 0 || style > 3 || !std::isfinite(spacingX) ||
             !std::isfinite(spacingY) || std::abs(spacingX) > 16 || spacingY < 0 || spacingY > 24) return false;
+        base.nativeX = spacingX;
+        base.nativeY = spacingY;
+        base.fontStyle = style;
         layout = policy::Fit(566, rule.hasWidth ? rule.width : 0, size, spacingY);
         symbol = utf::Utf8ToUtf16(modules::Builtins().Monster().shadow_bullet_symbol);
         auto& s = base.setting;
@@ -382,7 +434,7 @@ struct RowPlan {
 
     std::vector<policy::Row> Wrap(const Block& block, Object* font) const {
         auto covers = [&](char16_t c) { return Glyph(font, c) == 1; };
-        if (!covers(u'A')) return {};
+        if (base.generation != unity::fonts::Generation() || !covers(u'A')) return {};
         auto source = block.source;
         bool synthetic = block.shadow && source.front() == u'・';
         bool authored = source.find(u'►') != source.npos;
@@ -401,10 +453,11 @@ struct RowPlan {
         }
         // Choose the face before measuring. Include synthetic marker and padding
         // so Wrap and the eventual row binding cannot select different fonts.
-        if (font != stock && !unity::fonts::CoversLabel(font, utf::Utf16ToUtf8(
-                (synthetic ? marker + u" " + source.substr(1) : source) + u" "))) return {};
+        auto rendered = (synthetic ? marker + u" " + source.substr(1) : source) + u" ";
+        if (arrow != u'►') std::replace(rendered.begin(), rendered.end(), u'►', arrow);
+        if (!unity::fonts::CoversLabel(font, utf::Utf16ToUtf8(rendered))) return {};
         Metrics metrics{font, base.setting.fontSize, style, spacingX, {}};
-        if (marker.empty() || !metrics.Prepare(source + u" " + marker + arrow)) return {};
+        if (marker.empty() || !metrics.Prepare(rendered) || metrics.Measure(u' ') <= 0) return {};
         return policy::Wrap(source, block.shadow, marker, layout.width - 4,
                             [&](char16_t c) { return metrics.Measure(c); }, arrow);
     }
@@ -418,6 +471,7 @@ struct Replacement {
     Method add;
     int count = 0;
     RowBindings pending;
+    std::vector<String*> expected;
     explicit Replacement(Il2CppClass* type)
         : list(api::il2cpp_object_new(type)), root(list),
           add(api::il2cpp_class_get_method_from_name(type, "Add", 1)) {}
@@ -428,21 +482,29 @@ struct Replacement {
         Root item(text);
         void* args[] = {text};
         if (!item.handle || !InvokeVoid(add, list, args)) return false;
+        expected.push_back(text);
         ++count;
         if (style) {
             auto& row = pending.rows.emplace_back();
             row.text.reset(text);
             if (!row.text.handle) return false;
+            row.index = count - 1;
             row.style = *style;
         }
         return true;
     }
 
     bool AppendBlock(const RowPlan& plan, const Block& block) {
-        auto lines = plan.custom ? plan.Wrap(block, plan.custom) : std::vector<policy::Row>{};
+        std::vector<policy::Row> lines;
         auto style = plan.base;
-        style.stockFont = lines.empty();
-        if (lines.empty()) lines = plan.Wrap(block, plan.stock);
+        for (auto face : {plan.named, plan.fallback, plan.stock}) {
+            if (!face) continue;
+            lines = plan.Wrap(block, face);
+            if (lines.empty()) continue;
+            style.face = face;
+            style.role = face == plan.stock ? "stock" : face == plan.named ? "named" : "base";
+            break;
+        }
         if (lines.empty()) return false;
         int start = count, index = 0;
         auto pad = [&](int slots) {
@@ -457,7 +519,7 @@ struct Replacement {
             if (line.text.empty()) line.text = u" ";
             style.measuredWidth = 0;
             if (log::GetLevel() == log::Level::Debug) {
-                Metrics probeMetrics{style.stockFont ? plan.stock : plan.custom, s.fontSize, plan.style, plan.spacingX, {}};
+                Metrics probeMetrics{static_cast<Object*>(style.face), s.fontSize, plan.style, plan.spacingX, {}};
                 if (probeMetrics.Prepare(line.text)) {
                     for (char16_t ch : line.text) {
                         const int adv = probeMetrics.Measure(ch);
@@ -481,6 +543,36 @@ bool NativePitch(Object* self, int count, int headers) {
         std::all_of(h + headers, h + n, [](int pitch) { return pitch == 24; });
 }
 
+bool SameList(Object* list, const std::vector<String*>& expected) {
+    int n;
+    const char* reason = nullptr;
+    auto items = Items<String*>(list, n, reason);
+    return items && n == static_cast<int>(expected.size()) && std::equal(expected.begin(), expected.end(), items);
+}
+
+void RestoreNative() {
+    Scope scope(trace.inInit);
+    if (!bindings.Owns()) return bindings.clear();
+    auto self = api::il2cpp_gchandle_get_target(bindings.controller.handle);
+    auto original = bindings.original, tags = bindings.tags;
+    auto list = api::il2cpp_gchandle_get_target(original->handle);
+    auto installed = Read<Object*>(self, bindings.field);
+    const auto field = bindings.field;
+    const auto method = bindings.method;
+    const int enemy = bindings.enemy, unit = bindings.unit, headers = bindings.headers;
+    auto native = std::move(bindings.native);
+    auto revision = bindingEpoch + 1;
+    bindings.clear();
+    if (revision != bindingEpoch || !LiveController(self) || Read<Object*>(self, field) != installed) return;
+    if (!SameList(list, native)) {
+        log::Warn("[Monster] Original rows changed, declining restore");
+        return;
+    }
+    initialize(self, list, enemy, unit, tags ? api::il2cpp_gchandle_get_target(tags->handle) : nullptr, method);
+    if (!NativePitch(self, static_cast<int>(native.size()), headers) || Read<Object*>(self, field) != list ||
+        !SameList(list, native)) log::Warn("[Monster] Failed to restore native list");
+}
+
 void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Method method, int headers) {
     if (trace.truncated || !trace.sampleLabel.handle || !NativePitch(self, trace.lineCount, headers)) return;
     int previous = 0;
@@ -493,6 +585,9 @@ void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Metho
     }
     if (!translated) return;
     auto label = api::il2cpp_gchandle_get_target(trace.sampleLabel.handle);
+    auto field = InstalledField(self, list);
+    if (!field) return;
+    ui::LabelScope measurement(label);
     RowPlan plan;
     if (!plan.Prepare(label)) return;
     int n;
@@ -503,6 +598,8 @@ void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Metho
         if (!trace.lines[i].matches(rows[i])) return;
 
     Replacement out(list->klass);
+    out.pending.native.assign(rows, rows + n);
+    rows = out.pending.native.data();
     if (!out.root.handle || !out.add ||
         !InvokeVoid(api::il2cpp_class_get_method_from_name(list->klass, ".ctor", 0), out.list, nullptr)) return;
     int cursor = 0;
@@ -519,20 +616,35 @@ void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Metho
     // The 28px centered widget extends 2px past its 24px slot. Leave one
     // native trailing slot only on scrolling lists, for clipping and outlines.
     if (out.count * 24 > 304 && !out.Append(api::Utf8ToString(" "))) return;
-    if (!Items<String*>(out.list, n, reason) || n != out.count || !LiveController(self)) return;
-    out.pending.controller.reset(self);
-    if (!out.pending.controller.handle) return;
+    if (!measurement.Current() || !Active() || !SameList(out.list, out.expected) ||
+        !LiveController(self) || Read<Object*>(self, field) != list || !SameList(list, out.pending.native) ||
+        plan.base.generation != unity::fonts::Generation()) return;
+    auto& pending = out.pending;
+    pending.field = field;
+    pending.original = std::make_shared<Root>(list);
+    if (tags) pending.tags = std::make_shared<Root>(tags);
+    pending.list.reset(out.list);
+    pending.enemy = enemy;
+    pending.unit = unit;
+    pending.headers = headers;
+    pending.method = method;
+    pending.generation = plan.base.generation;
+    if (!pending.list.handle || !pending.original->handle || (tags && !pending.tags->handle)) return;
+    pending.controller.reset(self);
+    if (!pending.controller.handle) return;
     std::swap(bindings, out.pending);
+    auto revision = ++bindingEpoch;
     initialize(self, out.list, enemy, unit, tags, method);
-    if (!NativePitch(self, out.count, headers)) {
-        bindings.clear();
-        if (LiveController(self)) initialize(self, list, enemy, unit, tags, method);
-    }
+    if (revision != bindingEpoch) return;
+    if (!bindings.Owns() || bindings.failed || !Active() || !SameList(out.list, out.expected) ||
+        !NativePitch(self, out.count, headers)) RestoreNative();
 }
 
 void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object* tags, Method method) {
-    if (!uiThread || trace.inInit || trace.sampling || building)
+    if (!uiThread || trace.inInit || trace.sampling || building) {
+        if (uiThread && bindings.controller.matches(self)) bindings.clear();
         return initialize(self, list, enemy, unit, tags, method);
+    }
 
     const bool active = Active();
     if (bindings.controller.handle) bindings.clear();
@@ -640,7 +752,7 @@ void SampleLabel(Object* plate, int row, const char* stage) {
         log::Debug("[Monster] unit=%d open=%d row=%d %s label=unknown", trace.unit, trace.open, row, stage);
         return;
     }
-    auto font = StockFont(label);
+    auto font = DisplayedFont(label);
     if (font && !trace.checkedFont.matches(font)) {
         trace.checkedFont.reset(font);
         trace.control = Glyph(font, u'A');
@@ -668,33 +780,57 @@ void SampleLabel(Object* plate, int row, const char* stage) {
 
 void SetText(Object* self, String* text, Method method) {
     Object* label = nullptr;
-    if (uiThread && !building && !trace.sampling && detailText && metadata::IsUnityObjectAlive(self)) {
+    std::optional<ui::LabelScope> guard;
+    if (uiThread && !building && detailText && metadata::IsUnityObjectAlive(self)) {
         label = Read<Object*>(self, detailText);
         if (!metadata::IsUnityObjectAlive(label) || label->klass != metadata::Layout().customUILabelClass)
             label = nullptr;
-        if (label && !Active()) {
-            ui::FinishDetailRow(label, false);
-            label = nullptr;
-        }
-        if (label) {
-            for (auto& row : bindings.rows) {
-                if (row.text.matches(text)) {
-                    Scope scope(trace.sampling);
-                    if (!row.label.matches(label)) row.label.reset(label);
-                    ui::BindDetailRow(label, api::StringToUtf8(text), &row.style);
-                    setText(self, text, method);
-                    if (metadata::IsUnityObjectAlive(self) && Read<Object*>(self, detailText) == label) {
-                        ui::FinishDetailRow(label, Active());
-                        if (bindings.probeCount < 4) {
-                            ++bindings.probeCount;
-                            EmitDetailProbe("Monster", label, row.style.setting.fontSize, row.style.measuredWidth);
-                        }
-                    }
-                    return;
-                }
+    }
+    if (label) {
+        auto revision = bindingEpoch;
+        auto identity = metadata::GetUnityCachedPtr(self);
+        size_t match = bindings.rows.size();
+        bool ambiguous = false;
+        for (size_t i = 0; i < bindings.rows.size(); ++i) {
+            auto& row = bindings.rows[i];
+            if (row.label.matches(label)) {
+                row.label.reset();
+                row.plate.reset();
             }
-            ui::FinishDetailRow(label, false);
+            if (row.text.matches(text)) {
+                ambiguous |= match != bindings.rows.size();
+                match = i;
+            }
         }
+        if (!ambiguous && match < bindings.rows.size() && Active() && bindings.Owns()) {
+            auto style = bindings.rows[match].style;
+            auto index = bindings.rows[match].index;
+            auto expected = api::StringToUtf8(text);
+            bindings.rows[match].label.reset(label);
+            bindings.rows[match].plate.reset(self);
+            guard.emplace(label, true);
+            setText(self, text, method);
+            if (revision != bindingEpoch || !guard->Current()) return;
+            auto owns = [&] {
+                if (!Active() || revision != bindingEpoch || !bindings.Owns() ||
+                    metadata::GetUnityCachedPtr(self) != identity || Read<Object*>(self, detailText) != label ||
+                    match >= bindings.rows.size() || !bindings.rows[match].label.matches(label) ||
+                    !bindings.rows[match].plate.matches(self)) return false;
+                int n;
+                const char* reason = nullptr;
+                auto items = Items<String*>(api::il2cpp_gchandle_get_target(bindings.list.handle), n, reason);
+                return items && index >= 0 && index < n && items[index] == text;
+            };
+            auto result = ui::CommitDetailRow(label, *guard, expected, style, owns);
+            if (revision != bindingEpoch || result.superseded) return;
+            if (!result.finalSize) bindings.failed = true;
+            else if (bindings.probeCount < 4) {
+                ++bindings.probeCount;
+                EmitDetailProbe("Monster", label, style, result, index, 1);
+            }
+            return;
+        }
+        guard.emplace(label, true);
     }
     if (!uiThread || !trace.unit || building || trace.sampling ||
         (!trace.inInit && Clock::now() >= trace.expires))
@@ -905,8 +1041,8 @@ void PanelTick() {
     if (!enabled.load(std::memory_order_acquire)) return;
     uiThread = true;
     if (!trace.inInit && !trace.sampling && bindings.controller.handle &&
-        (!Active() || !LiveController(api::il2cpp_gchandle_get_target(bindings.controller.handle)))) {
-        bindings.clear();
+        (!Active() || bindings.failed || !bindings.Owns() || bindings.generation != unity::fonts::Generation())) {
+        RestoreNative();
     }
     if (!building && !trace.inInit && !trace.sampling && trace.expires != Clock::time_point{} &&
         Clock::now() >= trace.expires) trace.clear();
