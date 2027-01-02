@@ -134,7 +134,9 @@ def test_jp_donor_blocked_with_stamp_archives(tmp_path: Path) -> None:
 
 def test_composite_font_build_from_pinned_donors(tmp_path: Path) -> None:
     pytest.importorskip("fontTools")
+    import io
     import UnityPy
+    from fontTools.ttLib import TTFont
     from eris_compiler.builders.composite_font import REQUIRED_CODEPOINTS, extract_bmp_cmap_ranges
     from eris_compiler.builders.nunito import NUNITO
 
@@ -164,6 +166,20 @@ def test_composite_font_build_from_pinned_donors(tmp_path: Path) -> None:
         assert ranges == cov["fonts"][name]["ranges"]
         covered = {cp for lo, hi in ranges for cp in range(lo, hi + 1)}
         assert all(cp in covered for cp in REQUIRED_CODEPOINTS)
+        tt = TTFont(io.BytesIO(ttf), recalcTimestamp=False)
+        cmap = tt.getBestCmap() or {}
+        glyf = tt["glyf"]
+        cap_h = float(getattr(tt["OS/2"], "sCapHeight", 0) or 0)
+        if cap_h <= 0 and ord("H") in cmap:
+            gh = glyf[cmap[ord("H")]]
+            gh.recalcBounds(glyf)
+            cap_h = float(gh.yMax)
+        arrow_g = glyf[cmap[0x25BA]]
+        arrow_g.recalcBounds(glyf)
+        aw = float(arrow_g.xMax - arrow_g.xMin)
+        ah = float(arrow_g.yMax - arrow_g.yMin)
+        assert 0.80 <= (aw / ah) <= 1.15, f"{name}: U+25BA aspect w/h={aw/ah:.3f} out of bounds"
+        assert 0.60 <= (ah / cap_h) <= 0.78, f"{name}: U+25BA height h/cap={ah/cap_h:.3f} out of bounds"
 
 
 def test_nunito_roundtrip_and_registration(tmp_path: Path, monkeypatch) -> None:

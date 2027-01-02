@@ -323,6 +323,15 @@ FieldOffset InstalledField(Object* self, Object* list) {
 }
 
 thread_local unsigned bindingEpoch = 0;
+thread_local int reflowTraceEvents = 0;
+
+void TraceReflow(const char* event, int count = -1) {
+    if (log::GetLevel() != log::Level::Debug || reflowTraceEvents >= 64) return;
+    ++reflowTraceEvents;
+    if (count >= 0) log::Debug("[Monster] reflow=%s count=%d", event, count);
+    else log::Debug("[Monster] reflow=%s", event);
+}
+
 struct RowBindings {
     Weak controller, list;
     FieldOffset field;
@@ -372,25 +381,27 @@ struct RowPlan {
     int style = 0;
     std::u16string symbol;
 
-    bool Prepare(Object* label) {
+    const char* Prepare(Object* label) {
         const auto& l = metadata::Layout();
         if (!metadata::IsUnityObjectAlive(label) || label->klass != l.customUILabelClass ||
             Read<int>(label, l.uiWidget_width) != 520 || Read<int>(label, l.uiWidget_height) != 28 ||
-            (pivot && Read<int>(label, pivot) != 4) || !ui::DetailPositionValid(label)) return false;
+            (pivot && Read<int>(label, pivot) != 4) || !ui::DetailPositionValid(label)) return "bad-plate-geometry";
         auto path = ui::HierarchyPath(label);
         if (path.find("PartsMonsterDetailTextPlate") == path.npos ||
-            path.find("ScrollView/") == path.npos) return false;
+            path.find("ScrollView/") == path.npos) return "bad-path";
         auto p = Read<Object*>(label, panel);
         // The panel isn't assigned during the first SetText on a cold open.
         // Only the pinned build and the verified plate geometry may use its prefab clip.
         struct Range { float x, y, width, height; };
         if (p) {
-            if (!metadata::IsUnityObjectAlive(p)) return false;
+            if (!metadata::IsUnityObjectAlive(p)) return "dead-panel";
             auto range = Read<Range>(p, clip);
-            if (range.width != 566 || range.height != 304) return false;
+            if (range.width != 566 || range.height != 304) return "bad-clip";
         }
         stock = static_cast<Object*>(ui::OriginalFace(label));
-        if (!stock || !unity::fonts::Generation() || Glyph(stock, u'A') != 1) return false;
+        if (!stock) return "no-stock-font";
+        if (!unity::fonts::Generation()) return "fonts-unloaded";
+        if (Glyph(stock, u'A') != 1) return "no-stock-glyph";
         auto cfg = config::Snapshot();
         data::TextSetting rule;
         if (cfg.enable_text_settings) data::TranslationStore::Instance().GetTextSetting(path, rule);
@@ -399,7 +410,7 @@ struct RowPlan {
         fallback = static_cast<Object*>(candidates.base);
         base.stock = stock;
         base.generation = candidates.generation;
-        if (!metadata::IsUnityObjectAlive(label)) return false;
+        if (!metadata::IsUnityObjectAlive(label)) return "label-died";
         base.nativeSize = Read<int>(label, l.uiLabel_fontSize);
         int size = rule.EffectiveSize(base.nativeSize);
         bool fractional = Read<bool>(label, useFloat);
@@ -409,7 +420,7 @@ struct RowPlan {
             fractional ? Read<float>(label, floatY) : Read<int>(label, l.uiLabel_spacingY);
         style = Read<int>(label, fontStyle);
         if (size < 8 || size > 48 || style < 0 || style > 3 || !std::isfinite(spacingX) ||
-            !std::isfinite(spacingY) || std::abs(spacingX) > 16 || spacingY < 0 || spacingY > 24) return false;
+            !std::isfinite(spacingY) || std::abs(spacingX) > 16 || spacingY < 0 || spacingY > 24) return "bad-metrics";
         base.nativeX = spacingX;
         base.nativeY = spacingY;
         base.fontStyle = style;
@@ -429,7 +440,7 @@ struct RowPlan {
         s.overflow = 1; // ClampContent. The measured rows must never shrink.
         s.maxLines = 1;
         s.alignment = 1; // Left
-        return layout.width > 0;
+        return layout.width > 0 ? nullptr : "bad-layout-width";
     }
 
     std::vector<policy::Row> Wrap(const Block& block, Object* font) const {
@@ -574,51 +585,55 @@ void RestoreNative() {
 }
 
 void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Method method, int headers) {
-    if (trace.truncated || !trace.sampleLabel.handle || !NativePitch(self, trace.lineCount, headers)) return;
+    if (trace.truncated) return TraceReflow("truncated");
+    if (!trace.sampleLabel.handle) return TraceReflow("no-sample");
+    if (!NativePitch(self, trace.lineCount, headers)) return TraceReflow("bad-pitch", trace.lineCount);
     int previous = 0;
     bool translated = false;
     for (int i = 0; i < trace.blockCount; ++i) {
         auto& b = trace.blocks[i];
-        if (b.first < previous || b.rows <= 0 || b.first + b.rows > trace.lineCount) return;
+        if (b.first < previous || b.rows <= 0 || b.first + b.rows > trace.lineCount)
+            return TraceReflow("bad-block-span", i);
         previous = b.first + b.rows;
         translated |= !b.source.empty();
     }
-    if (!translated) return;
+    if (!translated) return TraceReflow("no-translated", trace.blockCount);
     auto label = api::il2cpp_gchandle_get_target(trace.sampleLabel.handle);
     auto field = InstalledField(self, list);
-    if (!field) return;
+    if (!field) return TraceReflow("no-installed-field");
     ui::LabelScope measurement(label);
     RowPlan plan;
-    if (!plan.Prepare(label)) return;
+    if (const char* reason = plan.Prepare(label)) return TraceReflow(reason);
     int n;
     const char* reason = nullptr;
     auto rows = Items<String*>(list, n, reason);
-    if (!rows || n != trace.lineCount) return;
+    if (!rows || n != trace.lineCount) return TraceReflow("row-count-mismatch", n);
     for (int i = 0; i < n; ++i)
-        if (!trace.lines[i].matches(rows[i])) return;
+        if (!trace.lines[i].matches(rows[i])) return TraceReflow("row-identity-mismatch", i);
 
     Replacement out(list->klass);
     out.pending.native.assign(rows, rows + n);
     rows = out.pending.native.data();
     if (!out.root.handle || !out.add ||
-        !InvokeVoid(api::il2cpp_class_get_method_from_name(list->klass, ".ctor", 0), out.list, nullptr)) return;
+        !InvokeVoid(api::il2cpp_class_get_method_from_name(list->klass, ".ctor", 0), out.list, nullptr))
+        return TraceReflow("list-ctor-failed");
     int cursor = 0;
     for (int i = 0; i < trace.blockCount; ++i) {
         auto& b = trace.blocks[i];
         if (b.source.empty()) continue;
         while (cursor < b.first)
-            if (!out.Append(rows[cursor++])) return;
-        if (!out.AppendBlock(plan, b)) return;
+            if (!out.Append(rows[cursor++])) return TraceReflow("append-prefix-failed", cursor);
+        if (!out.AppendBlock(plan, b)) return TraceReflow("append-block-failed", i);
         cursor = b.first + b.rows;
     }
     while (cursor < n)
-        if (!out.Append(rows[cursor++])) return;
+        if (!out.Append(rows[cursor++])) return TraceReflow("append-tail-failed", cursor);
     // The 28px centered widget extends 2px past its 24px slot. Leave one
     // native trailing slot only on scrolling lists, for clipping and outlines.
-    if (out.count * 24 > 304 && !out.Append(api::Utf8ToString(" "))) return;
+    if (out.count * 24 > 304 && !out.Append(api::Utf8ToString(" "))) return TraceReflow("append-pad-failed");
     if (!measurement.Current() || !Active() || !SameList(out.list, out.expected) ||
         !LiveController(self) || Read<Object*>(self, field) != list || !SameList(list, out.pending.native) ||
-        plan.base.generation != unity::fonts::Generation()) return;
+        plan.base.generation != unity::fonts::Generation()) return TraceReflow("pre-apply-guard-failed");
     auto& pending = out.pending;
     pending.field = field;
     pending.original = std::make_shared<Root>(list);
@@ -629,15 +644,21 @@ void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Metho
     pending.headers = headers;
     pending.method = method;
     pending.generation = plan.base.generation;
-    if (!pending.list.handle || !pending.original->handle || (tags && !pending.tags->handle)) return;
+    if (!pending.list.handle || !pending.original->handle || (tags && !pending.tags->handle))
+        return TraceReflow("handle-alloc-failed");
     pending.controller.reset(self);
-    if (!pending.controller.handle) return;
+    if (!pending.controller.handle) return TraceReflow("controller-handle-failed");
     std::swap(bindings, out.pending);
     auto revision = ++bindingEpoch;
     initialize(self, out.list, enemy, unit, tags, method);
     if (revision != bindingEpoch) return;
     if (!bindings.Owns() || bindings.failed || !Active() || !SameList(out.list, out.expected) ||
-        !NativePitch(self, out.count, headers)) RestoreNative();
+        !NativePitch(self, out.count, headers)) {
+        TraceReflow(bindings.failed ? "rollback-commit-failed" : "rollback-post-init", out.count);
+        RestoreNative();
+        return;
+    }
+    TraceReflow("applied", out.count);
 }
 
 void Initialize(Object* self, Object* list, int32_t enemy, int32_t unit, Object* tags, Method method) {

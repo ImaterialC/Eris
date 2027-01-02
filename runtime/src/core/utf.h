@@ -11,10 +11,12 @@ namespace eris::utf {
 std::u16string Utf8ToUtf16(std::string_view utf8);
 std::string Utf16ToUtf8(std::u16string_view utf16);
 
-// Detects Japanese script ranges (Hiragana, Katakana, Halfwidth Katakana,
-// CJK Unified Ideographs, CJK Symbols/Punctuation).
-// NOTE: Only used as a lookup/dump pre-filter, NEVER to decide whether an
-// Eris-translated label receives styling (use TranslationStore provenance).
+// Detects Japanese script characters (Hiragana, Katakana, Halfwidth Katakana,
+// CJK Unified Ideographs + Extension A). Intentionally excludes CJK Symbols
+// and Punctuation (U+3000..U+303F) and the Katakana middle dot (U+30FB) so translated
+// English text carrying fullwidth brackets is never misclassified as JP.
+// NOTE: Only used as a lookup/dump/output pre-filter, NEVER to decide whether
+// an Eris-translated label receives styling (use TranslationStore provenance).
 bool ContainsJapanese(std::string_view utf8);
 
 // 64-bit FNV-1a hash for compact string provenance tracking.
