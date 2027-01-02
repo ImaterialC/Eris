@@ -100,7 +100,7 @@ const MethodInfo* activeEnabled = nullptr;
 GetGameObjectFn p_Component_get_gameObject = nullptr;
 GetActiveSelfFn p_GameObject_get_activeSelf = nullptr;
 
-FieldOffset useFloat, floatX, floatY, widgetChanged;
+FieldOffset useFloat, floatX, floatY, widgetChanged, correctIllegalCharacters;
 
 // A snapshot can outlive the original managed field assignment. Keep its
 // references rooted, and still check native Unity lifetime before restoring.
@@ -1427,6 +1427,38 @@ void Hook_UILabel_set_text(Il2CppObject* self, Il2CppString* value, const void* 
     if (o_UILabel_set_text) o_UILabel_set_text(self, value, method);
 }
 
+// v330 CorrectIllegalCharactersForUILabel calls Wrap and writes its result
+// back through UILabel.set_text before the outer font change. Keep the raw
+// paragraph (including authored breaks) for NGUI to wrap with the final face.
+struct BioWrapScope {
+    Il2CppObject* label;
+    void* identity = nullptr;
+
+    BioWrapScope(Il2CppObject* self, Il2CppString* value) : label(self) {
+        if (!correctIllegalCharacters || !value || value->length <= 0 ||
+            self->klass != metadata::Layout().customUILabelClass ||
+            !*correctIllegalCharacters.Ptr<bool>(self)) return;
+        const auto ptr = metadata::GetUnityCachedPtr(self);
+        if (!ptr) return;
+        std::lock_guard<std::mutex> lock(g_trackedMutex);
+        auto it = g_trackedLabels.find(self);
+        if (it == g_trackedLabels.end()) return;
+        const auto& info = it->second;
+        constexpr std::string_view leaf = "/Label_charaDetail";
+        const std::string_view path = info.hierarchyPath;
+        if (info.cachedPtr != ptr || !info.isTranslated || path.size() < leaf.size() ||
+            path.substr(path.size() - leaf.size()) != leaf ||
+            utf::ContainsJapanese(info.lastAppliedText)) return;
+        identity = ptr;
+        *correctIllegalCharacters.Ptr<bool>(self) = false;
+    }
+
+    ~BioWrapScope() {
+        if (identity && metadata::GetUnityCachedPtr(label) == identity)
+            *correctIllegalCharacters.Ptr<bool>(label) = true;
+    }
+};
+
 void Hook_CustomUILabel_set_text(Il2CppObject* self, Il2CppString* value, const void* method) {
     if (LabelScope::Guarded(self)) {
         if (o_CustomUILabel_set_text) o_CustomUILabel_set_text(self, value, method);
@@ -1451,6 +1483,7 @@ void Hook_CustomUILabel_set_text(Il2CppObject* self, Il2CppString* value, const 
         }
     }
     if (curText && value && api::StringsEqual(curText, value)) return;
+    BioWrapScope wrap(self, value);
     if (o_CustomUILabel_set_text) o_CustomUILabel_set_text(self, value, method);
 }
 
@@ -1997,6 +2030,15 @@ bool Install() {
     auto label = api::GetClass("Assembly-CSharp.dll", "", "UILabel");
     auto widget = api::GetClass("Assembly-CSharp.dll", "", "UIWidget");
     widgetChanged = metadata::TypedField(widget, "mChanged", "System.Boolean");
+    auto custom = metadata::Layout().customUILabelClass;
+    if (custom && api::il2cpp_class_instance_size && api::il2cpp_class_get_field_from_name &&
+        api::il2cpp_field_get_flags) {
+        constexpr auto name = "isCorrectIllegalCharacters";
+        auto field = api::il2cpp_class_get_field_from_name(custom, name);
+        auto flag = metadata::TypedField(custom, name, "System.Boolean");
+        if (field && !(api::il2cpp_field_get_flags(field) & 0x10) && flag &&
+            flag.offset < api::il2cpp_class_instance_size(custom)) correctIllegalCharacters = flag;
+    }
     activeEnabled = api::Resolve(api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Behaviour"),
                                  "get_isActiveAndEnabled", false, "System.Boolean", {});
     auto setter = api::ResolveDeclaredInstance(label, "set_trueTypeFont", "System.Void", {"UnityEngine.Font"});

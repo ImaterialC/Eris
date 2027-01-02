@@ -26,6 +26,9 @@ int main() {
     assert(skill::UsableWidth(0.0f, 566.0f, 0.0f, 4 /*Center*/, -10.0f, 1.25f) == 430);
     assert(skill::UsableWidth(0.0f, 566.0f, 0.0f, 4 /*Center*/, 250.0f, 1.0f) == 0);
     assert(skill::FitWidth(518, skill::kDefaultFontSize, 2.0f).pitch == 24);
+    const auto native = skill::FitWidth(538, skill::kDefaultFontSize, 3.0f);
+    assert(skill::kDefaultFontSize == 20 && native.width == 538 && native.pitch == 24);
+    assert(native.Slot(12) == 12 && native.Inset(12) == 0 && native.Slots(13) == 13);
     bool stock = false;
     auto face = [&](bool fallback, std::u16string_view line) {
         stock = fallback;
