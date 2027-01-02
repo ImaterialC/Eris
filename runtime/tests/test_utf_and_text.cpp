@@ -33,11 +33,17 @@ int main() {
     const std::u16string u16 = utf::Utf8ToUtf16(sample);
     assert(utf::Utf16ToUtf8(u16) == sample);
 
-    // 2. ContainsJapanese
+    // 2. ContainsJapanese (Kana/Kanji only, excludes CJK Symbols/Punctuation)
     assert(utf::ContainsJapanese(u8"ペコリーヌ"));
     assert(utf::ContainsJapanese(u8"冒険の始まり"));
+    assert(utf::ContainsJapanese(u8"ｱｲｳ"));
+    assert(utf::ContainsJapanese(u8"\u3400"));  // CJK Ext A
     assert(!utf::ContainsJapanese("LV.99 123/456"));
     assert(!utf::ContainsJapanese("Princess Connect!"));
+    assert(!utf::ContainsJapanese(u8"Deals massive physical damage... 【CHAIN】 ..."));
+    assert(!utf::ContainsJapanese(u8"『Title』"));
+    assert(!utf::ContainsJapanese(u8"・"));
+    assert(!utf::ContainsJapanese(u8"\u3000"));
 
     // 3. Ruby/BBCode tag stripping + color prefix capture
     std::string color;

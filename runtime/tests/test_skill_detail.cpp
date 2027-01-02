@@ -36,6 +36,18 @@ int main() {
     assert(desc.size() == 2 && desc[0].text == u"Deals large damage and additionally");
     assert(desc[1].text == u"inflicts frost" && !desc[0].stock);
 
+    // Fullwidth brackets (【CHAIN】) must wrap on word boundaries, never mid-word.
+    const auto chain = skill::Wrap(
+        u"Deals massive physical damage to all enemies and grants 【CHAIN】 boost.",
+        320, face, [](char16_t) { return 10; });
+    assert(chain.size() >= 2);
+    for (const auto& seg : chain) {
+        assert(!seg.text.empty() && seg.text.front() != u' ' && seg.text.back() != u' ');
+    }
+    assert(chain[0].text == u"Deals massive physical damage to");
+    assert(chain[1].text.find(u"【CHAIN】") != std::u16string::npos ||
+           (chain.size() > 2 && chain[2].text.find(u"【CHAIN】") != std::u16string::npos));
+
     auto advance = [&](char16_t c) {
         if (c == u'►') assert(stock);
         return 1;

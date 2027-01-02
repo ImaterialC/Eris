@@ -310,7 +310,7 @@ def _decompose_to_simple_glyph(font, glyph_name: str):
 
 
 def _calibrate_arrow_glyph(donor_font, donor_gname: str, cap_height: int, space_advance: int, glyf_table):
-    """Scale ► (U+25BA) to ~0.85x Nunito cap-height and vertically center on cap-height midpoint."""
+    """Calibrate ► (U+25BA) to PC-matched compact proportion (0.68x cap-height, 0.95:1 w/h)."""
     from fontTools.ttLib.tables._g_l_y_f import GlyphCoordinates
 
     glyph = _decompose_to_simple_glyph(donor_font, donor_gname)
@@ -323,16 +323,20 @@ def _calibrate_arrow_glyph(donor_font, donor_gname: str, cap_height: int, space_
     if w <= 0 or h <= 0:
         return glyph, (space_advance, 0)
 
-    target_h = 0.85 * float(cap_height)
-    scale = target_h / float(h)
+    # Match Windows Arial (1.00:1) / MS Gothic (0.94:1) compact pointer proportion
+    # rather than Noto Sans Symbols 2's elongated U+25BA (1.92:1).
+    target_h = 0.68 * float(cap_height)
+    target_w = 0.95 * target_h
+    scale_x = target_w / float(w)
+    scale_y = target_h / float(h)
     old_y_mid = (glyph.yMin + glyph.yMax) * 0.5
-    target_y_mid = cap_height * 0.5
-    lsb = max(40, int(round(space_advance * 0.22)))
+    target_y_mid = cap_height * 0.48
+    lsb = max(50, int(round(space_advance * 0.30)))
 
     new_coords = []
     for x, y in glyph.coordinates:
-        nx = int(round((x - glyph.xMin) * scale + lsb))
-        ny = int(round((y - old_y_mid) * scale + target_y_mid))
+        nx = int(round((x - glyph.xMin) * scale_x + lsb))
+        ny = int(round((y - old_y_mid) * scale_y + target_y_mid))
         new_coords.append((nx, ny))
     glyph.coordinates = GlyphCoordinates(new_coords)
     glyph.recalcBounds(glyf_table)
@@ -458,12 +462,20 @@ def merge_composite_ttf(
         merged_cmap[cp] = gname
 
     # Priority 3: Symbols 2 fills remaining missing BMP codepoints + calibrated ► (U+25BA).
+    # Prefer equilateral ▶ (U+25B6) as the outline donor (native 0.866:1) over Noto Sans Symbols 2's
+    # overly elongated U+25BA (1.92:1), falling back to JP U+25B6 or Symbols U+25BA if absent.
     sym_cmap = sym_font.getBestCmap() or {}
     sym_copied: dict[str, str] = {}
-    if CALIBRATED_ARROW_CP not in sym_cmap:
-        raise ValueError("Symbols donor missing required U+25BA (►)")
+    if 0x25B6 in sym_cmap:
+        arrow_donor_font, arrow_donor_gname = sym_font, sym_cmap[0x25B6]
+    elif 0x25B6 in jp_cmap:
+        arrow_donor_font, arrow_donor_gname = jp_font, jp_cmap[0x25B6]
+    elif CALIBRATED_ARROW_CP in sym_cmap:
+        arrow_donor_font, arrow_donor_gname = sym_font, sym_cmap[CALIBRATED_ARROW_CP]
+    else:
+        raise ValueError("Symbols donor missing required U+25B6/U+25BA (▶/►)")
     arrow_glyph, arrow_metric = _calibrate_arrow_glyph(
-        sym_font, sym_cmap[CALIBRATED_ARROW_CP], cap_height, space_adv, dst_glyf
+        arrow_donor_font, arrow_donor_gname, cap_height, space_adv, dst_glyf
     )
     arrow_name = "sym_u25BA_cal"
     dst_glyf[arrow_name] = arrow_glyph
