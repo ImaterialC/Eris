@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <unordered_map>
 #include <utility>
 
@@ -350,7 +351,9 @@ struct Popup {
     Styles styles;
     std::string description;
     Rows rows, nativeRows;
-    int ticks = 0;
+    std::chrono::steady_clock::time_point layoutDeadline{};
+
+    bool LayoutPending() const { return layoutDeadline != std::chrono::steady_clock::time_point{}; }
     int probeCount = 0;
     bool sawSplit = false;
     bool driftRetried = false;
@@ -404,7 +407,7 @@ struct Popup {
         replacement.Reset();
         firstSplit.Reset();
         missing = "sample-missing";
-        ticks = 0;
+        layoutDeadline = {};
         probeCount = 0;
         sawSplit = false;
         driftRetried = false;
@@ -583,14 +586,14 @@ bool Rebuild(Object* controller, const Plan& plan) {
 }
 
 void TryLayout() {
-    if (!popup.ticks || busy || collecting) return;
+    if (!popup.LayoutPending() || busy || collecting) return;
     if (!Active() || !popup.OwnsList()) {
         popup.Clear();
         return;
     }
     if (popup.driftRetried) {
         busy = true;
-        popup.ticks = 0;
+        popup.layoutDeadline = {};
         auto plan = popup.firstPlan;
         plan.wrapBudget = std::max(120, static_cast<int>(std::floor((plan.layout.width - 8) / popup.driftScale)));
         Trace("wrap-width", plan.wrapBudget);
@@ -617,10 +620,10 @@ void TryLayout() {
         samePointer = input == current;
         break;
     }
-    if (!label && --popup.ticks) return;
+    if (!label && std::chrono::steady_clock::now() < popup.layoutDeadline) return;
 
     busy = true;
-    popup.ticks = 0;
+    popup.layoutDeadline = {};
     if (!label) {
         Trace(!live ? popup.missing : !equal ? "text-mismatch" : "panel-null", live);
     } else {
@@ -657,7 +660,7 @@ void Display(Object* self, Method method) {
         display(self, method);
     }
     collecting = false;
-    if (!popup.ticks) popup.Clear();
+    if (!popup.LayoutPending()) popup.Clear();
     else TryLayout();
 }
 
@@ -692,7 +695,8 @@ void Initialize(Object* self, Object* list, Method method) {
         return;
     }
     popup.nativeRows = popup.rows;
-    popup.ticks = 90;
+    // Panel callbacks can run several times per frame while the dialog opens.
+    popup.layoutDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     Trace("native-layout", checked.size());
 }
 
@@ -768,10 +772,10 @@ void PanelTick() {
     }
     if (popup.pendingDriftRebuild) {
         popup.pendingDriftRebuild = false;
-        popup.ticks = 1;
+        popup.layoutDeadline = std::chrono::steady_clock::now();
         return TryLayout();
     }
-    if (popup.ticks) TryLayout();
+    if (popup.LayoutPending()) TryLayout();
 }
 
 void Install() {
