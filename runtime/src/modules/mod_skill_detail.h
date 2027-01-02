@@ -9,7 +9,7 @@ struct SkillConfig {
 };
 
 namespace skill {
-constexpr int kDefaultFontSize = 20;
+constexpr int kDefaultFontSize = 17;
 
 bool EffectTitle(std::string_view title);
 std::string EffectKey(const std::vector<std::string>& lines);

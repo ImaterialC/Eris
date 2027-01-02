@@ -300,56 +300,26 @@ struct BoundRow {
     ui::DetailRow style;
 };
 
-// v330 consumes List<string> and creates a new List<PlateInfo> on every
-// Initialize. The TEXT tail preserves the input references after any tags.
-FieldOffset plateInfos, plateText;
-Il2CppClass* plateListClass;
-Il2CppClass* plateInfoClass;
-
-bool ResolvePlates(Il2CppClass* controller) {
-    if (!controller || !api::il2cpp_field_get_flags || !api::il2cpp_field_get_type ||
-        !api::il2cpp_class_from_type || !api::il2cpp_class_is_valuetype) return false;
-    auto instance = [](Il2CppClass* c, const char* name) {
-        auto f = api::il2cpp_class_get_field_from_name(c, name);
-        return f && !(api::il2cpp_field_get_flags(f) & 0x10) ? api::il2cpp_field_get_type(f) : nullptr;
-    };
-    auto fits = [](Il2CppClass* c, FieldOffset field) {
-        return field && field.offset % alignof(Object*) == 0 &&
-               field.offset + sizeof(Object*) <= api::il2cpp_class_instance_size(c);
-    };
-    auto type = instance(controller, "plateInfos");
-    if (!type) return false;
-    auto name = api::TypeName(type);
-    if (name != "System.Collections.Generic.List<Elements.PartsMonsterDetailTextController.PlateInfo>" &&
-        name != "System.Collections.Generic.List<Elements.PartsMonsterDetailTextController+PlateInfo>") return false;
-    plateInfos = metadata::TypedField(controller, "plateInfos", name.c_str());
-    if (!fits(controller, plateInfos) || plateInfos.offset == sizes.offset) return false;
-    plateListClass = api::il2cpp_class_from_type(type);
-    auto items = plateListClass ? instance(plateListClass, "_items") : nullptr;
-    auto array = items ? api::il2cpp_class_from_type(items) : nullptr;
-    plateInfoClass = array ? api::il2cpp_class_get_element_class(array) : nullptr;
-    constexpr auto text = "<Text>k__BackingField";
-    if (!plateInfoClass || api::il2cpp_class_is_valuetype(plateInfoClass) ||
-        !instance(plateInfoClass, text)) return false;
-    plateText = metadata::TypedField(plateInfoClass, text, "System.String");
-    return fits(plateInfoClass, plateText);
-}
-
-Object* InstalledPlates(Object* self, int headers, const std::vector<String*>& expected) {
-    if (!LiveController(self) || headers < 0 || expected.empty()) return nullptr;
-    auto list = Read<Object*>(self, plateInfos);
-    void* array = nullptr;
-    int n;
-    if (!list || list->klass != plateListClass ||
-        !metadata::ReadListHeader(list, plateInfoClass, &array, &n, nullptr) ||
-        n < headers || static_cast<size_t>(n - headers) != expected.size()) return nullptr;
-    auto items = static_cast<Object* const*>(metadata::ArrayData(array));
-    for (size_t i = 0; i < expected.size(); ++i) {
-        auto plate = items[headers + i];
-        if (!plate || plate->klass != plateInfoClass || Read<String*>(plate, plateText) != expected[i])
-            return nullptr;
+// Match the installed List<string> by identity, not by declaration order.
+FieldOffset InstalledField(Object* self, Object* list) {
+    FieldOffset result;
+    if (!LiveController(self) || !list || !api::il2cpp_class_get_fields || !api::il2cpp_field_get_flags ||
+        !api::il2cpp_field_get_type || !api::il2cpp_field_get_offset) return {};
+    const size_t bytes = api::il2cpp_class_instance_size(self->klass);
+    for (auto c = self->klass; c; c = api::il2cpp_class_get_parent(c)) {
+        void* it = nullptr;
+        while (auto f = api::il2cpp_class_get_fields(c, &it)) {
+            if ((api::il2cpp_field_get_flags(f) & 0x10) ||
+                api::TypeName(api::il2cpp_field_get_type(f)) != "System.Collections.Generic.List<System.String>") continue;
+            size_t offset = api::il2cpp_field_get_offset(f);
+            if (offset < sizeof(Object) || offset % alignof(Object*) || offset + sizeof(Object*) > bytes) continue;
+            FieldOffset candidate{offset, true};
+            if (Read<Object*>(self, candidate) != list) continue;
+            if (result) return {};
+            result = candidate;
+        }
     }
-    return list;
+    return result;
 }
 
 thread_local unsigned bindingEpoch = 0;
@@ -363,31 +333,27 @@ void TraceReflow(const char* event, int count = -1) {
 }
 
 struct RowBindings {
-    Weak controller, plates;
+    Weak controller, list;
+    FieldOffset field;
     std::shared_ptr<Root> original, tags;
     Method method = nullptr;
     int enemy = 0, unit = 0, headers = 0;
     unsigned generation = 0;
     bool failed = false;
-    std::vector<String*> native, installed;
+    std::vector<String*> native;
     std::vector<BoundRow> rows;
     int probeCount = 0;
 
-    bool Owns() {
+    bool Owns() const {
         auto owner = controller.handle ? api::il2cpp_gchandle_get_target(controller.handle) : nullptr;
-        auto current = InstalledPlates(owner, headers, installed);
-        // SetText can run synchronously inside Initialize, before it returns.
-        // Only the first verified installation may bind this epoch.
-        if (current && !plates.handle && trace.inInit) plates.reset(current);
-        return plates.matches(current);
+        return LiveController(owner) && field && list.matches(Read<Object*>(owner, field));
     }
 
     void clear() {
         auto old = std::exchange(rows, {});
         auto revision = controller.handle ? ++bindingEpoch : bindingEpoch;
         controller.reset();
-        plates.reset();
-        installed.clear();
+        list.reset();
         original.reset();
         tags.reset();
         native.clear();
@@ -516,6 +482,7 @@ struct Replacement {
     Method add;
     int count = 0;
     RowBindings pending;
+    std::vector<String*> expected;
     explicit Replacement(Il2CppClass* type)
         : list(api::il2cpp_object_new(type)), root(list),
           add(api::il2cpp_class_get_method_from_name(type, "Add", 1)) {}
@@ -526,7 +493,7 @@ struct Replacement {
         Root item(text);
         void* args[] = {text};
         if (!item.handle || !InvokeVoid(add, list, args)) return false;
-        pending.installed.push_back(text);
+        expected.push_back(text);
         ++count;
         if (style) {
             auto& row = pending.rows.emplace_back();
@@ -600,21 +567,20 @@ void RestoreNative() {
     auto self = api::il2cpp_gchandle_get_target(bindings.controller.handle);
     auto original = bindings.original, tags = bindings.tags;
     auto list = api::il2cpp_gchandle_get_target(original->handle);
-    auto plates = api::il2cpp_gchandle_get_target(bindings.plates.handle);
-    auto installed = std::move(bindings.installed);
+    auto installed = Read<Object*>(self, bindings.field);
+    const auto field = bindings.field;
     const auto method = bindings.method;
     const int enemy = bindings.enemy, unit = bindings.unit, headers = bindings.headers;
     auto native = std::move(bindings.native);
     auto revision = bindingEpoch + 1;
     bindings.clear();
-    if (revision != bindingEpoch || InstalledPlates(self, headers, installed) != plates) return;
+    if (revision != bindingEpoch || !LiveController(self) || Read<Object*>(self, field) != installed) return;
     if (!SameList(list, native)) {
         log::Warn("[Monster] Original rows changed, declining restore");
         return;
     }
     initialize(self, list, enemy, unit, tags ? api::il2cpp_gchandle_get_target(tags->handle) : nullptr, method);
-    if (revision != bindingEpoch) return;
-    if (!NativePitch(self, static_cast<int>(native.size()), headers) || !InstalledPlates(self, headers, native) ||
+    if (!NativePitch(self, static_cast<int>(native.size()), headers) || Read<Object*>(self, field) != list ||
         !SameList(list, native)) log::Warn("[Monster] Failed to restore native list");
 }
 
@@ -633,6 +599,8 @@ void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Metho
     }
     if (!translated) return TraceReflow("no-translated", trace.blockCount);
     auto label = api::il2cpp_gchandle_get_target(trace.sampleLabel.handle);
+    auto field = InstalledField(self, list);
+    if (!field) return TraceReflow("no-installed-field");
     ui::LabelScope measurement(label);
     RowPlan plan;
     if (const char* reason = plan.Prepare(label)) return TraceReflow(reason);
@@ -645,8 +613,6 @@ void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Metho
 
     Replacement out(list->klass);
     out.pending.native.assign(rows, rows + n);
-    auto originalPlates = InstalledPlates(self, headers, out.pending.native);
-    if (!originalPlates) return TraceReflow("plate-rows-mismatch");
     rows = out.pending.native.data();
     if (!out.root.handle || !out.add ||
         !InvokeVoid(api::il2cpp_class_get_method_from_name(list->klass, ".ctor", 0), out.list, nullptr))
@@ -665,18 +631,20 @@ void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Metho
     // The 28px centered widget extends 2px past its 24px slot. Leave one
     // native trailing slot only on scrolling lists, for clipping and outlines.
     if (out.count * 24 > 304 && !out.Append(api::Utf8ToString(" "))) return TraceReflow("append-pad-failed");
-    auto& pending = out.pending;
-    if (!measurement.Current() || !Active() || !SameList(out.list, pending.installed) ||
-        InstalledPlates(self, headers, pending.native) != originalPlates || !SameList(list, pending.native) ||
+    if (!measurement.Current() || !Active() || !SameList(out.list, out.expected) ||
+        !LiveController(self) || Read<Object*>(self, field) != list || !SameList(list, out.pending.native) ||
         plan.base.generation != unity::fonts::Generation()) return TraceReflow("pre-apply-guard-failed");
+    auto& pending = out.pending;
+    pending.field = field;
     pending.original = std::make_shared<Root>(list);
     if (tags) pending.tags = std::make_shared<Root>(tags);
+    pending.list.reset(out.list);
     pending.enemy = enemy;
     pending.unit = unit;
     pending.headers = headers;
     pending.method = method;
     pending.generation = plan.base.generation;
-    if (!pending.original->handle || (tags && !pending.tags->handle))
+    if (!pending.list.handle || !pending.original->handle || (tags && !pending.tags->handle))
         return TraceReflow("handle-alloc-failed");
     pending.controller.reset(self);
     if (!pending.controller.handle) return TraceReflow("controller-handle-failed");
@@ -684,7 +652,7 @@ void Reflow(Object* self, Object* list, int enemy, int unit, Object* tags, Metho
     auto revision = ++bindingEpoch;
     initialize(self, out.list, enemy, unit, tags, method);
     if (revision != bindingEpoch) return;
-    if (!bindings.Owns() || bindings.failed || !Active() || !SameList(out.list, bindings.installed) ||
+    if (!bindings.Owns() || bindings.failed || !Active() || !SameList(out.list, out.expected) ||
         !NativePitch(self, out.count, headers)) {
         TraceReflow(bindings.failed ? "rollback-commit-failed" : "rollback-post-init", out.count);
         RestoreNative();
@@ -869,8 +837,10 @@ void SetText(Object* self, String* text, Method method) {
                     metadata::GetUnityCachedPtr(self) != identity || Read<Object*>(self, detailText) != label ||
                     match >= bindings.rows.size() || !bindings.rows[match].label.matches(label) ||
                     !bindings.rows[match].plate.matches(self)) return false;
-                return index >= 0 && static_cast<size_t>(index) < bindings.installed.size() &&
-                       bindings.installed[index] == text;
+                int n;
+                const char* reason = nullptr;
+                auto items = Items<String*>(api::il2cpp_gchandle_get_target(bindings.list.handle), n, reason);
+                return items && index >= 0 && index < n && items[index] == text;
             };
             auto result = ui::CommitDetailRow(label, *guard, expected, style, owns);
             if (revision != bindingEpoch || result.superseded) return;
@@ -1197,7 +1167,7 @@ void InstallProbe(std::string_view traceFileContent, bool traceEnabled) {
     sizes = metadata::TypedField(controller, "plateSizeList", "System.Collections.Generic.List<System.Int32>");
     if (sizes && (sizes.offset % alignof(Object*) ||
                   sizes.offset + sizeof(Object*) > api::il2cpp_class_instance_size(controller))) sizes = {};
-    metricsReady = ResolveMetrics() && detailText && sizes && ResolvePlates(controller);
+    metricsReady = ResolveMetrics() && detailText && sizes;
     if (!metricsReady) {
         log::Warn("[Monster] Missing metrics or managed list support, keeping original rows.");
         if (!diagnostics) return;
