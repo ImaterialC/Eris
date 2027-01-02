@@ -162,7 +162,7 @@ bool ContainsJapanese(std::string_view utf8) {
     const std::u16string u16 = Utf8ToUtf16(utf8);
     for (char16_t ch : u16) {
         if ((ch >= 0x3040 && ch <= 0x309F) ||  // Hiragana
-            (ch >= 0x30A0 && ch <= 0x30FF) ||  // Katakana
+            (ch >= 0x30A0 && ch <= 0x30FF && ch != 0x30FB) ||  // Katakana except middle dot
             (ch >= 0x3400 && ch <= 0x4DBF) ||  // CJK Unified Ideographs Extension A
             (ch >= 0x4E00 && ch <= 0x9FFF) ||  // CJK Unified Ideographs
             (ch >= 0xFF66 && ch <= 0xFF9F)) {  // Halfwidth Katakana
