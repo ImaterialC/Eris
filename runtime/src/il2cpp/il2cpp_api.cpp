@@ -57,6 +57,8 @@ decltype(il2cpp_field_get_flags) il2cpp_field_get_flags = nullptr;
 decltype(il2cpp_field_static_get_value) il2cpp_field_static_get_value = nullptr;
 decltype(il2cpp_field_get_type) il2cpp_field_get_type = nullptr;
 decltype(il2cpp_class_from_type) il2cpp_class_from_type = nullptr;
+decltype(il2cpp_class_get_type) il2cpp_class_get_type = nullptr;
+decltype(il2cpp_type_get_object) il2cpp_type_get_object = nullptr;
 static decltype(il2cpp_class_from_type) il2cpp_class_from_il2cpp_type = nullptr;
 decltype(il2cpp_gc_wbarrier_set_field) il2cpp_gc_wbarrier_set_field = nullptr;
 decltype(il2cpp_gchandle_get_target) il2cpp_gchandle_get_target = nullptr;
@@ -137,6 +139,8 @@ bool Init(void* libil2cppHandle) {
         {"il2cpp_field_get_type", reinterpret_cast<void**>(&il2cpp_field_get_type), false},
         {"il2cpp_class_from_il2cpp_type", reinterpret_cast<void**>(&il2cpp_class_from_il2cpp_type), false},
         {"il2cpp_class_from_type", reinterpret_cast<void**>(&il2cpp_class_from_type), false},
+        {"il2cpp_class_get_type", reinterpret_cast<void**>(&il2cpp_class_get_type), false},
+        {"il2cpp_type_get_object", reinterpret_cast<void**>(&il2cpp_type_get_object), false},
         {"il2cpp_gc_wbarrier_set_field", reinterpret_cast<void**>(&il2cpp_gc_wbarrier_set_field), false},
         {"il2cpp_gchandle_get_target", reinterpret_cast<void**>(&il2cpp_gchandle_get_target), false},
         {"il2cpp_gchandle_new_weakref", reinterpret_cast<void**>(&il2cpp_gchandle_new_weakref), false},

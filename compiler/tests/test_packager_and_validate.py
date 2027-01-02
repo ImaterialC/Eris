@@ -148,3 +148,48 @@ def test_validator_rejects_protected_action_column_19(tmp_path: Path, table: str
     errors = validate_pack(pack_dir, schema_path=SCHEMA_PATH)
     assert any("Protected or invalid action cell" in e and table in e for e in errors), errors
     assert not any("unit_enemy_data" in e or "const_text.json" in e for e in errors), errors
+
+
+def test_boss_skill_templates_preserve_tokens(tmp_path: Path) -> None:
+    from eris_compiler.builders.master import build_master
+    from eris_compiler.xunity_parser import parse_translation_corpus
+
+    text = tmp_path / "Text"
+    text.mkdir()
+    (text / "Enemies.txt").write_text(
+        "【スキル１】\\n・前から敵２体に魔法ダメージ\\n・前から敵２体に火傷（必中）="
+        "[Skill 1]\\n► Deals magic damage\\n► Burns enemies\n"
+        "【スキル４】\\n・前から敵１体に物理／魔法ダメージ="
+        "[Skill 4]\\n► Deals physical/magic damage\n",
+        encoding="utf-8",
+    )
+    corpus = parse_translation_corpus(tmp_path)
+    source = {"skill_data": {
+        "1": {"46": "{disp_order=2}【スキル{0}】\n・前から敵２体に魔法ダメージ\n・前から敵２体に火傷（必中）"},
+        "2": {"46": "{disp_order=3}【スキル{0}】\n・前から敵１体に物理／魔法ダメージ"},
+    }}
+    build_master(source, {}, set(), corpus, corpus.build_regex_matcher(), tmp_path / "out")
+    master = json.loads((tmp_path / "out/master.json").read_text(encoding="utf-8"))
+    assert master["skill_data"]["1"]["46"] == "{disp_order=2}[Skill {0}]\n► Deals magic damage\n► Burns enemies"
+    assert master["skill_data"]["2"]["46"] == "{disp_order=3}[Skill {0}]\n► Deals physical/magic damage"
+
+
+def test_boss_skill_direct_union_burst_hit_keeps_disp_order(tmp_path: Path) -> None:
+    from eris_compiler.builders.master import build_master
+    from eris_compiler.xunity_parser import parse_translation_corpus
+
+    corpus = parse_translation_corpus(tmp_path)
+    corpus.master_map.update({
+        "{disp_order=1}【ユニオンバースト】\n・敵全体に魔法ダメージ": "[Union Burst]\n► Deals magic damage",
+        "{disp_order=2}【別の必殺技】": "{disp_order=2}",
+    })
+    source = {"skill_data": {
+        "direct": {"46": "{disp_order=1}【ユニオンバースト】\n・敵全体に魔法ダメージ"},
+        "prefix_only": {"46": "{disp_order=2}【別の必殺技】"},
+    }}
+    build_master(source, {}, set(), corpus, corpus.build_regex_matcher(), tmp_path / "out")
+    master = json.loads((tmp_path / "out/master.json").read_text(encoding="utf-8"))
+    assert master["skill_data"]["direct"]["46"] == (
+        "{disp_order=1}[Union Burst]\n► Deals magic damage"
+    )
+    assert "prefix_only" not in master["skill_data"]

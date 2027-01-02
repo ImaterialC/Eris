@@ -57,7 +57,7 @@ int main() {
             "131100307": { "20": "Bind Success" }
         },
         "enemy_comment_override": { "1001": { "1": "►Boss comment" } },
-        "skill_data": { "2001": { "46": "First line\nSecond line" } }
+        "skill_data": { "2001": { "46": "First line\nSecond line" }, "2002": { "46": "{disp_order=2}[Skill {0}]\n► Deals magic damage" } }
     })");
     WriteFile(transDir / "master/labyrinth_skill_action_replace.json", R"({
         "9001": { "019": "LEAKED_LABYRINTH_ACTION" },
@@ -116,6 +116,22 @@ int main() {
     assert(store.TranslateMasterDB("labyrinth_skill_action_replace", "9002", 20, out) && out == "Kept Col 20");
     assert(store.TranslateMasterDB("enemy_comment_override", "1001", 1, out) && out == u8"►Boss comment");
     assert(store.TranslateMasterDB("skill_data", "2001", 46, out) && out == "First line\nSecond line");
+    assert(store.IsMonsterTranslation("[Skill {0}]", true));
+    assert(store.IsMonsterTranslation("[Skill {0}]", false));
+    assert(store.IsMonsterTranslation(u8"► Deals magic damage", true));
+    for (int i = 1; i <= 10; ++i) {
+        const auto heading = "[Skill " + std::to_string(i) + "]";
+        assert(store.IsMonsterTranslation(heading, false));
+        assert(!store.IsMonsterTranslation(heading, true));
+    }
+    for (const auto* heading : {u8"[Skill １]", u8"[Skill ２]", u8"[Skill ３]", u8"[Skill ４]",
+                                u8"[Skill ５]", u8"[Skill ６]", u8"[Skill ７]", u8"[Skill ８]", u8"[Skill ９]"}) {
+        assert(store.IsMonsterTranslation(heading, false));
+        assert(!store.IsMonsterTranslation(heading, true));
+    }
+    assert(!store.IsMonsterTranslation("[Skill 2] unrelated", false));
+    assert(store.IsMonsterTranslation(u8"►Boss comment", false));
+    assert(!store.IsMonsterTranslation(u8"►Boss comment", true));
     assert(store.GetMasterTableOverlays().size() == 1);
 
     // 2. ConstText + kana collation exclusion

@@ -62,9 +62,30 @@ struct TextSetting {
 // Strips Priconne transient NGUI animation parent segments (WidgetOff, ViewSlideIn_*, etc.).
 std::string StripTransitionNodes(std::string_view path);
 
+struct WidgetBox {
+    float x = 0.0f;
+    float y = 0.0f;
+    int width = 0;
+    int height = 0;
+    int pivot = 4;               // NGUI UIWidget.Pivot (0..8)
+    bool isDynamicLabel = false; // ResizeFreely(2) or tiny (w<=16) sibling UILabel
+};
+
+struct InnerSpanResult {
+    int width = 0;        // 0 if no safe expansion
+    float offsetX = 0.0f; // 0 for non-Center pivots or allowRecenter == false
+};
+
+// Pure geometry solver for container-aware button/pill/badge label expansion.
+InnerSpanResult ComputeInnerSpan(const WidgetBox& label,
+                                 const WidgetBox& bg,
+                                 const std::vector<WidgetBox>& obstacles,
+                                 bool allowRecenter);
+
 // Called only for translated NGUI labels. Explicit layout rules take priority.
 bool FitTranslatedLabel(TextSetting& setting, std::string_view path, int width, int height,
-                        int overflow, int maxLines);
+                        int overflow, int maxLines,
+                        int containerWidth = 0, float containerOffsetX = 0.0f);
 
 class TextSettings {
 public:

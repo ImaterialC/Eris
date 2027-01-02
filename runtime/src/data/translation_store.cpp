@@ -84,6 +84,17 @@ std::string FinishMutDoc(yyjson_mut_doc* doc) {
     return out;
 }
 
+std::string_view StripDispOrderPrefix(std::string_view s) {
+    constexpr std::string_view kPrefix = "{disp_order=";
+    if (s.size() <= kPrefix.size() + 1 || s.substr(0, kPrefix.size()) != kPrefix) return s;
+    size_t i = kPrefix.size();
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+    if (i > kPrefix.size() && i < s.size() && s[i] == '}') {
+        s.remove_prefix(i + 1);
+    }
+    return s;
+}
+
 }  // namespace
 
 TranslationStore& TranslationStore::Instance() {
@@ -251,7 +262,11 @@ bool TranslationStore::LoadMasterJson(std::string_view jsonText, std::string* ou
                 // MasterDB can be cached long before a dialog opens. Keep whole-block
                 // provenance separate from the short-lived, general UI output ring.
                 if (tableName == "skill_data" && colIdx == 46) {
-                    std::string_view skill = insIt->second;
+                    std::string_view rawSkill = insIt->second;
+                    std::string_view skill = StripDispOrderPrefix(rawSkill);
+                    if (skill.size() != rawSkill.size()) {
+                        monsterSkills_.insert(utf::HashFnv1a64(rawSkill));
+                    }
                     monsterSkills_.insert(utf::HashFnv1a64(skill));
                     // Boss skills are split on LF by the game before the wrapper.
                     while (!skill.empty()) {
@@ -1079,12 +1094,25 @@ bool TranslationStore::IsMonsterTranslation(std::string_view block, bool skill) 
     if (monsterSkills_.count(hash) || (!skill && monsterComments_.count(hash))) return true;
     // Boss skill headings expand {0} before splitting. Do not replace numbers
     // in damage values, durations, or other unrelated prose.
-    if (!skill && block.substr(0, 7) == "[Skill ") {
-        for (auto digit : {"1", "2", "3", "4", u8"１", u8"２", u8"３", u8"４"}) {
-            auto len = std::string_view(digit).size();
-            if (block.substr(7, len) != digit || block.substr(7 + len, 1) != "]") continue;
+    if (!skill && block.size() > 8 && block.substr(0, 7) == "[Skill ") {
+        size_t pos = 7;
+        while (pos < block.size()) {
+            const unsigned char c = static_cast<unsigned char>(block[pos]);
+            if (c >= '0' && c <= '9') {
+                ++pos;
+            } else if (pos + 2 < block.size() &&
+                       static_cast<unsigned char>(block[pos]) == 0xEF &&
+                       static_cast<unsigned char>(block[pos + 1]) == 0xBC &&
+                       static_cast<unsigned char>(block[pos + 2]) >= 0x90 &&
+                       static_cast<unsigned char>(block[pos + 2]) <= 0x99) {
+                pos += 3; // UTF-8 fullwidth digit '０'..'９' (U+FF10..U+FF19)
+            } else {
+                break;
+            }
+        }
+        if (pos > 7 && pos < block.size() && block[pos] == ']') {
             std::string pattern(block);
-            pattern.replace(7, len, "{0}");
+            pattern.replace(7, pos - 7, "{0}");
             if (monsterSkills_.count(utf::HashFnv1a64(pattern))) return true;
         }
     }
