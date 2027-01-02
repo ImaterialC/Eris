@@ -1,5 +1,7 @@
 #pragma once
 
+#include "hooks/ui_hook.h"
+
 #include "core/logger.h"
 #include "core/utf.h"
 #include "il2cpp/metadata_resolver.h"
@@ -62,7 +64,7 @@ Binding Candidate(Il2CppClass* owner, const char* name, const char* ret,
 }
 
 inline FieldOffset panel, clip, clipSoftness, useFloat, floatX, floatY, characterWidth, fontStyle, pivot;
-inline FieldOffset finalFontSize, printedSizeField, keepCrisp, uiFontPixelSize;
+inline FieldOffset finalFontSize;
 inline Method requestCharacters, characterInfo, getPrintedSize, getObjName;
 inline Object* (*getTransformFn)(Object*, const void*) = nullptr;
 inline Object* (*getParentFn)(Object*, const void*) = nullptr;
@@ -74,7 +76,6 @@ inline bool ResolveMetrics() {
     auto widget = api::GetClass("Assembly-CSharp.dll", "", "UIWidget");
     auto label = api::GetClass("Assembly-CSharp.dll", "", "UILabel");
     auto uiPanel = api::GetClass("Assembly-CSharp.dll", "", "UIPanel");
-    auto uiFont = api::GetClass("Assembly-CSharp.dll", "", "UIFont");
     pivot = metadata::TypedField(widget, "mPivot", "UIWidget+Pivot");
     if (!pivot) pivot = metadata::TypedField(widget, "mPivot", "UIWidget.Pivot");
     panel = metadata::TypedField(widget, "panel", "UIPanel");
@@ -84,10 +85,6 @@ inline bool ResolveMetrics() {
     floatX = metadata::TypedField(label, "mFloatSpacingX", "System.Single");
     floatY = metadata::TypedField(label, "mFloatSpacingY", "System.Single");
     finalFontSize = metadata::TypedField(label, "mFinalFontSize", "System.Int32");
-    printedSizeField = metadata::TypedField(label, "mPrintedSize", "System.Int32");
-    keepCrisp = metadata::TypedField(label, "keepCrispWhenShrunk", "UILabel+Crispness");
-    if (!keepCrisp) keepCrisp = metadata::TypedField(label, "keepCrispWhenShrunk", "UILabel.Crispness");
-    uiFontPixelSize = metadata::TypedField(uiFont, "mPixelSize", "System.Single");
     getPrintedSize = api::Resolve(label, "get_printedSize", false, "UnityEngine.Vector2", {});
     getObjName = api::Resolve(api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Object"),
                               "get_name", false, "System.String", {});
@@ -110,17 +107,18 @@ inline bool ResolveMetrics() {
     characterWidth = metadata::TypedField(ci, "width", "System.Single");
     uint32_t alignment = 0;
     int bytes = ci && api::il2cpp_class_value_size ? api::il2cpp_class_value_size(ci, &alignment) : 0;
-    return characterWidth && bytes > 0 && bytes <= 128 && alignment <= 16 &&
+    return finalFontSize && fontStyle && getPrintedSize && characterWidth && bytes > 0 && bytes <= 128 && alignment <= 16 &&
         characterWidth.offset + sizeof(float) <= sizeof(Object) + static_cast<size_t>(bytes) &&
         panel && clip && useFloat && floatX && floatY &&
         l.uiLabel_fontSize && l.uiLabel_alignment && l.uiLabel_maxLineCount && l.uiLabel_overflow &&
+        l.uiLabel_spacingX && l.uiLabel_spacingY && l.uiLabel_overflowEllipsis &&
         l.uiLabel_shouldBeProcessed && l.uiWidget_width && l.uiWidget_height &&
         hasCharacter && requestCharacters && characterInfo && api::il2cpp_object_new &&
         api::il2cpp_runtime_invoke && api::il2cpp_object_unbox && api::il2cpp_gchandle_new &&
         api::il2cpp_class_get_method_from_name;
 }
 
-inline Object* StockFont(Object* label) {
+inline Object* DisplayedFont(Object* label) {
     const auto& l = metadata::Layout();
     // Do not call UIFont.get_dynamicFont. The getter can replace the font.
     auto direct = Read<Object*>(label, l.uiLabel_trueTypeFont);
@@ -168,7 +166,8 @@ inline bool ComputePanelRelativeX(Object* label, Object* targetPanel, float& out
     return false;
 }
 
-inline void EmitDetailProbe(const char* tag, Object* label, int writtenSize, int measuredSum) {
+inline void EmitDetailProbe(const char* tag, Object* label, const ui::DetailRow& style,
+                            const ui::RowResult& result, size_t row, int pass) {
     if (log::GetLevel() != log::Level::Debug || !metadata::IsUnityObjectAlive(label)) return;
     static thread_local bool probing = false;
     if (probing) return;
@@ -189,41 +188,12 @@ inline void EmitDetailProbe(const char* tag, Object* label, int writtenSize, int
             faceName = api::StringToUtf8(s);
         }
     }
-    const int finalSz = finalFontSize ? Read<int>(label, finalFontSize, -1) : -1;
-    const int printedSz = printedSizeField ? Read<int>(label, printedSizeField, -1) : -1;
-    const int st = fontStyle ? Read<int>(label, fontStyle, -1) : -1;
-    const int crisp = keepCrisp ? Read<int>(label, keepCrisp, -1) : -1;
-    const int uifontDef = (metadata::IsUnityObjectAlive(bitmap) && l.uiFont_dynamicFontSize)
-                              ? Read<int>(bitmap, l.uiFont_dynamicFontSize, -1)
-                              : -1;
-    const float uifontPx = (metadata::IsUnityObjectAlive(bitmap) && uiFontPixelSize)
-                               ? Read<float>(bitmap, uiFontPixelSize, -1.0f)
-                               : -1.0f;
-    const int w = Read<int>(label, l.uiWidget_width, -1);
-    const int pv = pivot ? Read<int>(label, pivot, -1) : -1;
-    float posX = 0.0f, scaleX = 1.0f;
-    if (getTransformFn && getLocalPosFn && getLocalScaleFn) {
-        if (auto* tr = getTransformFn(label, nullptr); metadata::IsUnityObjectAlive(tr)) {
-            posX = getLocalPosFn(tr, nullptr).x;
-            scaleX = getLocalScaleFn(tr, nullptr).x;
-        }
-    }
-    float nguiW = -1.0f;
-    if (getPrintedSize && api::il2cpp_runtime_invoke && api::il2cpp_object_unbox) {
-        Object* err = nullptr;
-        auto* box = api::il2cpp_runtime_invoke(getPrintedSize, label, nullptr, &err);
-        if (!err && box) {
-            if (auto* raw = static_cast<const Vec2*>(api::il2cpp_object_unbox(box)); raw && std::isfinite(raw->x)) {
-                nguiW = raw->x;
-            }
-        }
-    }
-    log::Debug("[SkillProbe] tag=%s face=%s written=%d final=%d printed=%d style=%d crisp=%d "
-               "bitmap=%p uifontDefault=%d uifontPx=%.3f scaleX=%.3f w=%d pivot=%d x=%.1f "
-               "measured=%d ngui=%.1f",
-               tag, faceName.c_str(), writtenSize, finalSz, printedSz, st, crisp,
-               static_cast<void*>(bitmap), uifontDef, uifontPx, scaleX, w, pv, posX,
-               measuredSum, nguiW);
+    log::Debug("[SkillProbe] tag=%s row=%zu pass=%d role=%s generation=%u planned=%p actual=%p "
+               "face=%s written=%d requested=%d final=%d overflow=%d w=%d measured=%d printed=%.2f",
+               tag, row, pass, style.role, style.generation, style.face, static_cast<void*>(face),
+               faceName.c_str(), Read<int>(label, l.uiLabel_fontSize), style.setting.fontSize,
+               result.finalSize, Read<int>(label, l.uiLabel_overflow), Read<int>(label, l.uiWidget_width),
+               style.measuredWidth, result.printedWidth);
 }
 
 // Unity returns an unboxed CharacterInfo through an out parameter. Field offsets

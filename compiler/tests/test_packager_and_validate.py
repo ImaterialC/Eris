@@ -108,3 +108,43 @@ def test_validator_rejects_tampered_overflow_and_msprites(tmp_path: Path) -> Non
     errors = validate_pack(pack_dir, schema_path=SCHEMA_PATH)
     assert any("SHA-256 mismatch" in e for e in errors)
     assert any("empty overflow string" in e for e in errors)
+
+
+@pytest.mark.parametrize("table,col", [
+    ("skill_action", "19"),
+    ("labyrinth_skill_action_replace", "019"),
+])
+def test_validator_rejects_protected_action_column_19(tmp_path: Path, table: str, col: str) -> None:
+    assert generate_contract_fixture(tmp_path, schema_path=SCHEMA_PATH) == []
+    pack_dir = tmp_path / "pack"
+    manifest_path = pack_dir / "eris-pack.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tier = manifest["tiers"]["core"]
+    archive = pack_dir / tier["archive"]
+    with zipfile.ZipFile(archive, "r") as src:
+        files = {name: src.read(name) for name in src.namelist()}
+
+    master_obj = json.loads(files["master.json"].decode("utf-8"))
+    master_obj[table] = {"123300102": {col: "Plain non-bullet text"}}
+    master_obj["unit_enemy_data"] = {"1001": {"12": "►Boss comment"}}
+    files["master.json"] = json.dumps(master_obj, ensure_ascii=False).encode("utf-8")
+
+    const_obj = json.loads(files["const_text.json"].decode("utf-8"))
+    const_obj["999999"] = "►Const bullet"
+    files["const_text.json"] = json.dumps(const_obj, ensure_ascii=False).encode("utf-8")
+
+    checksums = json.loads(files[tier["checksums_file"]].decode("utf-8"))
+    checksums["master.json"] = hashlib.sha256(files["master.json"]).hexdigest()
+    checksums["const_text.json"] = hashlib.sha256(files["const_text.json"]).hexdigest()
+    files[tier["checksums_file"]] = json.dumps(checksums).encode("utf-8")
+
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as dst:
+        for path, data in files.items():
+            dst.writestr(path, data)
+    tier.update(file_count=len(files), size_bytes=archive.stat().st_size,
+                sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    errors = validate_pack(pack_dir, schema_path=SCHEMA_PATH)
+    assert any("Protected or invalid action cell" in e and table in e for e in errors), errors
+    assert not any("unit_enemy_data" in e or "const_text.json" in e for e in errors), errors

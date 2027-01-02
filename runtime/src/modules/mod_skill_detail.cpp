@@ -71,7 +71,7 @@ monster::Layout Fit(int viewport, int size, float spacingY) {
 }
 
 std::vector<Row> Wrap(std::u16string_view source, int width, const Prepare& prepare,
-                      const monster::Measure& measure) {
+                      const monster::Measure& measure, const Prepare& prepareBase) {
     std::vector<Row> rows;
     if (source.empty() || width <= 0) return {};
     for (;;) {
@@ -81,7 +81,9 @@ std::vector<Row> Wrap(std::u16string_view source, int width, const Prepare& prep
         if (line.empty()) {
             rows.push_back({u" ", true, 0});
         } else {
-            const bool stock = !prepare(false, line);
+            const auto face = prepare(false, line) ? Face::Named :
+                              prepareBase && prepareBase(false, line) ? Face::Base : Face::Stock;
+            const bool stock = face == Face::Stock;
             if (stock && !prepare(true, line)) return {};
             auto chunks = monster::Wrap(line, false, u"►", width, measure, u'►', true);
             if (chunks.empty()) return {};
@@ -91,7 +93,7 @@ std::vector<Row> Wrap(std::u16string_view source, int width, const Prepare& prep
                     const int adv = measure(ch);
                     if (adv > 0) sum += adv;
                 }
-                rows.push_back({std::move(chunk.text), stock, sum});
+                rows.push_back({std::move(chunk.text), stock, sum, face});
             }
         }
         if (rows.size() > 512) return {};

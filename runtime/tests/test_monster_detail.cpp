@@ -89,6 +89,10 @@ int main() {
     assert(SelectMarker(u"•", [](char16_t c) { return c == u'►'; }) == u"►");
     assert(SelectMarker(u"►", [](char16_t c) { return c < 128; }) == u">");
     assert(SelectMarker(u"►", [](char16_t) { return false; }).empty());
+    // Named -> base -> stock fallback: missing bullet falls back cleanly to ASCII '>'.
+    auto fallbackRows = Wrap(u"► First line wraps cleanly", true, u"►", 10, unit, u'>');
+    assert(fallbackRows.size() >= 2 && fallbackRows[0].text.rfind(u"> ", 0) == 0);
+    assert(fallbackRows[1].text.rfind(u"  ", 0) == 0);
     assert(Wrap(u"word", false, u"*", 8, [](char16_t) { return 0; }).empty());
 
     auto layout = Fit(566, 600, 26, 3);

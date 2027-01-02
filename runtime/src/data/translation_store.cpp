@@ -238,6 +238,9 @@ bool TranslationStore::LoadMasterJson(std::string_view jsonText, std::string* ou
                 char* endPtr = nullptr;
                 long colIdx = std::strtol(colStr.c_str(), &endPtr, 10);
                 if (endPtr == colStr.c_str()) continue;
+                // Old core packs and optional shards can translate fragments before assembly.
+                if (static_cast<int32_t>(colIdx) == 19 &&
+                    (tableName == "skill_action" || tableName == "labyrinth_skill_action_replace")) continue;
 
                 std::string text = text::FixLiteralEscapes(
                     std::string_view(yyjson_get_str(textVal), yyjson_get_len(textVal)));

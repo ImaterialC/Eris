@@ -44,6 +44,18 @@ bool ParseCoverageJson(std::string_view jsonText,
 void Init();
 void Reload();
 void EnsureLoaded();
+unsigned Generation();
+bool Loading();
+bool IsCustom(void* face);
+bool IsComposite(void* face);
+
+// Named and default faces are tried in this order, before the label's own stock.
+struct Candidates {
+    void* named = nullptr;
+    void* base = nullptr;
+    unsigned generation = 0;
+};
+Candidates Select(const std::string& name, bool translated);
 
 bool HasCustomFont();
 void* GetDefaultFont();

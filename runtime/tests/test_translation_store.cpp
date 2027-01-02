@@ -51,7 +51,17 @@ int main() {
     // Prepare miniature multi-script translation pack on disk.
     const fs::path transDir = tmpDir / "translations";
     WriteFile(transDir / "master.json", R"({
-        "unit_data": { "100101": { "1": "Hiyori" } }
+        "unit_data": { "100101": { "1": "Hiyori" } },
+        "skill_action": {
+            "123300102": { "19": "LEAKED_ACTION" },
+            "131100307": { "20": "Bind Success" }
+        },
+        "enemy_comment_override": { "1001": { "1": "►Boss comment" } },
+        "skill_data": { "2001": { "46": "First line\nSecond line" } }
+    })");
+    WriteFile(transDir / "master/labyrinth_skill_action_replace.json", R"({
+        "9001": { "019": "LEAKED_LABYRINTH_ACTION" },
+        "9002": { "20": "Kept Col 20" }
     })");
     WriteFile(transDir / "master_tables.json", R"({
         "v1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
@@ -100,6 +110,12 @@ int main() {
     // 1. MasterDB + extensible master_tables.json overlay
     std::string out;
     assert(store.TranslateMasterDB("unit_data", "100101", 1, out) && out == "Hiyori");
+    assert(!store.TranslateMasterDB("skill_action", "123300102", 19, out));
+    assert(store.TranslateMasterDB("skill_action", "131100307", 20, out) && out == "Bind Success");
+    assert(!store.TranslateMasterDB("labyrinth_skill_action_replace", "9001", 19, out));
+    assert(store.TranslateMasterDB("labyrinth_skill_action_replace", "9002", 20, out) && out == "Kept Col 20");
+    assert(store.TranslateMasterDB("enemy_comment_override", "1001", 1, out) && out == u8"►Boss comment");
+    assert(store.TranslateMasterDB("skill_data", "2001", 46, out) && out == "First line\nSecond line");
     assert(store.GetMasterTableOverlays().size() == 1);
 
     // 2. ConstText + kana collation exclusion
