@@ -105,6 +105,7 @@ GetChildCountFn p_Transform_get_childCount = nullptr;
 GetChildFn p_Transform_GetChild = nullptr;
 const MethodInfo* rowSetPosition = nullptr;
 const MethodInfo* labelMarkChanged = nullptr;
+const MethodInfo* widgetMarkChanged = nullptr;
 const MethodInfo* setFace = nullptr;
 const MethodInfo* activeEnabled = nullptr;
 const MethodInfo* goGetComponentByType = nullptr;
@@ -290,13 +291,24 @@ void FlushLabelOuter(Il2CppObject* label, void* identity,
                      std::vector<std::function<void()>>& offsets,
                      bool rebindFont, bool dirty);
 
-bool MarkChanged(Il2CppObject* label) {
-    if (!labelMarkChanged || !api::il2cpp_runtime_invoke || !metadata::IsUnityObjectAlive(label)) return false;
+bool IsSubclassOf(Il2CppClass* klass, Il2CppClass* base);
+
+bool MarkWidgetChanged(Il2CppObject* widget) {
+    if (!api::il2cpp_runtime_invoke || !metadata::IsUnityObjectAlive(widget) || !widget->klass) return false;
+    // runtime_invoke calls the supplied implementation directly. UILabel's override
+    // writes mShouldBeProcessed beyond the end of the header's UISprite.
+    const bool isLabel = widget->klass == metadata::Layout().customUILabelClass ||
+                         IsSubclassOf(widget->klass, g_uiLabelClass);
+    if (!isLabel && !IsSubclassOf(widget->klass, g_uiWidgetClass)) return false;
+    const MethodInfo* method = isLabel ? labelMarkChanged : widgetMarkChanged;
+    if (!method) return false;
     Il2CppObject* error = nullptr;
-    api::il2cpp_runtime_invoke(labelMarkChanged, label, nullptr, &error);
+    api::il2cpp_runtime_invoke(method, widget, nullptr, &error);
     if (error) {
-        static std::once_flag warned;
-        std::call_once(warned, [] { log::Warn("[Layout] invoke_failed=UILabel.MarkAsChanged"); });
+        static std::once_flag labelWarned, widgetWarned;
+        std::call_once(isLabel ? labelWarned : widgetWarned, [isLabel] {
+            log::Warn("[Layout] invoke_failed=%s.MarkAsChanged", isLabel ? "UILabel" : "UIWidget");
+        });
     }
     return !error;
 }
@@ -931,7 +943,7 @@ void FlushLabelOuter(Il2CppObject* label, void* identity,
 
     if (dirty && !invokedFace && identity == metadata::GetUnityCachedPtr(label)) {
         LabelScope guard(label);
-        MarkChanged(label);
+        MarkWidgetChanged(label);
     }
 }
 
@@ -2061,9 +2073,9 @@ void Hook_PartsHeader_SetTitleText(Il2CppObject* self, Il2CppString* rawTitle, c
         *L.uiLabel_overflow.Ptr<int32_t>(title2Lbl) = snap.origTitle2Overflow;
         *L.uiWidget_width.Ptr<int32_t>(underLine) = snap.origUnderLineWidth;
         InvokeUpdateAnchors(title2Lbl);
-        MarkChanged(titleLbl);
-        MarkChanged(title2Lbl);
-        MarkChanged(underLine);
+        MarkWidgetChanged(titleLbl);
+        MarkWidgetChanged(title2Lbl);
+        MarkWidgetChanged(underLine);
     };
 
     const auto cfg = config::Snapshot();
@@ -2150,7 +2162,7 @@ void Hook_PartsHeader_SetTitleText(Il2CppObject* self, Il2CppString* rawTitle, c
     } else if (o_UILabel_set_text) {
         o_UILabel_set_text(titleLbl, emptyStr, nullptr);
     }
-    MarkChanged(titleLbl);
+    MarkWidgetChanged(titleLbl);
 
     // 2. Cap TitleLabel_2nd rightAnchor.absolute & underLine clear of SlideRight HUD (min_gx = -114.0).
     //    PartsBackButton: TitleLabel gx=-555, underLine gx=-560 -> maxTitleW=395, maxUnderLineW=430.
@@ -2207,7 +2219,7 @@ void Hook_PartsHeader_SetTitleText(Il2CppObject* self, Il2CppString* rawTitle, c
     const int32_t minUnderLineW = std::min<int32_t>(snap.origUnderLineWidth > 0 ? snap.origUnderLineWidth : 160, 160);
     const int32_t desiredUlW = leftOff + static_cast<int32_t>(std::ceil(printedW)) + rightOff;
     *L.uiWidget_width.Ptr<int32_t>(underLine) = std::clamp<int32_t>(desiredUlW, minUnderLineW, maxUnderLineW);
-    MarkChanged(underLine);
+    MarkWidgetChanged(underLine);
 }
 
 void Hook_UIText_set_text(Il2CppObject* self, Il2CppString* value, const void* method) {
@@ -2526,7 +2538,7 @@ RowResult CommitDetailRow(void* object, const LabelScope& scope, const std::stri
         g_trackedLabels.insert_or_assign(label, std::move(info));
     }
     if (!positioned) return fail();
-    if (!valid() || !MarkChanged(label) || !valid()) return fail();
+    if (!valid() || !MarkWidgetChanged(label) || !valid()) return fail();
 
     // Probe printed size (runs ProcessText synchronously even on cold-open Monster labels).
     Il2CppObject* error = nullptr;
@@ -2756,9 +2768,11 @@ bool Install() {
         log::Warn("[Font] setter or GC handle metadata unavailable, retaining native faces");
     }
     labelMarkChanged = api::Resolve(label, "MarkAsChanged", false, "System.Void", {});
+    widgetMarkChanged = api::Resolve(widget, "MarkAsChanged", false, "System.Void", {});
     rowSetPosition = api::Resolve(api::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Transform"),
                                   "set_localPosition", false, "System.Void", {"UnityEngine.Vector3"});
     if (!labelMarkChanged) log::Warn("[Layout] missing_method=UILabel.MarkAsChanged");
+    if (!widgetMarkChanged) log::Warn("[Layout] missing_method=UIWidget.MarkAsChanged");
     if (!rowSetPosition) log::Warn("[Detail] using native Transform.set_localPosition");
     useFloat = metadata::TypedField(label, "mUseFloatSpacing", "System.Boolean");
     floatX = metadata::TypedField(label, "mFloatSpacingX", "System.Single");
@@ -2827,14 +2841,15 @@ bool Install() {
 
     // Rule 3.1: Universal PartsHeaderBackButton.SetTitleText(string) hook (fail-open).
     if (Il2CppClass* hdrClass = api::GetClass("Assembly-CSharp.dll", "Elements", "PartsHeaderBackButton")) {
-        hdrTitleLabel = metadata::ResolveField(hdrClass, {"titleLabel"});
-        hdrTitleLabel2nd = metadata::ResolveField(hdrClass, {"titleLabel2nd"});
-        hdrUnderLine = metadata::ResolveField(hdrClass, {"underLine"});
+        hdrTitleLabel = metadata::TypedField(hdrClass, "titleLabel", "Elements.CustomUILabel");
+        hdrTitleLabel2nd = metadata::TypedField(hdrClass, "titleLabel2nd", "Elements.CustomUILabel");
+        hdrUnderLine = metadata::TypedField(hdrClass, "underLine", "UISprite");
         hdrLeftOffset = metadata::TypedField(hdrClass, "leftOffset", "System.Int32");
         hdrRightOffset = metadata::TypedField(hdrClass, "rightOffset", "System.Int32");
         const MethodInfo* setTitle = api::Resolve(hdrClass, "SetTitleText", false, "System.Void", {"System.String"});
         if (void* addr = api::GetMethodPointer(setTitle);
-            addr && hdrTitleLabel && hdrTitleLabel2nd && hdrUnderLine && platform::FunctionSpan(addr) >= 16) {
+            addr && hdrTitleLabel && hdrTitleLabel2nd && hdrUnderLine && labelMarkChanged &&
+            widgetMarkChanged && platform::FunctionSpan(addr) >= 16) {
             hook::Install(addr, reinterpret_cast<void*>(&Hook_PartsHeader_SetTitleText),
                           reinterpret_cast<void**>(&o_PartsHeader_SetTitleText),
                           "PartsHeaderBackButton.SetTitleText(string)");
